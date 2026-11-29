@@ -97,6 +97,7 @@ import { skillRoutes } from "./routes/skills";
 import { sourcingRoutes } from "./routes/sourcing";
 import { specRoutes } from "./routes/spec";
 import { speechRoutes } from "./routes/speech";
+import { sshHostRoutes } from "./routes/ssh-hosts";
 import { handleSsoCallback, ssoRoutes } from "./routes/sso";
 import { storageRoutes } from "./routes/storage";
 import { exportTicketDownloadRoutes, storageTransferRoutes } from "./routes/storage-transfer";
@@ -554,6 +555,8 @@ app.route("/api/uploads", uploadRoutes);
 app.route("/api/narrator-attachments", narratorAttachmentRoutes);
 app.route("/api/favorites", favoriteRoutes);
 app.route("/api/devices", deviceRoutes);
+// SSH connection profiles: instance-level credentials, admin-gated inside the router.
+app.route("/api/ssh-hosts", sshHostRoutes);
 // Project/user trait layers. Narrator-level traits live under /api/narrators.
 app.route("/api/trait-layers", traitLayerRoutes);
 app.route("/api/integrations", integrationRoutes);

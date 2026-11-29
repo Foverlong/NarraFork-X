@@ -477,7 +477,7 @@ type CommandResult<T> =
 
 | 命令 | 输入 | 返回 |
 |---|---|---|
-| `narrafork.instructions.global.set` | `action: upsert/clear`、`text`（upsert 必填，≤60000 字符）、可选 `file`（只接受候选路径） | `path`、`action`、`replaced`、`createdFile`、`backupPath`、`blockChars`、`fileChars`、`fileBytes` |
+| `narrafork.instructions.global.set` | `action: upsert/clear`、`text`（upsert 必填，≤60000 字符）、可选 `file`（只接受候选路径） | 调用后的文件状态：`action`、`path`、`changed`、`createdFile`、`deletedFile`、`backupPath`、`backupSuffix`、`blockChars`、`fileChars`、`fileBytes`、`remainingChars`、`reason`、`maxBlockChars`、`plugins` |
 
 - **一块一插件**：块用 `<!-- narrafork:block plugin="<pluginId>" -->` / `<!-- narrafork:block-end -->` 包围。两个插件写同一个文件不会互相覆盖；`clear` 只删自己那一块。
 - **文件是用户的**：块外的字节原样保留；首次修改留 `<文件>.narrafork.bak` 且之后不再覆盖；写入是同目录临时文件 + `rename`，崩在中途也不会留下半份指令文件。

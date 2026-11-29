@@ -40,6 +40,8 @@ describe("platform credential files", () => {
 		["credential-state.json", "account usage and failure state"],
 		["update-server.json", "the release upload token"],
 		["update-server-test.json", "the test upload token"],
+		["ssh-hosts.json", "SSH passwords and private key bodies"],
+		["ssh_known_hosts", "the SSH trust anchors"],
 	])("refuses %s (%s)", (name) => {
 		expect(isSecretPlatformPath(join(HOME, name), HOME)).toBe(true);
 	});

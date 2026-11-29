@@ -37,3 +37,4 @@ verified_at: cf135939ebf92132d5a03bc18cf391d612c36614
 - [远程访问](remote-access.md)：WebRTC 远程访问。
 - [VS Code 插件](vscode.md)：插件结构与和服务端的连接。
 - [虚拟网络中转](vnet.md)：基于 WebSocket 中转的虚拟网络（/ws/vnet），与 WebRTC 远程访问无关。
+- [SSH 主机](ssh-hosts.md)：管理员维护的 SSH 连接管理器、自有的 known_hosts 与连接探测。

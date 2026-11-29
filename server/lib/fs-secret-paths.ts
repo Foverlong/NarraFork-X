@@ -56,6 +56,8 @@ const SECRET_HOME_FILES: readonly string[] = [
 	"credential-state.json", // per-credential runtime state: account usage, failure counters
 	"mcp-oauth.json", // OAuth tokens and client secrets of remote MCP servers
 	"secret.key", // decrypts every credential file (secret-store.ts)
+	"ssh-hosts.json", // SSH profiles: passwords, key bodies, passphrases of every managed host
+	"ssh_known_hosts", // the trust anchors those connections are checked against
 	"update-server.json",
 	"update-server-test.json",
 	"narrafork.lock",

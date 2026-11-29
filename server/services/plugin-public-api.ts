@@ -7,6 +7,7 @@ import {
 	parseWorkspaceDirectoryMap,
 	readDeviceDirectory,
 } from "../../shared/workspace-directories";
+import { db } from "../db";
 import { narratorMessages, narrators } from "../db/schema";
 import { readQuery } from "../db/worker-read";
 import { BOOLEAN_OVERRIDE_VALUES, type BooleanOverride } from "../lib/boolean-override";
@@ -2165,7 +2166,7 @@ export class PluginPublicApi {
 				capability: "query.read.instructions",
 				inputSchema: instructionsGlobalGetInputSchema,
 				redaction: "user_scoped",
-				resource: () => ({ type: "filesystem", id: "global-instructions" }),
+				resource: () => undefined,
 				handler: async (input, call) => {
 					try {
 						return { data: readGlobalInstructionBlock(call.host.plugin.pluginId, input.file) };
@@ -2183,20 +2184,34 @@ export class PluginPublicApi {
 				redaction: "user_scoped",
 				sideEffect: "idempotent",
 				idempotency: "optional",
-				resource: () => ({ type: "filesystem", id: "global-instructions" }),
+				resource: () => undefined,
 				handler: async (input, call) => {
 					const pluginId = call.host.plugin.pluginId;
 					try {
-						if (input.action === "clear") {
-							const cleared = clearGlobalInstructionBlock(pluginId, input.file);
-							return { data: { action: "clear", ...cleared } };
-						}
-						const written = writeGlobalInstructionBlock(pluginId, input.text ?? "", input.file);
+						// Both branches are read back through the same view afterwards, so a caller
+						// does not have to know which one ran to understand the file's new state.
+						const cleared =
+							input.action === "clear" ? clearGlobalInstructionBlock(pluginId, input.file) : null;
+						const written = cleared
+							? null
+							: writeGlobalInstructionBlock(pluginId, input.text ?? "", input.file);
+						const after = readGlobalInstructionBlock(pluginId, input.file);
 						return {
 							data: {
-								action: "upsert",
-								...written,
+								action: input.action,
+								path: after.path,
+								changed: cleared ? cleared.changed : (written?.changed ?? false),
+								createdFile: written?.createdFile ?? false,
+								deletedFile: cleared?.deletedFile ?? false,
+								backupPath: after.backupPath,
 								backupSuffix: GLOBAL_INSTRUCTION_BACKUP_SUFFIX,
+								blockChars: after.blockChars,
+								fileChars: after.fileChars,
+								fileBytes: after.fileBytes,
+								remainingChars: cleared?.remainingChars ?? after.fileChars,
+								reason: cleared?.reason ?? null,
+								maxBlockChars: after.maxBlockChars,
+								plugins: after.plugins,
 							},
 						};
 					} catch (error) {

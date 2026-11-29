@@ -23,6 +23,7 @@ import { scheduledTasksApi } from "./scheduled-tasks";
 import { sessionInterchangeApi } from "./session-interchange";
 import { settingsApi } from "./settings";
 import { specApi } from "./spec";
+import { sshHostsApi } from "./ssh-hosts";
 import { storageTransferApi } from "./storage-transfer";
 import { systemLifecycleApi } from "./system-lifecycle";
 import { teamsApi } from "./teams";
@@ -88,6 +89,7 @@ export const api = {
 	...providerImportApi,
 	...teamsApi,
 	...quotaSnapshotsApi,
+	...sshHostsApi,
 };
 
 export {

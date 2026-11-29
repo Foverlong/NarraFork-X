@@ -46,6 +46,7 @@ const EXPECTED_INSTANCE = [
 	"/settings/workspace",
 	"/settings/server",
 	"/settings/remote-access",
+	"/settings/ssh",
 	"/settings/authentication",
 	"/settings/oauth-apps",
 	"/settings/users",

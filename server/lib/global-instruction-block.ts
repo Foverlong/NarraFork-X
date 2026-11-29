@@ -131,7 +131,7 @@ function resolveGlobalInstructionDefault(): string {
 	return join(homedir(), ".agents", "AGENTS.md");
 }
 
-export interface GlobalInstructionState {
+export type GlobalInstructionState = {
 	path: string;
 	writable: boolean;
 	exists: boolean;
@@ -144,7 +144,7 @@ export interface GlobalInstructionState {
 	plugins: string[];
 	backupPath: string | null;
 	maxBlockChars: number;
-}
+};
 
 /** Reads the state without modifying anything. */
 export function readGlobalInstructionBlock(
@@ -188,7 +188,7 @@ function atomicWrite(path: string, text: string): void {
 	renameSync(temp, path);
 }
 
-export interface GlobalInstructionWriteResult {
+export type GlobalInstructionWriteResult = {
 	path: string;
 	changed: boolean;
 	createdFile: boolean;
@@ -197,7 +197,7 @@ export interface GlobalInstructionWriteResult {
 	blockChars: number;
 	fileBytes: number;
 	fileChars: number;
-}
+};
 
 /**
  * Writes `body` into the caller's section, creating or replacing it.
@@ -255,13 +255,13 @@ export function writeGlobalInstructionBlock(
 	};
 }
 
-export interface GlobalInstructionClearResult {
+export type GlobalInstructionClearResult = {
 	path: string;
 	changed: boolean;
 	deletedFile: boolean;
 	remainingChars: number;
 	reason?: "no-file" | "no-block";
-}
+};
 
 /** Removes only the caller's section. */
 export function clearGlobalInstructionBlock(
