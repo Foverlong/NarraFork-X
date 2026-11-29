@@ -32,7 +32,7 @@ keywords:
   - SshHostSummary
   - SshProbeResult
 status: draft
-verified_at: null
+verified_at: 6e64606df75662961599c89f6fe61c1487454c01
 ---
 # SSH 主机
 

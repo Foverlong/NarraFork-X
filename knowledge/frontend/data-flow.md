@@ -42,7 +42,7 @@ keywords:
   - 重连
   - 订阅粒度
 status: draft
-verified_at: 2c639f086aef21d60357f1e002e62767938833e8
+verified_at: 6e64606df75662961599c89f6fe61c1487454c01
 ---
 # 数据获取与实时同步
 

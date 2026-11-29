@@ -44,7 +44,7 @@ keywords:
   - netsh excluded port
   - IS_WINDOWS
 status: draft
-verified_at: ddc6b6a25ee0907d09b3af062d68f5ce3ee7b31e
+verified_at: 6e64606df75662961599c89f6fe61c1487454c01
 ---
 # 启动与进程
 
