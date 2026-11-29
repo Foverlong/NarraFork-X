@@ -82,6 +82,29 @@ describe("getGlobalPromptCandidates", () => {
 			expect(candidate.startsWith("/") || /^[A-Za-z]:[\\/]/.test(candidate)).toBe(true);
 		}
 	});
+
+	test("offers $NARRAFORK_HOME/AGENTS.md as the last-resort candidate", () => {
+		// NarraFork's own file exists so a data directory (or an isolated NARRAFORK_HOME)
+		// can hold one instruction file for every session. It is LAST because it is ours:
+		// it must never displace a file the user already maintains for another tool.
+		delete process.env.CODEX_HOME;
+		const candidates = getGlobalPromptCandidates();
+		expect(candidates.at(-1)).toBe(join(process.env.NARRAFORK_HOME ?? "", "AGENTS.md"));
+		expect(candidates.indexOf(join(homedir(), ".claude", "CLAUDE.md"))).toBeLessThan(
+			candidates.length - 1,
+		);
+	});
+
+	test("re-reads NARRAFORK_HOME per call instead of caching it", () => {
+		const original = process.env.NARRAFORK_HOME;
+		try {
+			process.env.NARRAFORK_HOME = join(homedir(), "moved-data-dir");
+			expect(getGlobalPromptCandidates()).toContain(join(homedir(), "moved-data-dir", "AGENTS.md"));
+		} finally {
+			if (original === undefined) delete process.env.NARRAFORK_HOME;
+			else process.env.NARRAFORK_HOME = original;
+		}
+	});
 });
 
 /*
@@ -180,6 +203,19 @@ describe("getGlobalPromptCandidates — CODEX_HOME containment", () => {
 	test("treats a whitespace-only CODEX_HOME as unset", () => {
 		process.env.CODEX_HOME = "   ";
 		expect(getGlobalPromptCandidates()).toContain(defaultCodex);
+	});
+
+	test("refuses a CODEX_HOME on another Windows volume", () => {
+		// `relative()` cannot express "inside" across drives and returns the target itself, which
+		// contains no `..` — so a containment test built only on `..` reads it as inside. Only
+		// reachable when the drive differs from home, which is why the ordinary POSIX suite never
+		// saw it: `D:\etc` would have become a writable global-prompt target.
+		if (process.platform !== "win32") return;
+		const drive = home.slice(0, 2).toUpperCase() === "C:" ? "D:" : "C:";
+		process.env.CODEX_HOME = `${drive}\\narrafork-containment-probe`;
+		const candidates = getGlobalPromptCandidates();
+		expect(candidates).not.toContain(join(`${drive}\\narrafork-containment-probe`, "AGENTS.md"));
+		expect(candidates).toContain(defaultCodex);
 	});
 });
 
@@ -296,5 +332,38 @@ describe("isWritableGlobalPromptPath", () => {
 		// smuggle a target past either one.
 		delete process.env.CODEX_HOME;
 		expect(isWritableGlobalPromptPath(relative(process.cwd(), "/etc/crontab"))).toBe(false);
+	});
+
+	test("accepts the NarraFork data directory when it sits inside home", () => {
+		// The ordinary layout (`~/.narrafork`, and every test run) is a candidate an admin
+		// can write, so the settings page and the plugin channel agree on the target.
+		const dataDir = join(homedir(), `.narrafork-writable-${process.pid}`);
+		created.push(dataDir);
+		const original = process.env.NARRAFORK_HOME;
+		try {
+			process.env.NARRAFORK_HOME = dataDir;
+			expect(isWritableGlobalPromptPath(join(dataDir, "AGENTS.md"))).toBe(true);
+		} finally {
+			if (original === undefined) delete process.env.NARRAFORK_HOME;
+			else process.env.NARRAFORK_HOME = original;
+		}
+	});
+
+	test("refuses to write the data directory once it sits outside home", () => {
+		// `NARRAFORK_HOME` on another volume is a legitimate READ location (the user chose
+		// it), but the endpoint stays inside home — so a write is refused rather than
+		// silently redirected to a different file.
+		const outside = mkdtempSync(join(tmpdir(), "nf-narrafork-home-outside-"));
+		created.push(outside);
+		const original = process.env.NARRAFORK_HOME;
+		try {
+			process.env.NARRAFORK_HOME = outside;
+			const candidate = join(outside, "AGENTS.md");
+			expect(getGlobalPromptCandidates()).toContain(candidate);
+			expect(isWritableGlobalPromptPath(candidate)).toBe(false);
+		} finally {
+			if (original === undefined) delete process.env.NARRAFORK_HOME;
+			else process.env.NARRAFORK_HOME = original;
+		}
 	});
 });

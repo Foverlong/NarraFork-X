@@ -250,6 +250,18 @@ export const CANONICAL_CAPABILITY_DESCRIPTORS = {
 	"audit.self.read": capability("audit.self.read", "audit", "read", "medium", true),
 	"audit.all.read": capability("audit.all.read", "audit", "read", "critical", true),
 	"settings.read": capability("settings.read", "settings", "read", "high", true),
+	/**
+	 * The global instruction file: the one text file the host appends to every narrator's
+	 * system prompt, subagents included.
+	 *
+	 * `settings` is the closest resource category — it is user-authored configuration rather
+	 * than project data — and reading it is `high` for the same reason `settings.read` is:
+	 * the file is the operator's standing instructions, not ordinary content. Writing it is
+	 * `critical` and not a `high`-risk write like `routine.write`, because a change there
+	 * reaches every session at once and steers model behaviour rather than scheduling work.
+	 */
+	"instructions.read": capability("instructions.read", "settings", "read", "high", true),
+	"instructions.write": capability("instructions.write", "settings", "write", "critical", true),
 	"event.subscribe": capability("event.subscribe", "event", "read", "medium", false, false, {
 		defaultRedaction: "sensitive",
 		defaultRateClass: "standard",

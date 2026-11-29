@@ -1,7 +1,8 @@
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { logger } from "./logger";
+import { getNarraforkHome } from "./narrafork-home";
 
 /**
  * Filenames scanned for project-level instructions, in priority order.
@@ -30,6 +31,11 @@ export const PROJECT_PROMPT_FILENAMES = [
  */
 function isContained(root: string, candidate: string): boolean {
 	const remainder = relative(resolve(root), resolve(candidate));
+	// On Windows, `relative()` across volumes cannot produce a relative path and returns the
+	// target itself (`relative("C:\\Users\\me", "D:\\etc")` → `D:\etc`). That answer contains no
+	// `..`, so the checks below would read it as "inside" and `CODEX_HOME=D:\anywhere` would be
+	// accepted — a hole that only shows up on a machine whose cwd or home sit on another drive.
+	if (isAbsolute(remainder)) return false;
 	return remainder === "" || (remainder !== ".." && !remainder.startsWith(`..${sep}`));
 }
 
@@ -167,7 +173,19 @@ function codexHome(): string {
  * convention and holds the canonical global location per the Agents Standard,
  * so it leads. `.codex/` follows because Codex reads `AGENTS.override.md` then
  * `AGENTS.md` from `$CODEX_HOME` (default `~/.codex`). `.claude/CLAUDE.md`
- * comes last as the tool-specific legacy name.
+ * comes next as the tool-specific legacy name. `$NARRAFORK_HOME/AGENTS.md`
+ * comes LAST on purpose: it is NarraFork's own file, so it may never shadow a
+ * file the user already maintains for another tool. Adding it at the end means
+ * no existing setup changes behavior, while a user who keeps everything in the
+ * NarraFork data directory (or runs with an isolated `NARRAFORK_HOME`) finally
+ * has somewhere to put one file for every session.
+ *
+ * `NARRAFORK_HOME` may point outside `$HOME` (a data disk, a container volume).
+ * Such a file is still READ — the user chose the location — but every write
+ * channel refuses it: {@link isWritableGlobalPromptPath} is the write allowlist
+ * for both `PUT /api/routines/global-prompt` and the plugin's instruction-block
+ * channel, and it keeps writes inside home. There is no silent redirect to a
+ * file the caller did not name.
  *
  * Computed per call rather than cached at module load so that a `CODEX_HOME`
  * change is picked up without a restart.
@@ -185,6 +203,7 @@ export function getGlobalPromptCandidates(): string[] {
 		join(codex, "AGENTS.override.md"),
 		join(codex, "AGENTS.md"),
 		join(home, ".claude", "CLAUDE.md"),
+		join(getNarraforkHome(), "AGENTS.md"),
 	];
 	// A custom CODEX_HOME could collide with one of the other roots.
 	return [...new Set(candidates)];

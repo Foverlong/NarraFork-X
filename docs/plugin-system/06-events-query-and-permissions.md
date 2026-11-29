@@ -485,6 +485,8 @@ type CommandResult<T> =
 - **容量**：块 ≤60000 字符（CJK 3 字节/字符 ≈180 KB），留在宿主 200 KB 读上限之内，块后内容不会被截断。
 - 需要 `command.instructions.write`；读取状态需要 `query.read.instructions`。
 
+候选顺序（`getGlobalPromptCandidates()`，第一个存在的生效）：`~/.agents/AGENTS.override.md` → `~/.agents/AGENTS.md` → `~/.agents/AGENT.md` → `$CODEX_HOME/AGENTS.override.md` → `$CODEX_HOME/AGENTS.md` → `~/.claude/CLAUDE.md` → `$NARRAFORK_HOME/AGENTS.md`。最后那个是 NarraFork 自己的位置，故意排在末位：它不会挤掉用户为别的工具维护的文件，又让「数据目录里放一份、对所有会话生效」成为可能。`NARRAFORK_HOME` 在 home 之外时仍会被读，但两个写入通道都拒绝——不存在「静默改写到别的文件」。
+
 ## 7. 权限模型
 
 ### 7.1 Capability 命名

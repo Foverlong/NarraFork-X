@@ -71,6 +71,18 @@ export const PLUGIN_CAPABILITY_ADAPTER = {
 	"query.read.audit_self": { descriptorId: "audit.self.read", visibility: "integration" },
 	"query.read.audit_all": { descriptorId: "audit.all.read", visibility: "internal-only" },
 	"query.read.host_settings": { descriptorId: "settings.read", visibility: "internal-only" },
+	/**
+	 * The global instruction file, reachable as `narrafork.instructions.global.get/set`.
+	 *
+	 * Internal-only on purpose: it is a host-side operator surface (the same file
+	 * `PUT /api/routines/global-prompt` edits), with no OAuth scope behind it, so a future
+	 * public integration surface must not pick it up by being added to the catalog.
+	 */
+	"query.read.instructions": { descriptorId: "instructions.read", visibility: "internal-only" },
+	"command.instructions.write": {
+		descriptorId: "instructions.write",
+		visibility: "internal-only",
+	},
 	"event.subscribe.narrator": {
 		descriptorId: "event.narrator.subscribe",
 		visibility: "integration",
