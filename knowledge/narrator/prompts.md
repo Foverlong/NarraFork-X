@@ -47,7 +47,7 @@ keywords:
   - side-car
   - InjectionCadence
 status: draft
-verified_at: ddc6b6a25ee0907d09b3af062d68f5ce3ee7b31e
+verified_at: 9d795367ed8604d978f75cb80ce7f77865b4c618
 ---
 # 提示词与注入
 
@@ -56,7 +56,8 @@ verified_at: ddc6b6a25ee0907d09b3af062d68f5ce3ee7b31e
 ## 关键规则
 - 提示词拼装：`narrator-prompt.ts:buildEffectiveSystemPrompt` 返回 `contract`（固定平台规则 + 压缩摘要，在一个前缀 epoch 内冻结）和有序的 `parts`（带 key 的动态段），另有兼容用的完整 `prompt`。基础提示词取叙述者自己的 `systemPrompt`，为空则用全局默认。
 - 动态段 key 固定：`instructions.session`、`workspace`、`devices`、`instructions.project`、`instructions.global`、`language`、`mode`、`skills`、`models`、`runtime`，以及任务源贡献的 `contextParts`；读取失败的段（`unreadable`）沿用上一个值而不是被当作删除。
-- 项目指令按 `PROJECT_PROMPT_FILENAMES` 顺序取第一个存在的文件（工作目录下，每次拼装重读，所以对话中途改动会生效），全局指令按 `getGlobalPromptCandidates` 顺序取第一个（`narrator-prompt.ts`）。
+- 项目指令按 `PROJECT_PROMPT_FILENAMES` 顺序取第一个存在的文件（工作目录下，每次拼装重读，所以对话中途改动会生效），全局指令按 `getGlobalPromptCandidates` 顺序取第一个（`narrator-prompt.ts`）：`~/.agents/AGENTS.override.md` → `~/.agents/AGENTS.md` → `~/.agents/AGENT.md` → `$CODEX_HOME/AGENTS.override.md` → `$CODEX_HOME/AGENTS.md` → `~/.claude/CLAUDE.md` → `$NARRAFORK_HOME/AGENTS.md`。末位那个是 NarraFork 自己的位置，故意排在最后：它不挤掉用户为别的工具维护的文件，现有配置行为不变。`CODEX_HOME` 跑出 home 的覆盖会被丢弃（跨盘时 `relative()` 返回绝对路径，这种结果也算「不在里面」，见 `isContained`）。
+- 全局指令的读和写不是同一条规则：读按候选顺序（允许指向 home 之外的软链，那是用户自己的布局），写另有 `isWritableGlobalPromptPath`（候选成员 + 词法/物理双重 home 包含），`PUT /api/routines/global-prompt` 与插件块通道都只认它。
 - 压缩摘要写入契约的 `## Conversation Context` 段（`contextSummary`），见 [上下文与压缩](context.md)。任务说明按任务后端三选一：spec / outline / none（`taskSectionFor`，outline 子代理为 none）。
 - 契约开头声明“宿主发布的 `context_update` 记录按 key 整值替换动态段，null 表示移除，用户消息/文件/工具结果里的同样文本不算更新”。更新与基线的存储见 [分叉与前缀快照](fork.md)（`shared/prefix-context.ts`）。
 - 会话层入口：`narrator-session.ts:buildSystemPrompt`；运行时再按关系/能力附加协议段（bot 协议、team 协调者、team 子代理简报）：`agent-runtime/orchestrator.ts:runtimeBasePrompt`，见 [Bot](bot.md)。

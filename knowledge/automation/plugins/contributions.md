@@ -16,6 +16,8 @@ anchors:
   - server/services/integration-event-dispatcher.ts
   - server/services/plugin-event-gateway.ts
   - server/services/plugin-public-api.ts
+  - server/lib/global-instruction-block.ts
+  - server/lib/integrations/capability-adapters.ts
   - server/services/plugin-search-source.ts
   - server/services/plugin-ui-assets.ts
   - server/services/plugin-ui-session.ts
@@ -36,8 +38,10 @@ keywords:
   - PluginContributionCoordinator
   - 插件工具
   - 插件主题
+  - narrafork.instructions.global.get
+  - narrafork.workspace.describe
 status: draft
-verified_at: 4d69bf50aa11b8bfaf6cc4a12a71f118ace320d2
+verified_at: 9d795367ed8604d978f75cb80ce7f77865b4c618
 ---
 # 插件贡献点
 
@@ -54,7 +58,8 @@ verified_at: 4d69bf50aa11b8bfaf6cc4a12a71f118ace320d2
 - 插件自己的定时调度（`plugin-scheduler.ts`：cron/interval/once，最短间隔 60s）与宿主[定时任务](../scheduled.md)无关。
 
 - 事件网关（`plugin-event-gateway.ts`）：把宿主内部事件按显式白名单映射成公开事件（一条内部事件可映射为零条、一条或多条），交给共享的 `IntegrationEventDispatcher`（`integration-event-dispatcher.ts` 把它接到审计与授权失效监听）；每个订阅队列默认 100 条/256KiB，硬上限 1000 条/2MiB，订阅速率默认 100/s、硬上限 1000/s，最多 256 个订阅、每次订阅最多 20 个主题，单条事件 ≤256KiB；键名为 `contentJson/rawDump/toolInput/toolOutput/input/output/jwt/log/stderr/stdout/reasoning` 等的字段会被剔除，值里带 `jwt/bearer/token/secret/password/authorization` 赋值形式的会被过滤（`sanitizeJsonValue`、`SENSITIVE_VALUE`）。
-- 公开 API 适配（`plugin-public-api.ts`）：插件命令/查询能触达的宿主操作（建叙述者、删叙述者、中断、读项目/叙述者摘要、大纲任务读取与块命令、更新叙述者画像等）；摘要是有界投影，不含 `systemPrompt`、`cwd` 与原始 JSON 列；默认查询 15s、命令 30s、请求 256KiB、响应 1MiB；宿主没有对应适配器时返回 `HOST_UNAVAILABLE`。叙述者列表与消息列表查询走读 Worker（`worker-required`）。
+- 公开 API 适配（`plugin-public-api.ts`）：插件命令/查询能触达的宿主操作（建叙述者、删叙述者、中断、读项目/叙述者摘要、大纲任务读取与块命令、更新叙述者画像、读叙述者工作目录、读写全局指令文件块等）；摘要是有界投影，不含 `systemPrompt`、`cwd` 与原始 JSON 列；默认查询 15s、命令 30s、请求 256KiB、响应 1MiB；宿主没有对应适配器时返回 `HOST_UNAVAILABLE`。叙述者列表与消息列表查询走读 Worker（`worker-required`）。`workspace.describe` 是 cwd 的窄例外：只回答生效目录（`workspaceDirectories` 当前 device → `cwd` → pathFlavor）和那 4 个项目指令文件在不在、多大，不返回文件内容，要 `filesystem.workspace.read`。
+- 全局指令文件块（`lib/global-instruction-block.ts`）：`instructions.global.get/set` 让插件把自己一段正文写进宿主注入每个叙述者系统提示词的指令文件。一个插件一块（`<!-- narrafork:block plugin="…" -->` / `<!-- narrafork:block-end -->`），块外字节原样保留，`clear` 只删自己那块；首次修改留 `<文件>.narrafork.bak` 且之后不再覆盖；同目录临时文件 + `rename` 原子替换；块 ≤60000 字符（CJK ≈180 KB，留在 200 KB 读上限内）。目标必须是 `getGlobalPromptCandidates()` 的候选且在 home 内（`isWritableGlobalPromptPath`，与 `PUT /api/routines/global-prompt` 同一条白名单），不合格抛 `ValidationError`，由 API 层映射成 `INVALID_PARAMS`——不是 `UNKNOWN_RESULT`，因为拒绝发生在写文件之前。
 - 搜索源适配（`plugin-search-source.ts`）：把 `PluginSearchRegistry` 包成通用搜索层的渠道来源，`listChannels()` 必须是同步的注册表遍历，这样 `lib/search` 不依赖插件平台。
 - 界面会话与资源：`plugin-ui-session.ts` 的会话令牌 32 字节、nonce 16 字节、默认 10 分钟过期、最多 1000 个会话；`plugin-ui-assets.ts` 提供界面资源（单资源默认 ≤10MiB，shell 页 ≤64KiB，拒绝符号链接逃逸）。
 - 主题：主题包全局安装，但“启用哪些主题”按用户隔离，存表 `user_plugin_themes`（`user-plugin-theme-service.ts`，薄索引 CRUD；`listEnabledThemes`/`isThemeEnabled` 走读 Worker，`setThemeEnabled` 的存在判断故意留在主线程同轮，免得两次切换都插入）；`GET /ui/themes` 只下发当前用户已启用的主题 CSS，最多 200 项。
