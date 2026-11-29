@@ -1,10 +1,24 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { stat } from "node:fs/promises";
+import { join } from "node:path";
 import { and, desc, eq, inArray, lt, or, type SQL } from "drizzle-orm";
 import { z } from "zod";
+import {
+	parseWorkspaceDirectoryMap,
+	readDeviceDirectory,
+} from "../../shared/workspace-directories";
 import { narratorMessages, narrators } from "../db/schema";
 import { readQuery } from "../db/worker-read";
 import { BOOLEAN_OVERRIDE_VALUES, type BooleanOverride } from "../lib/boolean-override";
 import { AppError, NotFoundError, ValidationError } from "../lib/errors";
+import {
+	clearGlobalInstructionBlock,
+	GLOBAL_INSTRUCTION_BACKUP_SUFFIX,
+	MAX_GLOBAL_INSTRUCTION_BLOCK_CHARS,
+	readGlobalInstructionBlock,
+	writeGlobalInstructionBlock,
+} from "../lib/global-instruction-block";
+import { getGlobalPromptCandidates, PROJECT_PROMPT_FILENAMES } from "../lib/global-prompt-paths";
 import { RESOURCE_SCOPE_FIELD_BY_TYPE, scopeContains } from "../lib/integrations/resource-scope";
 import { pluginIdSchema } from "../lib/plugins/manifest";
 import type { Capability } from "../lib/plugins/permissions";
@@ -1098,6 +1112,111 @@ function outcomeFromResult(
 	return "failed";
 }
 
+/**
+ * What a plugin may know about a narrator's working directory.
+ *
+ * The host deliberately does not hand the cwd to plugins by default (see the plugin-system
+ * design note D-02), so this query is the narrow, gated exception: it answers with the directory
+ * and *which instruction files exist there*, never with file contents. A plugin that wants the
+ * contents reads them itself; one that only needs to know where to look stops here.
+ *
+ * `workspaceDirectories` is the authoritative per-device map, so the effective directory comes
+ * from the narrator's current device entry and falls back to the legacy `cwd` column.
+ */
+async function describeNarratorWorkspace(narratorId: string): Promise<{
+	narratorId: string;
+	projectId: string | null;
+	deviceId: string;
+	cwd: string | null;
+	pathFlavor: string | null;
+	projectInstructions: { filename: string; path: string; exists: boolean; bytes: number }[];
+	globalInstructions: {
+		path: string;
+		exists: boolean;
+		bytes: number;
+		hasBlock: boolean;
+		plugins: string[];
+	}[];
+}> {
+	const rows = await readQuery(
+		db
+			.select({
+				id: narrators.id,
+				projectId: narratorProjectIdColumn,
+				cwd: narrators.cwd,
+				defaultDeviceId: narrators.defaultDeviceId,
+				workspaceDirectories: narrators.workspaceDirectories,
+			})
+			.from(narrators)
+			.where(eq(narrators.id, narratorId))
+			.limit(1),
+		{ executionPolicy: "worker-required" },
+	);
+	const row = rows[0];
+	if (!row) throw new PluginPublicApiError("NOT_FOUND", "Narrator was not found");
+	const deviceId = row.defaultDeviceId?.trim() || "local";
+	const directory = readDeviceDirectory(
+		parseWorkspaceDirectoryMap(row.workspaceDirectories),
+		deviceId,
+	);
+	const cwd = directory?.cwd ?? row.cwd ?? null;
+
+	const projectInstructions: { filename: string; path: string; exists: boolean; bytes: number }[] =
+		[];
+	if (cwd) {
+		for (const filename of PROJECT_PROMPT_FILENAMES) {
+			const instructionPath = join(cwd, filename);
+			const size = await instructionFileSize(instructionPath);
+			projectInstructions.push({
+				filename,
+				path: instructionPath,
+				exists: size !== null,
+				bytes: size ?? 0,
+			});
+		}
+	}
+
+	const globalInstructions: {
+		path: string;
+		exists: boolean;
+		bytes: number;
+		hasBlock: boolean;
+		plugins: string[];
+	}[] = [];
+	for (const candidate of getGlobalPromptCandidates()) {
+		const size = await instructionFileSize(candidate);
+		if (size === null) continue;
+		const state = readGlobalInstructionBlock("", candidate);
+		globalInstructions.push({
+			path: candidate,
+			exists: true,
+			bytes: size,
+			hasBlock: state.plugins.length > 0,
+			plugins: state.plugins,
+		});
+	}
+
+	return {
+		narratorId: row.id,
+		projectId: row.projectId ?? null,
+		deviceId,
+		cwd,
+		pathFlavor: directory?.pathFlavor ?? null,
+		projectInstructions,
+		globalInstructions,
+	};
+}
+
+/** Size of an instruction file, or null when it is absent or not a regular file. */
+async function instructionFileSize(path: string): Promise<number | null> {
+	try {
+		const stats = await stat(path);
+		return stats.isFile() ? stats.size : null;
+	} catch {
+		return null;
+	}
+}
+
 function scopeAllowsResource(
 	context: HostCallContext,
 	resource: PublicResource | undefined,
@@ -1518,6 +1637,28 @@ export const narratorSpecBehaviorFenceUpdateInputSchema = z
 	})
 	.strict();
 export const narratorInterruptInputSchema = z.object({ narratorId: idSchema }).strict();
+
+/**
+ * A plugin's own section of the global instruction file.
+ *
+ * `file` may only name one of the global prompt candidates; the lib refuses anything else rather
+ * than redirecting, because a silent redirect would write to a path the caller never chose.
+ */
+export const instructionsGlobalGetInputSchema = z
+	.object({ file: z.string().min(1).max(4096).optional() })
+	.strict();
+export const instructionsGlobalSetInputSchema = z
+	.object({
+		action: z.enum(["upsert", "clear"]),
+		text: z.string().trim().min(1).max(MAX_GLOBAL_INSTRUCTION_BLOCK_CHARS).optional(),
+		file: z.string().min(1).max(4096).optional(),
+	})
+	.strict()
+	.refine((value) => value.action !== "upsert" || (value.text?.length ?? 0) > 0, {
+		message: "upsert requires text",
+		path: ["text"],
+	});
+export const workspaceDescribeInputSchema = z.object({ narratorId: idSchema.optional() }).strict();
 
 /** Reasoning effort values accepted for narrator profile updates. */
 const narratorReasoningEffortSchema = z
@@ -1991,6 +2132,80 @@ export class PluginPublicApi {
 				},
 			});
 		}
+		if (!this.queries.has("narrafork.workspace.describe")) {
+			this.queries.register({
+				queryId: "narrafork.workspace.describe",
+				capability: "filesystem.workspace.read",
+				inputSchema: workspaceDescribeInputSchema,
+				redaction: "user_scoped",
+				resource: (input) =>
+					input.narratorId ? { type: "narrator", id: input.narratorId } : undefined,
+				handler: async (input, call) => {
+					const narratorId = input.narratorId ?? call.host.scope.narratorId;
+					if (!narratorId) {
+						throw new PluginPublicApiError(
+							"INVALID_PARAMS",
+							"narratorId is required when the invocation is not narrator-scoped",
+						);
+					}
+					const described = await describeNarratorWorkspace(narratorId);
+					// A project-scoped invocation must not learn about another project's session, the same
+					// rule the narrator list follows.
+					const boundProjectId = call.host.scope.projectId;
+					if (boundProjectId && described.projectId !== boundProjectId) {
+						throw new PluginPublicApiError("NOT_FOUND", "Narrator was not found");
+					}
+					return { data: described };
+				},
+			});
+		}
+		if (!this.queries.has("narrafork.instructions.global.get")) {
+			this.queries.register({
+				queryId: "narrafork.instructions.global.get",
+				capability: "query.read.instructions",
+				inputSchema: instructionsGlobalGetInputSchema,
+				redaction: "user_scoped",
+				resource: () => ({ type: "filesystem", id: "global-instructions" }),
+				handler: async (input, call) => {
+					try {
+						return { data: readGlobalInstructionBlock(call.host.plugin.pluginId, input.file) };
+					} catch (error) {
+						throw instructionError(error);
+					}
+				},
+			});
+		}
+		if (!this.commands.has("narrafork.instructions.global.set")) {
+			this.commands.register({
+				commandId: "narrafork.instructions.global.set",
+				capability: "command.instructions.write",
+				inputSchema: instructionsGlobalSetInputSchema,
+				redaction: "user_scoped",
+				sideEffect: "idempotent",
+				idempotency: "optional",
+				resource: () => ({ type: "filesystem", id: "global-instructions" }),
+				handler: async (input, call) => {
+					const pluginId = call.host.plugin.pluginId;
+					try {
+						if (input.action === "clear") {
+							const cleared = clearGlobalInstructionBlock(pluginId, input.file);
+							return { data: { action: "clear", ...cleared } };
+						}
+						const written = writeGlobalInstructionBlock(pluginId, input.text ?? "", input.file);
+						return {
+							data: {
+								action: "upsert",
+								...written,
+								backupSuffix: GLOBAL_INSTRUCTION_BACKUP_SUFFIX,
+							},
+						};
+					} catch (error) {
+						throw instructionError(error);
+					}
+				},
+			});
+		}
+
 		if (!this.commands.has("narrafork.narrator.send_message")) {
 			this.commands.register({
 				commandId: "narrafork.narrator.send_message",
@@ -3220,6 +3435,28 @@ const OUTLINE_TOO_LARGE_CODES = new Set([
 	"OUTLINE_TOO_MANY_ROWS",
 	"OUTLINE_TEXT_TOO_LARGE",
 ]);
+
+/**
+ * A refused instruction-file operation is a bad request, not an unknown outcome.
+ *
+ * `writeGlobalInstructionBlock` decides path, size and containment before it touches the file,
+ * so a refusal means nothing was written. Left unmapped it would reach the dispatcher as a
+ * generic throw and come back as `UNKNOWN_RESULT`, telling the plugin to assume a write it
+ * never made may have happened.
+ */
+function instructionError(error: unknown): PluginPublicApiError {
+	if (error instanceof PluginPublicApiError) return error;
+	if (error instanceof ValidationError) {
+		return new PluginPublicApiError(
+			"INVALID_PARAMS",
+			error.message || "Invalid instruction request",
+		);
+	}
+	return new PluginPublicApiError(
+		"INTERNAL_ERROR",
+		"The instruction file operation failed inside the host",
+	);
+}
 
 /** Map core narrator errors to stable public error codes. */
 function mapNarratorCommandError(error: unknown): PluginPublicApiError {

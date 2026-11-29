@@ -152,13 +152,16 @@ describe("PluginPublicApi", () => {
 	test("uses strict query/command registries and rejects unknown IDs", async () => {
 		const { api, broker } = buildApi();
 		expect(api.queries.listIds()).toEqual([
+			"narrafork.instructions.global.get",
 			"narrafork.narrator.messages.list",
 			"narrafork.narrators.list",
 			"narrafork.plugin.getOwn",
 			"narrafork.plugins.list",
 			"narrafork.projects.list",
+			"narrafork.workspace.describe",
 		]);
 		expect(api.commands.listIds()).toEqual([
+			"narrafork.instructions.global.set",
 			"narrafork.narrator.behavior_rules_set",
 			"narrafork.narrator.create",
 			"narrafork.narrator.delete",

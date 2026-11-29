@@ -346,6 +346,8 @@ interface QueryResult<T> {
 | `narrafork.chapters.get` | 单章节摘要、parent/merge/review 引用 | chapter read |
 | `narrafork.chapter-edges.list` | edge id/source/target/type/metadata 摘要 | project graph read |
 | `narrafork.narrators.list` | narrator id/title/type/status/substatus/chapterId | user/narrator read |
+| `narrafork.workspace.describe` | 叙述者生效工作目录（device+cwd+pathFlavor）、项目/全局指令文件是否存在及字节数；**不含文件内容** | `filesystem.workspace.read` |
+| `narrafork.instructions.global.get` | 全局指令文件路径、本插件名下标记块的大小/状态、同文件里其他插件的块 | `query.read.instructions` |
 | `narrafork.narrators.get` | narrator 状态、模型/permission mode 摘要、版本 | narrator read |
 | `narrafork.narrator.messages.page` | message id/role/time/size/status/version 摘要 | narrator messages read |
 | `narrafork.narrator.message.get` | 单消息有限正文/安全 block projection | `query.read.message_content`，独立 byte limit |
@@ -355,7 +357,9 @@ interface QueryResult<T> {
 | `narrafork.terminals.list` | terminal id/name/status/chapter/narrator | terminal read |
 | `narrafork.devices.list` | device id/name/status/capability 摘要 | device read |
 | `narrafork.providers.catalog.list` | provider instance/model descriptor page | provider read |
-| `narrafork.settings.public.get` | 宿主明确公开的版本/feature/非 secret 设置 | `query.read.host_settings` |
+| `narrafork.settings.public.get` | 宿主明确公开的版本/feature/非 secret 设置 | `query.read.host_settings
+query.read.instructions
+command.instructions.write` |
 | `narrafork.plugins.list` | plugin/package/contribution 状态摘要 | admin/plugin read |
 | `narrafork.plugins.audit.page` | 审计摘要分页 | admin/audit read |
 
@@ -363,6 +367,7 @@ interface QueryResult<T> {
 - **[设计建议]** `message.get` 仍不返回内部数据库 row；只允许 `projection = "text_summary" | "safe_blocks"` 等固定 profile，正文最大 64KiB，超过则返回 `truncated=true` 和 detail handle。
 - **[设计建议]** `projects.graph`、`chapters.list`、`devices.list`、`providers.catalog.list` 都必须有 page/limit；不要因为插件是后台进程就放宽无上限读取。
 - **[设计建议]** `plugins.audit.page` 对普通插件不可见；插件只能看到自身被允许的审计摘要，不能用审计 Query 读取其他插件、用户或 secret 轨迹。
+- **`workspace.describe` 是 D-02 的窄例外**：宿主默认不把真实 cwd 交给插件，这条 Query 只回答「目录在哪、那４个指令文件在不在」，不返回内容；写入仍然只能由插件自己按其 runner 的文件权限完成。
 
 ### 5.2 Query 输入示例
 
@@ -465,6 +470,20 @@ type CommandResult<T> =
 - 旧命令在大纲会话里的转换：`spec_tasks_get` 读会话空间的顶层任务（等待中的和插件标了受阻的读成 `blocked`，取消的不列，`protected` = 人建，`revisionId` 是 `outline:<空间 key>:<seq>`；超过 100 条时列全部未完成的，再用最近改过的已完成任务补满）；`spec_task_add` 等于 `task_add`；`spec_write tasks.json` 按正文比对转成一个提交（不在列表里的正文先和任务页上的任务比对；只取消任务页上未完成的直接子块，已完成的留着；`blocked` 写成进行中加一条插件的受阻说明，只写一次，不建提问；改人建的未完成任务、完成或取消人锁定的任务，整次拒绝）；`spec_write index.md` 整页替换会话空间 `index.md` 页上的笔记（页上的任务留着）；`spec_behavior_fence_update` 写插件规程块（子代理仍写它自己的旧 fence）。
 - 改受保护任务被拒时，spec 会话和大纲会话都返回 `CONFLICT`，带原来那段「requires taskReflection」的逐条说明（以前是不透明的 `INTERNAL_ERROR`）。
 - 每次转换在审计记录里加 `compat: "outline"`，并按（插件、命令）每小时最多记一条警告日志。旧命令在 outline plan PR 13 之后一个版本下线。
+
+### 6.5 全局指令文件块（plugin-owned section）
+
+`narrafork.instructions.global.set` 让插件把自己的一段正文写进宿主注入**每个**叙述者系统提示词的那个指令文件（`getGlobalPromptCandidates()` 第一个存在的候选，读上限 200 KB）。
+
+| 命令 | 输入 | 返回 |
+|---|---|---|
+| `narrafork.instructions.global.set` | `action: upsert/clear`、`text`（upsert 必填，≤60000 字符）、可选 `file`（只接受候选路径） | `path`、`action`、`replaced`、`createdFile`、`backupPath`、`blockChars`、`fileChars`、`fileBytes` |
+
+- **一块一插件**：块用 `<!-- narrafork:block plugin="<pluginId>" -->` / `<!-- narrafork:block-end -->` 包围。两个插件写同一个文件不会互相覆盖；`clear` 只删自己那一块。
+- **文件是用户的**：块外的字节原样保留；首次修改留 `<文件>.narrafork.bak` 且之后不再覆盖；写入是同目录临时文件 + `rename`，崩在中途也不会留下半份指令文件。
+- **写入边界与端点一致**：路径必须命中候选列表且在 home 内（`isWritableGlobalPromptPath`），拒绝时返回 `INVALID_PARAMS`，不静默改写到别的文件。
+- **容量**：块 ≤60000 字符（CJK 3 字节/字符 ≈180 KB），留在宿主 200 KB 读上限之内，块后内容不会被截断。
+- 需要 `command.instructions.write`；读取状态需要 `query.read.instructions`。
 
 ## 7. 权限模型
 

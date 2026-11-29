@@ -31,9 +31,13 @@ VS Code 是使用最广的扩展宿主，它的结论是：**装上扩展即拥�
 
 - `HIGH_RISK_CAPABILITIES` 与 `DEFAULT_DENIED_CAPABILITIES` 两个清单，**除定义处外没有任何运行时
   消费方**。我们在设计一套自己都还没用上的管控。
-- `permissions.network` / `filesystem` / `process` 三块声明，**同样零消费方**。插件进程的网络访问
-  来自操作系统、文件访问来自 runner，都不读这些字段。校验它们的内容只拒绝了 manifest，从未约束
-  过任何运行中的插件。
+- `permissions.network` / `filesystem` / `process` 三块声明，**仍然没有运行时闸门**。插件进程的网络
+  访问来自操作系统、文件访问来自 runner，都不读这些字段。校验它们的内容只拒绝了 manifest，从未
+  约束过任何运行中的插件。
+  - 唯一的例外是 **capability**，不是这三块声明：`narrafork.workspace.describe` 需要
+    `filesystem.workspace.read`，`narrafork.instructions.global.set` 需要
+    `command.instructions.write`，两者都走 capability broker 的真实授权。所以「声明」仍只是
+    声明，而「能力」是真的闸门——文件名不该被当成权限。
 - 每加一个新集成点都要改宿主枚举——这是「未来无尽不便」的确切来源。
 
 ## 2. 关键区分：信任限制 vs 存活限制

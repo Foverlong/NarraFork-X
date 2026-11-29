@@ -183,6 +183,7 @@ export const CAPABILITY_TAXONOMY = {
 		"query.read.audit_self",
 		"query.read.audit_all",
 		"query.read.host_settings",
+		"query.read.instructions",
 	],
 	event: [
 		"event.subscribe",
@@ -211,6 +212,7 @@ export const CAPABILITY_TAXONOMY = {
 		"command.narrator.behavior_rules_set",
 		"command.permission.decide",
 		"command.routine.write",
+		"command.instructions.write",
 	],
 	provider: ["provider.register", "provider.use", "provider.refresh_catalog"],
 	/**
