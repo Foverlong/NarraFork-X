@@ -255,7 +255,11 @@ describe("probing", () => {
 		const created = createProfile();
 		await trustSshKnownHost(created.id);
 		const result = await probeSshHost(created.id);
-		expect(JSON.stringify(result)).not.toContain("pw");
+		expect(result.outcome).toBe("ok");
+		// The host id is random base62, so it can spell the two-letter password by accident:
+		// drop it and check every field that could echo a credential instead.
+		const { hostId: _hostId, ...observable } = result;
+		expect(JSON.stringify(observable)).not.toContain("pw");
 	});
 });
 

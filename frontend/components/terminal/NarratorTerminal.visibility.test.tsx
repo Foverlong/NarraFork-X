@@ -8,14 +8,27 @@ let lists = 0;
 let viewStateReads = 0;
 let liveGrids = 0;
 const pass = ({ children }: { children?: ReactNode }) => <div>{children}</div>;
+// The terminal tree reaches SshTerminalMenu and TerminalTabBar, so the stand-in needs every
+// primitive they use; a missing name breaks module linking for the whole import graph.
 mock.module("@mantine/core", () => ({
 	ActionIcon: pass,
 	Box: pass,
+	Button: pass,
 	Group: pass,
+	Menu: Object.assign(pass, { Target: pass, Dropdown: pass, Label: pass, Item: pass }),
+	Popover: Object.assign(pass, { Target: pass, Dropdown: pass }),
 	Text: pass,
+	TextInput: pass,
 	Tooltip: pass,
+	UnstyledButton: pass,
+	useComputedColorScheme: () => "light",
 }));
-mock.module("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+// NarratorTerminal pulls in the app i18n instance, which registers itself through
+// initReactI18next; a mock without it breaks module linking for the whole import graph.
+mock.module("react-i18next", () => ({
+	initReactI18next: { type: "3rdParty", init: () => undefined },
+	useTranslation: () => ({ t: (key: string) => key }),
+}));
 mock.module("../../hooks/usePlatform", () => ({
 	useTerminalCapability: () => ({ supported: true }),
 }));
@@ -35,6 +48,9 @@ mock.module("../../hooks/useTerminalViewState", () => ({
 		return { data: { activeTabId: "term", layout: "single" }, update: () => {} };
 	},
 }));
+// The menu reads the admin host inventory through TanStack Query; this test exercises
+// visibility only, so it stands in for the menu like the other panes below.
+mock.module("./SshTerminalMenu", () => ({ SshTerminalMenu: () => null }));
 mock.module("./LayoutSelector", () => ({ LayoutSelector: () => null }));
 mock.module("./TerminalTabBar", () => ({ TerminalTabBar: () => null }));
 mock.module("./TerminalGrid", () => ({
