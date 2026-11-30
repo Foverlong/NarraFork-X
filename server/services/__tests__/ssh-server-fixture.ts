@@ -5,8 +5,27 @@
  * tests exercise the handshake, host-key observation, authentication and channel setup that the
  * production path uses. Nothing here spawns a binary or opens a socket that leaves loopback.
  */
-import { Server, type Server as SshServer, utils } from "ssh2";
+import { Server, type Server as SshServer } from "ssh2";
 import { fingerprintSha256 } from "../../lib/ssh-known-hosts";
+
+/**
+ * A fixed ed25519 identity for the fixture.
+ *
+ * Generating one per test made the suite flaky: the encoder and the server-side key parser
+ * disagreed about a freshly generated key often enough to fail a run once in a while. A
+ * constant keeps the fixture's identity stable and the handshake deterministic. It is a test
+ * key: it authenticates nothing outside this fixture.
+ */
+const FIXTURE_HOST_KEY = `-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtz
+c2gtZWQyNTUxOQAAACC7V46JMmaWrDOGwZPRg4cTQQO3yKWWjZlJg8yuXn8X5AAA
+AIhuJg/SbiYP0gAAAAtzc2gtZWQyNTUxOQAAACC7V46JMmaWrDOGwZPRg4cTQQO3
+yKWWjZlJg8yuXn8X5AAAAECHzn6TpzlF8m3kiPZ7go/QgLUmUamfCOP28TNLzTyG
+trtXjokyZpasM4bBk9GDhxNBA7fIpZaNmUmDzK5efxfkAAAAAAECAwQF
+-----END OPENSSH PRIVATE KEY-----
+`;
+const FIXTURE_HOST_PUBLIC =
+	"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILtXjokyZpasM4bBk9GDhxNBA7fIpZaNmUmDzK5efxfk";
 
 export interface SshServerFixtureOptions {
 	/** Password the server accepts. Defaults to `pw`. */
@@ -39,7 +58,7 @@ export async function startSshServerFixture(
 	const password = options.password ?? "pw";
 	const keyPair = options.privateKey
 		? { private: options.privateKey, public: "" }
-		: utils.generateKeyPairSync("ed25519");
+		: { private: FIXTURE_HOST_KEY, public: FIXTURE_HOST_PUBLIC };
 	const privateKey = keyPair.private;
 	const publicBlob = keyPair.public.split(/\s+/)[1] ?? "";
 	const fingerprint = publicBlob ? fingerprintSha256(publicBlob) : "";
