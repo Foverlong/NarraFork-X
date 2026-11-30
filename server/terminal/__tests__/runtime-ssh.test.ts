@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { rmSync } from "node:fs";
+import { createIsolatedSshHome } from "../../../tests/ssh-test-home";
 import { setSecretEncryption } from "../../lib/secret-store";
 import { getSshHostStore, resetSshHostStoreForTests } from "../../lib/ssh-hosts-store";
 import { knownHostsFilePath } from "../../lib/ssh-known-hosts";
@@ -34,7 +35,12 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void
 	throw new Error("condition not reached in time");
 }
 
+let sshHome: { restore(): void } | null = null;
+
 beforeEach(() => {
+	// Each SSH test file owns its data directory, so a concurrent file cannot wipe this one's
+	// trust file mid-test.
+	sshHome = createIsolatedSshHome("terminal");
 	setSecretEncryption(true);
 	rmSync(getSshHostStore().filePath, { force: true });
 	rmSync(knownHostsFilePath(), { force: true });
@@ -48,6 +54,8 @@ afterEach(async () => {
 	resetSshHostStoreForTests();
 	setSshHostTransportForTests();
 });
+sshHome?.restore();
+sshHome = null;
 
 describe("an SSH terminal", () => {
 	test("opens a shell on the remote host and shows what it prints", async () => {

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createIsolatedSshHome } from "../../../tests/ssh-test-home";
 import {
 	findKnownHostEntry,
 	fingerprintSha256,
@@ -16,11 +17,17 @@ import {
 const KEY_A = "AAAAC3NzaC1lZDI1NTE5AAAAIL7Z0v6Yp1z1r9bW0v9mYq3Kk1r0h2s4c6n8p0q2s4u6";
 const KEY_B = "AAAAC3NzaC1lZDI1NTE5AAAAIMx1y2z3a4b5c6d7e8f9g0h1i2j3k4l5m6n7o8p9q0r1";
 
+let sshHome: { restore(): void } | null = null;
+
 beforeEach(() => {
+	sshHome = createIsolatedSshHome("known-hosts");
+	sshHome = createIsolatedSshHome("known-hosts");
 	rmSync(knownHostsFilePath(), { force: true });
 });
 
 afterEach(() => {
+	sshHome?.restore();
+	sshHome = null;
 	rmSync(knownHostsFilePath(), { force: true });
 });
 

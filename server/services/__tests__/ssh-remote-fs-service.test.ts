@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { rmSync } from "node:fs";
+import { createIsolatedSshHome } from "../../../tests/ssh-test-home";
 import { setSecretEncryption } from "../../lib/secret-store";
 import { getSshHostStore, resetSshHostStoreForTests } from "../../lib/ssh-hosts-store";
 import { knownHostsFilePath } from "../../lib/ssh-known-hosts";
@@ -48,7 +49,12 @@ function sessionWith(readdir: (path: string) => Promise<SshDirectoryEntry[]>): S
 	};
 }
 
+let sshHome: { restore(): void } | null = null;
+
 beforeEach(() => {
+	// Each SSH test file owns its data directory, so a concurrent file cannot wipe this one's
+	// trust file mid-test.
+	sshHome = createIsolatedSshHome("remote-fs");
 	setSecretEncryption(true);
 	rmSync(getSshHostStore().filePath, { force: true });
 	rmSync(knownHostsFilePath(), { force: true });
@@ -60,6 +66,8 @@ afterEach(() => {
 	rmSync(knownHostsFilePath(), { force: true });
 	resetSshHostStoreForTests();
 });
+sshHome?.restore();
+sshHome = null;
 
 describe("remote parent paths", () => {
 	test("walks up one segment and stops at the root", () => {

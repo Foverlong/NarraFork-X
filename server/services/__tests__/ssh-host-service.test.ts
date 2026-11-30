@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { rmSync } from "node:fs";
+import { createIsolatedSshHome } from "../../../tests/ssh-test-home";
 import { setSecretEncryption } from "../../lib/secret-store";
 import { getSshHostStore, resetSshHostStoreForTests } from "../../lib/ssh-hosts-store";
 import { knownHostsFilePath, trustKnownHostFingerprint } from "../../lib/ssh-known-hosts";
@@ -44,7 +45,12 @@ function createProfile(overrides: Record<string, unknown> = {}) {
 	});
 }
 
+let sshHome: { restore(): void } | null = null;
+
 beforeEach(() => {
+	// Each SSH test file owns its data directory, so a concurrent file cannot wipe this one's
+	// trust file mid-test.
+	sshHome = createIsolatedSshHome("host-service");
 	setSecretEncryption(true);
 	rmSync(getSshHostStore().filePath, { force: true });
 	rmSync(knownHostsFilePath(), { force: true });
@@ -60,6 +66,8 @@ afterEach(async () => {
 	resetSshHostStoreForTests();
 	setSshHostTransportForTests();
 });
+sshHome?.restore();
+sshHome = null;
 
 describe("ssh host summaries", () => {
 	test("never returns a stored secret, only whether one exists", () => {

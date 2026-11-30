@@ -30,6 +30,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useConfirmDialog } from "../../components/common/confirm-dialog-context";
+import { SshRemoteBrowser } from "../../components/ssh/SshRemoteBrowser";
 import { useCurrentUser } from "../../hooks/useAuth";
 import { api } from "../../lib/api";
 import type {
@@ -404,6 +405,7 @@ function SshHostCard({
 					</Group>
 				</Group>
 				<SshTunnelsSection host={host} />
+				<SshRemoteBrowser hostId={host.id} />
 				{probe ? (
 					<Alert
 						color={
@@ -499,7 +501,9 @@ function SshTunnelsSection({ host }: { host: SshHostSummary }) {
 	});
 
 	const tunnels = tunnelsQuery.data?.tunnels ?? [];
-	const keyOnly = host.authType === "privateKey" && !!host.privateKeyPath;
+	// Everything but a bare keyboard-interactive profile can authenticate without a terminal:
+	// the connection is in-process, so a stored password is replayed like a key is.
+	const needsTerminal = host.authType === "keyboardInteractive" && !host.passwordConfigured;
 
 	return (
 		<Card withBorder padding="sm" bg="var(--mantine-color-default-hover)">
@@ -512,9 +516,9 @@ function SshTunnelsSection({ host }: { host: SshHostSummary }) {
 						{open ? t("cancel") : t("sshTunnelCreate")}
 					</Button>
 				</Group>
-				{!keyOnly ? (
+				{needsTerminal ? (
 					<Text size="xs" c="dimmed">
-						{t("sshTunnelKeyOnly")}
+						{t("sshTunnelInteractiveOnly")}
 					</Text>
 				) : open ? (
 					<Group align="flex-end" wrap="wrap">

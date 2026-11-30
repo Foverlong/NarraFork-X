@@ -245,7 +245,10 @@ export async function openSshSession(
 	spec: SshAuthSpec,
 	options: OpenSshSessionOptions = {},
 ): Promise<SshSession> {
-	if (spec.authType === "keyboardInteractive" && !options.allowInteractiveAuth) {
+	// Only a challenge with nothing to answer it is unreachable without a terminal: a
+	// keyboard-interactive profile that still stores a password answers itself, so tunnels and
+	// directory listings work for it too.
+	if (spec.authType === "keyboardInteractive" && !spec.password && !options.allowInteractiveAuth) {
 		throw new SshFailure(
 			"interactive-required",
 			`${spec.host} needs keyboard-interactive authentication, which cannot be answered without a terminal to prompt in`,
