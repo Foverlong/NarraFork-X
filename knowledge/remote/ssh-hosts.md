@@ -53,7 +53,7 @@ keywords:
   - SFTP
   - remote-fs
 status: draft
-verified_at: 3cd8db7a3189bf626cecfbd4dc2e88a2351a734f
+verified_at: 89af66e0a05493a069adc935c97ed7f12b95abd6
 ---
 # SSH 主机
 

@@ -42,7 +42,7 @@ keywords:
   - narrafork-test-
   - HTMLElement.prototype
 status: draft
-verified_at: 4d69bf50aa11b8bfaf6cc4a12a71f118ace320d2
+verified_at: 89af66e0a05493a069adc935c97ed7f12b95abd6
 ---
 # 测试
 
@@ -53,6 +53,7 @@ verified_at: 4d69bf50aa11b8bfaf6cc4a12a71f118ace320d2
 - `tests/preload.ts` 在每个测试进程里：创建临时 HOME/`NARRAFORK_HOME`（`narrafork-test-*`），拒绝指向真实 `~/.narrafork`，设置 `NARRAFORK_TEST=1`，从预迁移的 SQLite 模板播种数据库（`tests/sqlite-template.ts`），并在 `beforeEach/afterEach` 里把 `settings` 单例恢复到预载快照。`tests/preload-isolation.test.ts` 校验这件事，CI 先单独跑它。
 - CI（`.github/workflows/ci.yml`）：static-checks（含知识树检查 `bun scripts/knowledge.ts check`）、build（前端构建 + tsgo + 远程前端构建，产物上传）、tests 四分片（`matrix.shard: [1..4]`）、最后 CI Gate。分片入口 `bun scripts/run-ci-tests.ts --isolate --only-failures --shard=N/4 --parallel=2 --timings=… --update-timings --reporter=junit`；`run-ci-tests.ts:buildNativeTestCommand` 只接受这组固定参数；计时文件 `.github/test-timings.json` 仅作调度提示，bun 仍自行发现全部测试文件。
 - 测试作业会装 zstd/podman/git/ripgrep，拉 `postgres:17-alpine` 镜像，并安装固定版本 Chrome（146.0.7680.31）到 `NF_TEST_CHROMIUM_PATH`；`tests/scripts/ci-workflow.test.ts` 本身断言工作流的权限、动作 pin、各步骤顺序。
+- 需要协议对端的测试用**进程内服务端**，不 spawn 外部程序：`server/services/__tests__/ssh-server-fixture.ts` 起一个 `ssh2.Server`（真握手、密码/keyboard-interactive/publickey、exec、shell），端口由内核分配，断言跑在回环上。这样测的是协商与认证行为，而不是桩的返回值；失败路径（拒绝主机钥匙、错误密码）也要覆盖，并且给服务端挂 `error` 监听，否则被拒的握手会变成未捕获异常让测试挂掉。
 - 浏览器测试：`*.browser.test.ts(x)` 用 `puppeteer-core` + `Bun.build` 打包 `*.browser-fixture.tsx`，在真实 Chrome 中跑（当前约 70 个，例如 `frontend/components/narrator/composer/NarratorComposer.browser.test.ts`）；Chrome 路径取 `NF_TEST_CHROMIUM_PATH`，不存在则 `beforeAll` 抛错。
 - 守卫测试：用 `readFileSync` 读源码文本或枚举目录来保证“某个结构不变量”，命名多为 `*.guard.test.ts`（当前约 30 个，如 `vlist-isolation.guard.test.ts`、`zero-dom-measure.guard.test.ts`、`server/lib/compiled-worker.guard.test.ts`）。它们以字符串引用文件路径，移动/重命名被引用的源文件后类型检查与构建都不会报错，必须全仓搜索旧路径。
 - 轻量 UI 的夹具要 mock 实际新出口：runtime 读取用 `api.getRuntimeSettings` 或播种 `runtimeSettingsQueryOptions().queryKey`（含当前非秘密认证代际的 `settings-runtime` key），不是旧 `[settings]`；UI prefs 用 `/user-preferences/ui`/`getUIPreferences` 与 `[user-preferences, ui, userId, authGeneration]`。先建立测试凭据并通过当前代际的 auth/me 或登录结果确认身份，再播种对应缓存；不得把原始令牌写进 queryKey 或测试快照。typed RuntimeSettings 包括 revision、outline、requestEvidence 和三态 readiness；不要靠旧完整缓存或匿名身份让开关/授权测试假绿（Spec/outline/插件浮层夹具共用该契约）。
