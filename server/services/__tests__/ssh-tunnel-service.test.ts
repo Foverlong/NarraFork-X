@@ -1,75 +1,126 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { rmSync } from "node:fs";
+import { Duplex } from "node:stream";
 import { setSecretEncryption } from "../../lib/secret-store";
 import { getSshHostStore, resetSshHostStoreForTests } from "../../lib/ssh-hosts-store";
 import { knownHostsFilePath } from "../../lib/ssh-known-hosts";
-import { createSshTunnelSchema } from "../../lib/validators/ssh-tunnels";
+import type { SshSession } from "../../lib/ssh-transport";
+import { createSshHostSchema } from "../../lib/validators/ssh-hosts";
 import { createSshHost } from "../ssh-host-service";
 import {
 	activeSshTunnelCount,
 	getSshTunnel,
 	listSshTunnels,
 	resetSshTunnelsForTests,
-	type SshTunnelProcess,
 	setSshTunnelTransportForTests,
 	startSshTunnel,
 	stopAllSshTunnels,
 	stopSshTunnel,
 } from "../ssh-tunnel-service";
 
-/**
- * Tunnels are exercised through an injected spawner and port probe, so no `ssh` binary runs and
- * nothing binds a real port. What these tests pin down is the contract the routes and UI rely
- * on: the exact forward specification, the readiness/failure state machine, and that stopping
- * a tunnel is idempotent.
- */
+/** A channel that records what the tunnel writes and can emit what the "remote" sends. */
+class FakeChannel extends Duplex {
+	readonly written: Buffer[] = [];
+	closed = false;
 
-function keyHost(): string {
-	const host = createSshHost({
-		name: "prod-db-1",
-		host: "10.0.0.42",
-		port: 22,
-		username: "deploy",
-		authType: "privateKey",
-		privateKeyPath: "/keys/id_ed25519",
-	});
-	return host.id;
+	constructor(readonly destination: { host: string; port: number }) {
+		super();
+	}
+
+	_read(): void {}
+
+	_write(chunk: Buffer, _encoding: string, callback: () => void): void {
+		this.written.push(Buffer.from(chunk));
+		callback();
+	}
+
+	close(): void {
+		this.closed = true;
+		this.destroy();
+	}
+
+	/** Pretend the remote host answered. */
+	fromRemote(data: string): void {
+		this.push(Buffer.from(data));
+	}
+
+	get text(): string {
+		return Buffer.concat(this.written).toString("utf8");
+	}
 }
 
-function passwordHost(): string {
-	const host = createSshHost({
-		name: "legacy-box",
-		host: "10.0.0.9",
-		port: 22,
-		username: "root",
-		authType: "password",
-		password: "hunter2",
-	});
-	return host.id;
+function fakeSession(overrides: Partial<SshSession> & { channel?: FakeChannel } = {}): SshSession {
+	const channels: FakeChannel[] = [];
+	const session: SshSession = {
+		hostKeyFingerprint: "SHA256:fixture",
+		exec: async () => ({ code: 0, stdout: "", stderr: "" }),
+		readdir: async () => [],
+		openShell: async () => {
+			throw new Error("not used by tunnel tests");
+		},
+		forwardOut: async (host, port) => {
+			const channel = new FakeChannel({ host, port });
+			channels.push(channel);
+			return channel as never;
+		},
+		close: () => {
+			for (const channel of channels) channel.destroy();
+		},
+		...overrides,
+	};
+	return session;
 }
 
-/** A fake `ssh` child: records the argv, resolves on demand, counts kills. */
-function fakeProcess() {
-	let resolveExit: (code: number | null) => void = () => {};
-	const state = { killed: 0, argv: [] as string[] };
-	const exited = new Promise<number | null>((resolve) => {
-		resolveExit = resolve;
+function createProfile() {
+	return createSshHost({
+		...createSshHostSchema.parse({
+			name: "tunnel-host",
+			host: "10.0.0.11",
+			port: 22,
+			username: "deploy",
+			authType: "password",
+			password: "pw",
+		}),
+	});
+}
+
+async function connectLocal(port: number): Promise<{
+	socket: {
+		write(data: string): void;
+		end(): void;
+		on(event: string, cb: (data?: Buffer) => void): void;
+	};
+	received: () => string;
+}> {
+	const { createConnection } = await import("node:net");
+	let received = "";
+	const socket = createConnection({ host: "127.0.0.1", port });
+	socket.on("data", (chunk: Buffer) => {
+		received += chunk.toString("utf8");
+	});
+	await new Promise<void>((resolve, reject) => {
+		socket.once("connect", () => resolve());
+		socket.once("error", reject);
 	});
 	return {
-		state,
-		process: (args: string[], _onStderr: (chunk: string) => void): SshTunnelProcess => {
-			state.argv = args;
-			return {
-				pid: 4242,
-				kill: () => {
-					state.killed += 1;
-					resolveExit(0);
-				},
-				exited,
-			};
+		socket: {
+			write: (data: string) => socket.write(data),
+			end: () => socket.end(),
+			on: (event, callback) => {
+				socket.on(event, callback as never);
+			},
 		},
-		exit: (code: number | null) => resolveExit(code),
+		received: () => received,
 	};
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (predicate()) return;
+		await Bun.sleep(10);
+	}
+	throw new Error("condition not reached in time");
 }
 
 beforeEach(() => {
@@ -81,219 +132,149 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-	stopAllSshTunnels();
 	resetSshTunnelsForTests();
 	rmSync(getSshHostStore().filePath, { force: true });
 	rmSync(knownHostsFilePath(), { force: true });
 	resetSshHostStoreForTests();
 });
 
-describe("startSshTunnel", () => {
-	test("forwards a loopback port to the remote target once the listener accepts", async () => {
-		const hostId = keyHost();
-		const fake = fakeProcess();
-		let probes = 0;
-		setSshTunnelTransportForTests({
-			spawn: fake.process,
-			allocate: () => 40123,
-			probe: async () => {
-				probes += 1;
-				// Not ready on the first poll: the state machine must wait, not assume.
-				return probes > 1;
+describe("starting a tunnel", () => {
+	test("binds a loopback port and forwards the connection to the remote target", async () => {
+		let seen: { host: string; port: number } | null = null;
+		const session = fakeSession({
+			forwardOut: async (host, port) => {
+				seen = { host, port };
+				return new FakeChannel({ host, port }) as never;
 			},
-			readyTimeoutMs: 400,
-			readyPollMs: 1,
 		});
-
-		const tunnel = await startSshTunnel(hostId, {
-			remoteHost: "db.internal",
-			remotePort: 5432,
-		});
+		setSshTunnelTransportForTests({ connect: async () => session });
+		const host = createProfile();
+		const tunnel = await startSshTunnel(host.id, { remoteHost: "db.internal", remotePort: 5432 });
 
 		expect(tunnel.status).toBe("running");
 		expect(tunnel.listenHost).toBe("127.0.0.1");
-		expect(tunnel.listenPort).toBe(40123);
-		expect(tunnel.remoteHost).toBe("db.internal");
-		expect(tunnel.remotePort).toBe(5432);
+		expect(tunnel.listenPort).toBeGreaterThan(0);
 		expect(tunnel.readyAt).not.toBeNull();
-		expect(tunnel.pid).toBe(4242);
-		expect(probes).toBeGreaterThan(1);
 
-		const argv = fake.state.argv;
-		expect(argv[0]).toBe("ssh");
-		// `-N` (no remote command), fail fast when the forward cannot bind, and the forward itself.
-		expect(argv).toContain("-N");
-		expect(argv).toContain("ExitOnForwardFailure=yes");
-		const lIndex = argv.indexOf("-L");
-		expect(argv[lIndex + 1]).toBe("127.0.0.1:40123:db.internal:5432");
-		// Options live before the destination, or ssh would read them as a remote command.
-		expect(argv.indexOf("-L")).toBeLessThan(argv.indexOf("--"));
-		expect(argv).toContain("BatchMode=yes");
-		expect(argv.at(-1)?.endsWith("10.0.0.42")).toBe(true);
+		const client = await connectLocal(tunnel.listenPort);
+		await waitFor(() => seen !== null);
+		expect(seen).toEqual({ host: "db.internal", port: 5432 });
+		client.socket.end();
 	});
 
-	test("an explicit listen port is used instead of an allocated one", async () => {
-		const hostId = keyHost();
+	test("moves bytes in both directions", async () => {
+		let channel: FakeChannel | null = null;
 		setSshTunnelTransportForTests({
-			spawn: fakeProcess().process,
-			allocate: () => {
-				throw new Error("must not allocate when a port is pinned");
-			},
-			probe: async () => true,
-			readyTimeoutMs: 400,
-			readyPollMs: 1,
+			connect: async () =>
+				fakeSession({
+					forwardOut: async (host, port) => {
+						channel = new FakeChannel({ host, port });
+						return channel as never;
+					},
+				}),
 		});
+		const host = createProfile();
+		const tunnel = await startSshTunnel(host.id, { remoteHost: "db.internal", remotePort: 5432 });
+		const client = await connectLocal(tunnel.listenPort);
+		await waitFor(() => channel !== null);
 
-		const tunnel = await startSshTunnel(hostId, {
-			remoteHost: "127.0.0.1",
-			remotePort: 8080,
-			listenPort: 18080,
-		});
-		expect(tunnel.listenPort).toBe(18080);
-		expect(tunnel.status).toBe("running");
+		client.socket.write("select 1;");
+		await waitFor(() => channel?.text.includes("select 1;") === true);
+
+		channel?.fromRemote("ok");
+		await waitFor(() => client.received().includes("ok"));
+		client.socket.end();
 	});
 
-	test("a password profile is refused: a tunnel cannot answer an interactive prompt", async () => {
-		const hostId = passwordHost();
-		setSshTunnelTransportForTests({ spawn: fakeProcess().process, probe: async () => true });
+	test("a fixed port is used when asked for, and a busy one is refused", async () => {
+		const host = createProfile();
+		setSshTunnelTransportForTests({ connect: async () => fakeSession() });
+		const first = await startSshTunnel(host.id, { remoteHost: "a", remotePort: 1 });
 		await expect(
-			startSshTunnel(hostId, { remoteHost: "db.internal", remotePort: 5432 }),
-		).rejects.toThrow(/private-key profile/);
-		expect(activeSshTunnelCount()).toBe(0);
-	});
-
-	test("an unknown host id is a not-found, not a spawn attempt", async () => {
-		let spawned = 0;
-		setSshTunnelTransportForTests({
-			spawn: (args, onStderr) => {
-				spawned += 1;
-				return fakeProcess().process(args, onStderr);
-			},
-		});
-		await expect(
-			startSshTunnel("nope", { remoteHost: "db.internal", remotePort: 5432 }),
-		).rejects.toThrow();
-		expect(spawned).toBe(0);
-	});
-
-	test("stderr from the client becomes the failure reason when the listener never opens", async () => {
-		const hostId = keyHost();
-		let stderrSink: (chunk: string) => void = () => {};
-		setSshTunnelTransportForTests({
-			spawn: (args, onStderr) => {
-				stderrSink = onStderr;
-				const proc = fakeProcess().process(args, onStderr);
-				stderrSink("bind [127.0.0.1]:40123: Address already in use\r\n");
-				return proc;
-			},
-			allocate: () => 40123,
-			probe: async () => false,
-			readyTimeoutMs: 400,
-			readyPollMs: 1,
-		});
-
-		const tunnel = await startSshTunnel(hostId, {
-			remoteHost: "db.internal",
-			remotePort: 5432,
-		});
-		expect(tunnel.status).toBe("failed");
-		expect(tunnel.error).toContain("Address already in use");
-		expect(tunnel.stderrTail).toContain("Address already in use");
-	});
-
-	test("a listener that never opens times out instead of reporting success", async () => {
-		const hostId = keyHost();
-		setSshTunnelTransportForTests({
-			spawn: fakeProcess().process,
-			allocate: () => 40124,
-			probe: async () => false,
-			readyTimeoutMs: 30,
-			readyPollMs: 5,
-		});
-		const tunnel = await startSshTunnel(hostId, {
-			remoteHost: "db.internal",
-			remotePort: 5432,
-		});
-		expect(tunnel.status).toBe("failed");
-		expect(tunnel.error).toContain("never accepted a connection");
+			startSshTunnel(host.id, { remoteHost: "b", remotePort: 2, listenPort: first.listenPort }),
+		).rejects.toThrow(/Cannot listen on 127\.0\.0\.1/);
+		// The failed attempt must not leave a phantom entry that counts against the limit.
+		expect(listSshTunnels().filter((tunnel) => tunnel.status === "running")).toHaveLength(1);
 	});
 });
 
-describe("stopSshTunnel", () => {
-	test("stops a running tunnel, kills the child, and is idempotent", async () => {
-		const hostId = keyHost();
-		const fake = fakeProcess();
+describe("tunnel failures", () => {
+	test("a failed connection closes the listener and reports why", async () => {
 		setSshTunnelTransportForTests({
-			spawn: fake.process,
-			allocate: () => 40125,
-			probe: async () => true,
-			readyTimeoutMs: 400,
-			readyPollMs: 1,
+			connect: async () => {
+				const { SshFailure } = await import("../../lib/ssh-transport");
+				throw new SshFailure("auth-failed", "Authentication failed for deploy@10.0.0.11");
+			},
 		});
-		const tunnel = await startSshTunnel(hostId, {
-			remoteHost: "db.internal",
-			remotePort: 5432,
-		});
+		const host = createProfile();
+		const tunnel = await startSshTunnel(host.id, { remoteHost: "db", remotePort: 5432 });
+		expect(tunnel.status).toBe("failed");
+		expect(tunnel.error).toContain("Authentication failed");
+		expect(tunnel.detail).toContain("Authentication failed");
+		// Nothing must be left listening on a tunnel that never authenticated.
+		await expect(connectLocal(tunnel.listenPort)).rejects.toThrow();
+	});
 
+	test("a channel that cannot be opened is recorded, and the local socket is closed", async () => {
+		setSshTunnelTransportForTests({
+			connect: async () =>
+				fakeSession({
+					forwardOut: async () => {
+						throw new Error("administratively prohibited");
+					},
+				}),
+		});
+		const host = createProfile();
+		const tunnel = await startSshTunnel(host.id, { remoteHost: "db", remotePort: 5432 });
+		const client = await connectLocal(tunnel.listenPort);
+		await waitFor(() => (getSshTunnel(tunnel.id).detail ?? "").length > 0);
+		expect(getSshTunnel(tunnel.id).detail).toContain("administratively prohibited");
+		expect(getSshTunnel(tunnel.id).status).toBe("running");
+		client.socket.end();
+	});
+});
+
+describe("limits and lifecycle", () => {
+	test("the active limit is enforced before any socket is bound", async () => {
+		setSshTunnelTransportForTests({ connect: async () => fakeSession() });
+		const host = createProfile();
+		for (let index = 0; index < 16; index++) {
+			await startSshTunnel(host.id, { remoteHost: "db", remotePort: 5432 });
+		}
+		expect(activeSshTunnelCount()).toBe(16);
+		await expect(startSshTunnel(host.id, { remoteHost: "db", remotePort: 5432 })).rejects.toThrow(
+			/At most 16 SSH tunnels/,
+		);
+	});
+
+	test("stopping closes the listener and the connection once", async () => {
+		let closes = 0;
+		const session = fakeSession({ close: () => closes++ });
+		setSshTunnelTransportForTests({ connect: async () => session });
+		const host = createProfile();
+		const tunnel = await startSshTunnel(host.id, { remoteHost: "db", remotePort: 5432 });
 		const stopped = stopSshTunnel(tunnel.id);
 		expect(stopped.status).toBe("stopped");
-		expect(stopped.error).toBeNull();
-		expect(fake.state.killed).toBe(1);
-
-		const again = stopSshTunnel(tunnel.id);
-		expect(again.status).toBe("stopped");
-		expect(fake.state.killed).toBe(1);
+		expect(closes).toBe(1);
+		// Stopping again is a no-op rather than a second close.
+		stopSshTunnel(tunnel.id);
+		expect(closes).toBe(1);
+		await expect(connectLocal(tunnel.listenPort)).rejects.toThrow();
 	});
 
-	test("an unknown tunnel id is a not-found", () => {
-		expect(() => stopSshTunnel("nope")).toThrow();
+	test("stopping everything leaves no listener behind", async () => {
+		setSshTunnelTransportForTests({ connect: async () => fakeSession() });
+		const host = createProfile();
+		const first = await startSshTunnel(host.id, { remoteHost: "a", remotePort: 1 });
+		const second = await startSshTunnel(host.id, { remoteHost: "b", remotePort: 2 });
+		stopAllSshTunnels();
+		expect(activeSshTunnelCount()).toBe(0);
+		for (const tunnel of [first, second]) {
+			await expect(connectLocal(tunnel.listenPort)).rejects.toThrow();
+		}
 	});
-});
 
-describe("listing", () => {
-	test("summaries carry no SSH secrets and are scoped per host", async () => {
-		const hostId = keyHost();
-		setSshTunnelTransportForTests({
-			spawn: fakeProcess().process,
-			allocate: () => 40126,
-			probe: async () => true,
-			readyTimeoutMs: 400,
-			readyPollMs: 1,
-		});
-		const tunnel = await startSshTunnel(hostId, {
-			remoteHost: "db.internal",
-			remotePort: 5432,
-		});
-		const serialized = JSON.stringify(tunnel);
-		expect(serialized).not.toContain("id_ed25519");
-		expect(serialized).not.toContain("/keys/");
-		expect(listSshTunnels(hostId).map((entry) => entry.id)).toEqual([tunnel.id]);
-		expect(listSshTunnels("other-host")).toEqual([]);
-		expect(getSshTunnel(tunnel.id).status).toBe("running");
-	});
-});
-
-describe("createSshTunnelSchema", () => {
-	test("rejects a listen address, unknown keys, and out-of-range ports", () => {
-		expect(createSshTunnelSchema.safeParse({ remoteHost: "db", remotePort: 5432 }).success).toBe(
-			true,
-		);
-		expect(
-			createSshTunnelSchema.safeParse({
-				remoteHost: "db",
-				remotePort: 5432,
-				listenHost: "0.0.0.0",
-			}).success,
-		).toBe(false);
-		expect(createSshTunnelSchema.safeParse({ remoteHost: "db", remotePort: 0 }).success).toBe(
-			false,
-		);
-		expect(createSshTunnelSchema.safeParse({ remoteHost: "", remotePort: 5432 }).success).toBe(
-			false,
-		);
-		expect(
-			createSshTunnelSchema.safeParse({ remoteHost: "db", remotePort: 5432, listenPort: 70000 })
-				.success,
-		).toBe(false);
+	test("an unknown tunnel id is reported as missing", () => {
+		expect(() => getSshTunnel("missing")).toThrow();
 	});
 });

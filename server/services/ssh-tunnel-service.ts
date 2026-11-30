@@ -7,140 +7,77 @@ import { NotFoundError, ValidationError } from "../lib/errors";
 import { generateId } from "../lib/id";
 import { logger } from "../lib/logger";
 import { registerPostShutdownHook } from "../lib/post-shutdown-hooks";
-import { buildSshArgs, requireBatchSshHost } from "./ssh-host-service";
+import { classifySshError, type SshSession } from "../lib/ssh-transport";
+import { connectSshHost, getStoredSshHost } from "./ssh-host-service";
 
 /**
- * Local port forwarding, one `ssh -N -L` child process per tunnel.
+ * Local port forwarding, in-process.
  *
- * Design decisions that matter:
+ * One SSH connection per tunnel; every accepted local socket becomes a channel on it. Compared
+ * with spawning `ssh -N -L`, the lifetimes line up by construction: the listener and the
+ * connection are owned by the same object, so a dropped connection cannot leave a listener
+ * accepting into nothing, and stopping closes both halves once.
+ *
+ * Decisions that matter:
  * - The listener binds loopback only. Exposing a tunnel on the LAN would hand every peer a
  *   route into whatever the SSH server can reach, which is a different (much larger) feature.
- * - Non-interactive only: a tunnel needs `BatchMode`, so a password profile is refused up
- *   front instead of failing as "permission denied" minutes later.
- * - The child is killed on server shutdown; a tunnel outliving its NarraFork would be an
+ * - The port is bound before connecting, so "port already in use" is reported in milliseconds
+ *   instead of after a handshake. Sockets that arrive while the connection is still being
+ *   authenticated wait on that promise rather than being dropped.
+ * - Channels per tunnel are capped; an unbounded fan-out is how one local port exhausts the
+ *   server's channel budget.
+ * - The connection is closed on server shutdown: a tunnel outliving its NarraFork would be an
  *   unattended listener with nobody left to close it.
  */
 
 const LISTEN_HOST = "127.0.0.1";
-const READY_TIMEOUT_MS = 12_000;
-const READY_POLL_MS = 120;
+const CONNECT_TIMEOUT_MS = 12_000;
+const MAX_PENDING_BYTES = 64 * 1024;
 
-export interface SshTunnelProcess {
-	pid: number | null;
-	kill(signal?: number): void;
-	exited: Promise<number | null>;
+interface LocalSocket {
+	write(data: string | Uint8Array): number;
+	end(): void;
 }
 
-export type SshTunnelSpawner = (
-	args: string[],
-	onStderr: (chunk: string) => void,
-) => SshTunnelProcess;
-
-const defaultSpawner: SshTunnelSpawner = (args, onStderr) => {
-	const proc = Bun.spawn(args, {
-		stdin: "ignore",
-		stdout: "ignore",
-		stderr: "pipe",
-		env: { ...process.env, LC_ALL: "C" },
-	});
-	void (async () => {
-		const reader = proc.stderr.getReader();
-		const decoder = new TextDecoder();
-		try {
-			for (;;) {
-				const { done, value } = await reader.read();
-				if (done) break;
-				if (value) onStderr(decoder.decode(value, { stream: true }));
-			}
-		} catch {
-			// The stream is torn down with the process; the exit watcher reports the outcome.
-		}
-	})();
-	return {
-		pid: proc.pid ?? null,
-		kill: (signal) => proc.kill(signal),
-		exited: proc.exited,
-	};
-};
-
-/** Whether something accepts connections on a loopback port right now. */
-async function probeLoopbackPort(port: number, timeoutMs = 400): Promise<boolean> {
-	return await new Promise<boolean>((resolve) => {
-		let settled = false;
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		const finish = (open: boolean, socket?: { end(): void }) => {
-			if (settled) return;
-			settled = true;
-			if (timer) clearTimeout(timer);
-			socket?.end();
-			resolve(open);
-		};
-		timer = setTimeout(() => finish(false), timeoutMs);
-		Bun.connect({
-			hostname: LISTEN_HOST,
-			port,
-			socket: {
-				open(socket) {
-					finish(true, socket);
-				},
-				data() {},
-				error() {
-					finish(false);
-				},
-				close() {
-					finish(false);
-				},
-				connectError() {
-					finish(false);
-				},
-			},
-		}).catch(() => finish(false));
-	});
+interface ForwardedChannel {
+	write(data: Uint8Array): void;
+	close(): void;
 }
 
-/** Ask the kernel for a free loopback port, then release it for `ssh` to bind. */
-function allocateLoopbackPort(): number {
-	const listener = Bun.listen({
-		hostname: LISTEN_HOST,
-		port: 0,
-		socket: {
-			open() {},
-			data() {},
-		},
-	});
-	const port = listener.port;
-	listener.stop(true);
-	return port;
+interface TunnelListener {
+	stop(closeActiveConnections?: boolean): void;
+	readonly port: number;
 }
 
 interface ActiveTunnel extends SshTunnelSummary {
-	proc: SshTunnelProcess | null;
-	/** Set when this server asked the process to stop, so its exit is not reported as a failure. */
-	stoppedByUs: boolean;
+	session: SshSession | null;
+	listener: TunnelListener | null;
+	/** Resolves once the connection attempt settled, so early sockets can wait instead of crash. */
+	ready: Promise<void>;
+	channels: number;
 }
 
 const tunnels = new Map<string, ActiveTunnel>();
-let spawnTunnel: SshTunnelSpawner = defaultSpawner;
-let probePort: (port: number) => Promise<boolean> = probeLoopbackPort;
-let allocatePort: () => number = allocateLoopbackPort;
-let readyTimeoutMs = READY_TIMEOUT_MS;
-let readyPollMs = READY_POLL_MS;
+/** Per-socket channel and its pre-open buffer. */
+const socketChannels = new WeakMap<object, ForwardedChannel>();
+const socketPending = new WeakMap<object, Uint8Array[]>();
 let shutdownHookRegistered = false;
 
-/** Tests replace process spawning and port probing so no `ssh` binary or socket is needed. */
-export function setSshTunnelTransportForTests(transport?: {
-	spawn?: SshTunnelSpawner;
-	probe?: (port: number) => Promise<boolean>;
-	allocate?: () => number;
-	/** Readiness window; tests shrink it so the failure path does not take 12 s. */
-	readyTimeoutMs?: number;
-	readyPollMs?: number;
-}): void {
-	spawnTunnel = transport?.spawn ?? defaultSpawner;
-	probePort = transport?.probe ?? probeLoopbackPort;
-	allocatePort = transport?.allocate ?? allocateLoopbackPort;
-	readyTimeoutMs = transport?.readyTimeoutMs ?? READY_TIMEOUT_MS;
-	readyPollMs = transport?.readyPollMs ?? READY_POLL_MS;
+/**
+ * Open one authenticated session for a tunnel.
+ *
+ * Exposed for tests: they substitute a session whose `forwardOut` returns an in-memory stream,
+ * so the forwarding logic runs without a server.
+ */
+export type SshTunnelConnector = (hostId: string) => Promise<SshSession>;
+
+const defaultConnector: SshTunnelConnector = (hostId) =>
+	connectSshHost(hostId, { timeoutMs: CONNECT_TIMEOUT_MS });
+
+let connectTunnel: SshTunnelConnector = defaultConnector;
+
+export function setSshTunnelTransportForTests(transport?: { connect?: SshTunnelConnector }): void {
+	connectTunnel = transport?.connect ?? defaultConnector;
 }
 
 function toSummary(tunnel: ActiveTunnel): SshTunnelSummary {
@@ -153,12 +90,11 @@ function toSummary(tunnel: ActiveTunnel): SshTunnelSummary {
 		listenPort: tunnel.listenPort,
 		remoteHost: tunnel.remoteHost,
 		remotePort: tunnel.remotePort,
-		pid: tunnel.proc?.pid ?? null,
 		createdAt: tunnel.createdAt,
 		readyAt: tunnel.readyAt,
 		stoppedAt: tunnel.stoppedAt,
 		error: tunnel.error,
-		stderrTail: tunnel.stderrTail,
+		detail: tunnel.detail,
 	};
 }
 
@@ -174,12 +110,12 @@ function pruneFinished(): void {
 	}
 }
 
-function appendStderr(tunnel: ActiveTunnel, chunk: string): void {
+function recordDetail(tunnel: ActiveTunnel, chunk: string): void {
 	if (!chunk) return;
-	const next = `${tunnel.stderrTail ?? ""}${chunk}`;
-	tunnel.stderrTail =
-		next.length > SSH_TUNNEL_LIMITS.stderrTail
-			? next.slice(next.length - SSH_TUNNEL_LIMITS.stderrTail)
+	const next = `${tunnel.detail ?? ""}${chunk}`;
+	tunnel.detail =
+		next.length > SSH_TUNNEL_LIMITS.detailBytes
+			? next.slice(next.length - SSH_TUNNEL_LIMITS.detailBytes)
 			: next;
 }
 
@@ -188,18 +124,132 @@ function ensureShutdownHook(): void {
 	shutdownHookRegistered = true;
 	registerPostShutdownHook("ssh-tunnels", () => {
 		for (const tunnel of tunnels.values()) {
-			if (!tunnel.proc || tunnel.status === "stopped" || tunnel.status === "failed") continue;
-			tunnel.stoppedByUs = true;
-			try {
-				tunnel.proc.kill();
-			} catch (error) {
-				logger.warn("Failed to stop SSH tunnel at shutdown", {
-					tunnelId: tunnel.id,
-					error: error instanceof Error ? error.message : String(error),
-				});
-			}
+			if (tunnel.status === "stopped" || tunnel.status === "failed") continue;
+			closeTunnel(tunnel);
+			tunnel.status = "stopped";
+			tunnel.stoppedAt = new Date().toISOString();
 		}
 	});
+}
+
+/** Close both halves of a tunnel; safe to call twice. */
+function closeTunnel(tunnel: ActiveTunnel): void {
+	try {
+		tunnel.listener?.stop(true);
+	} catch (error) {
+		logger.warn("Failed to close the SSH tunnel listener", {
+			tunnelId: tunnel.id,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+	tunnel.listener = null;
+	try {
+		tunnel.session?.close();
+	} catch {
+		// Already gone.
+	}
+	tunnel.session = null;
+	tunnel.channels = 0;
+}
+
+/** Turn one accepted local socket into a channel, forwarding both directions. */
+async function forwardSocket(
+	tunnel: ActiveTunnel,
+	socket: LocalSocket,
+	key: object,
+): Promise<void> {
+	if (tunnel.channels >= SSH_TUNNEL_LIMITS.channels) {
+		socket.end();
+		return;
+	}
+	tunnel.channels++;
+	let released = false;
+	const release = () => {
+		if (released) return;
+		released = true;
+		tunnel.channels = Math.max(0, tunnel.channels - 1);
+	};
+
+	await tunnel.ready;
+	const session = tunnel.session;
+	if (!session || tunnel.status !== "running") {
+		release();
+		socket.end();
+		return;
+	}
+
+	try {
+		const channel = await session.forwardOut(tunnel.remoteHost, tunnel.remotePort);
+		const queued = socketPending.get(key) ?? [];
+		socketPending.delete(key);
+		let queuedBytes = 0;
+		for (const chunk of queued) {
+			queuedBytes += chunk.length;
+			if (queuedBytes > MAX_PENDING_BYTES) break;
+			channel.write(chunk);
+		}
+		channel.on("data", (chunk: Buffer) => socket.write(chunk));
+		channel.on("close", () => {
+			release();
+			socket.end();
+		});
+		channel.on("error", (error: Error) => {
+			recordDetail(tunnel, error.message);
+			release();
+			socket.end();
+		});
+		socketChannels.set(key, {
+			write: (data: Uint8Array) => channel.write(Buffer.from(data)),
+			close: () => channel.close(),
+		});
+	} catch (error) {
+		socketPending.delete(key);
+		recordDetail(tunnel, classifySshError(error).message);
+		release();
+		socket.end();
+	}
+}
+
+/** Bind the loopback port first, so a busy port fails before any SSH work happens. */
+function bindListener(tunnel: ActiveTunnel, requestedPort: number): TunnelListener {
+	try {
+		return Bun.listen({
+			hostname: LISTEN_HOST,
+			port: requestedPort,
+			socket: {
+				open(socket) {
+					void forwardSocket(tunnel, socket, socket);
+				},
+				data(socket, data) {
+					const channel = socketChannels.get(socket);
+					if (channel) {
+						channel.write(new Uint8Array(data));
+						return;
+					}
+					// Not forwarded yet: keep the bytes until the channel exists, bounded.
+					const queued = socketPending.get(socket) ?? [];
+					queued.push(new Uint8Array(data));
+					socketPending.set(socket, queued);
+				},
+				close(socket) {
+					socketChannels.get(socket)?.close();
+					socketChannels.delete(socket);
+					socketPending.delete(socket);
+				},
+				error(socket) {
+					socketChannels.get(socket)?.close();
+					socketChannels.delete(socket);
+					socketPending.delete(socket);
+				},
+			},
+		});
+	} catch (error) {
+		throw new ValidationError(
+			`Cannot listen on ${LISTEN_HOST}:${requestedPort}: ${
+				error instanceof Error ? error.message : String(error)
+			}`,
+		);
+	}
 }
 
 export function listSshTunnels(hostId?: string): SshTunnelSummary[] {
@@ -226,7 +276,7 @@ export async function startSshTunnel(
 	input: CreateSshTunnelInput,
 ): Promise<SshTunnelSummary> {
 	ensureShutdownHook();
-	const host = requireBatchSshHost(hostId);
+	const host = getStoredSshHost(hostId);
 	if (input.remoteHost.trim() === "") throw new ValidationError("remoteHost is required");
 	if (activeSshTunnelCount() >= SSH_TUNNEL_LIMITS.active) {
 		throw new ValidationError(
@@ -234,128 +284,66 @@ export async function startSshTunnel(
 		);
 	}
 
-	const listenPort = input.listenPort ?? allocatePort();
-	const args = [
-		"ssh",
-		...buildSshArgs(host, {
-			timeoutMs: readyTimeoutMs,
-			batch: true,
-			extraOptions: [
-				"-N",
-				"-o",
-				"ExitOnForwardFailure=yes",
-				"-L",
-				`${LISTEN_HOST}:${listenPort}:${input.remoteHost}:${input.remotePort}`,
-			],
-		}),
-	];
-
+	let resolveReady: () => void = () => {};
+	const ready = new Promise<void>((resolve) => {
+		resolveReady = resolve;
+	});
 	const tunnel: ActiveTunnel = {
 		id: generateId(),
 		hostId,
 		hostName: host.name,
 		status: "starting",
 		listenHost: LISTEN_HOST,
-		listenPort,
-		remoteHost: input.remoteHost,
+		listenPort: input.listenPort ?? 0,
+		remoteHost: input.remoteHost.trim(),
 		remotePort: input.remotePort,
-		pid: null,
 		createdAt: new Date().toISOString(),
 		readyAt: null,
 		stoppedAt: null,
 		error: null,
-		stderrTail: null,
-		proc: null,
-		stoppedByUs: false,
+		detail: null,
+		session: null,
+		listener: null,
+		ready,
+		channels: 0,
 	};
 	tunnels.set(tunnel.id, tunnel);
 	pruneFinished();
 
-	const markFailed = (message: string) => {
-		if (tunnel.status === "stopped" || tunnel.status === "failed") return;
-		tunnel.status = "failed";
-		tunnel.error = message;
-		tunnel.stoppedAt = new Date().toISOString();
-		tunnel.stoppedByUs = true;
-		try {
-			tunnel.proc?.kill();
-		} catch {
-			// Already gone.
-		}
-	};
+	const listener = bindListener(tunnel, input.listenPort ?? 0);
+	tunnel.listener = listener;
+	tunnel.listenPort = listener.port;
 
 	try {
-		tunnel.proc = spawnTunnel(args, (chunk) => appendStderr(tunnel, chunk));
+		tunnel.session = await connectTunnel(hostId);
 	} catch (error) {
+		const failure = classifySshError(error);
 		tunnel.status = "failed";
-		tunnel.error = error instanceof Error ? error.message : String(error);
-		tunnel.stoppedAt = tunnel.createdAt;
-		throw new ValidationError(`Could not start the SSH client: ${tunnel.error}`);
-	}
-	tunnel.pid = tunnel.proc.pid;
-
-	const exitOutcome = tunnel.proc.exited.then((code) => {
-		if (tunnel.stoppedByUs) return;
-		if (tunnel.status === "starting") {
-			markFailed(
-				tunnel.stderrTail?.trim().slice(-300) ||
-					`The SSH client exited before the tunnel was ready (code ${code ?? "?"})`,
-			);
-			return;
-		}
-		if (code === 0) {
-			tunnel.status = "stopped";
-			tunnel.stoppedAt = new Date().toISOString();
-			tunnel.error = "The SSH session ended";
-			return;
-		}
-		const previous = tunnel.status;
-		tunnel.status = "failed";
+		tunnel.error = failure.message;
 		tunnel.stoppedAt = new Date().toISOString();
-		tunnel.error =
-			tunnel.stderrTail?.trim().slice(-300) || `The SSH client exited (code ${code ?? "?"})`;
-		logger.warn("SSH tunnel exited", { tunnelId: tunnel.id, code, previous });
-	});
-
-	const deadline = Date.now() + readyTimeoutMs;
-	for (;;) {
-		if (tunnel.status === "failed" || tunnel.status === "stopped") {
-			await exitOutcome;
-			return toSummary(tunnel);
-		}
-		if (await probePort(listenPort)) {
-			tunnel.status = "running";
-			tunnel.readyAt = new Date().toISOString();
-			logger.info("SSH tunnel ready", {
-				tunnelId: tunnel.id,
-				hostId,
-				listenPort,
-				remote: `${input.remoteHost}:${input.remotePort}`,
-			});
-			return toSummary(tunnel);
-		}
-		if (Date.now() > deadline) {
-			markFailed(
-				tunnel.stderrTail?.trim().slice(-300) ||
-					`The local listener on ${LISTEN_HOST}:${listenPort} never accepted a connection`,
-			);
-			await exitOutcome;
-			return toSummary(tunnel);
-		}
-		await Bun.sleep(readyPollMs);
+		tunnel.detail = failure.message.slice(-SSH_TUNNEL_LIMITS.detailBytes);
+		closeTunnel(tunnel);
+		resolveReady();
+		return toSummary(tunnel);
 	}
+
+	tunnel.status = "running";
+	tunnel.readyAt = new Date().toISOString();
+	resolveReady();
+	logger.info("SSH tunnel ready", {
+		tunnelId: tunnel.id,
+		hostId,
+		listenPort: tunnel.listenPort,
+		remote: `${tunnel.remoteHost}:${tunnel.remotePort}`,
+	});
+	return toSummary(tunnel);
 }
 
 export function stopSshTunnel(tunnelId: string): SshTunnelSummary {
 	const tunnel = tunnels.get(tunnelId);
 	if (!tunnel) throw new NotFoundError("SSH tunnel", tunnelId);
 	if (tunnel.status === "stopped" || tunnel.status === "failed") return toSummary(tunnel);
-	tunnel.stoppedByUs = true;
-	try {
-		tunnel.proc?.kill();
-	} catch {
-		// The exit watcher already ran.
-	}
+	closeTunnel(tunnel);
 	tunnel.status = "stopped";
 	tunnel.stoppedAt = new Date().toISOString();
 	tunnel.error = null;
@@ -367,12 +355,7 @@ export function stopSshTunnel(tunnelId: string): SshTunnelSummary {
 export function stopAllSshTunnels(): void {
 	for (const tunnel of tunnels.values()) {
 		if (tunnel.status === "stopped" || tunnel.status === "failed") continue;
-		tunnel.stoppedByUs = true;
-		try {
-			tunnel.proc?.kill();
-		} catch {
-			// Already gone.
-		}
+		closeTunnel(tunnel);
 		tunnel.status = "stopped";
 		tunnel.stoppedAt = new Date().toISOString();
 	}

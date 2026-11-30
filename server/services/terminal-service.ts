@@ -29,6 +29,7 @@ import type { TerminalRuntime, TerminalSpawnOptions } from "../terminal/runtime"
 import { spawnBunTerminal } from "../terminal/runtime-bun";
 import { spawnPortablePty } from "../terminal/runtime-pty";
 import { REMOTE_PTY_READY_FEATURE, spawnRemotePty } from "../terminal/runtime-remote";
+import { spawnSshSession } from "../terminal/runtime-ssh";
 import { sendToTerminal } from "../websocket/terminal-ws";
 import { withTerminalSlot } from "./agent-resource-caps";
 import { getConnectedDeviceHello, isDeviceOnline } from "./device-connection-service";
@@ -38,7 +39,7 @@ import {
 	requireAuthorizedDeviceForProject,
 } from "./device-service";
 import { recordExecutorCleanup, stopExecutorSession } from "./executor-session-cleanup";
-import { sshTerminalCommand } from "./ssh-host-service";
+import { getSshHostSummary } from "./ssh-host-service";
 import {
 	checkTextWatchesNow,
 	endWatchesForBuffer,
@@ -706,20 +707,34 @@ interface CreateTerminalOptions {
 	deviceId?: string;
 	worktreeResourceId?: string;
 	/**
-	 * Open an SSH session instead of a local shell. The terminal runs the system `ssh`
-	 * client in a local PTY, so host-key rules, agent forwarding and interactive
-	 * authentication all behave exactly as they do in a normal terminal.
+	 * Open an SSH session instead of a local shell.
+	 *
+	 * The connection is in-process, so the terminal is a channel rather than a local `ssh`
+	 * child: no PTY on this side, no device routing, and host keys are checked by NarraFork's
+	 * own policy before the first byte of shell input is accepted.
 	 */
 	sshHostId?: string;
+}
+
+/** `SSH: user@host` for the terminal list; null when this is a local shell. */
+function sshTerminalName(hostId: string | null): string | null {
+	if (!hostId) return null;
+	try {
+		const host = getSshHostSummary(hostId);
+		const user = host.username ? `${host.username}@` : "";
+		return `SSH: ${user}${host.host}`;
+	} catch {
+		return "SSH";
+	}
 }
 
 /** Spawn the PTY and record the terminal; the subagent cap is checked by `create`. */
 async function createTerminal(opts: CreateTerminalOptions) {
 	assertLegacyRuntimeOwner(opts);
-	// An SSH terminal is a local PTY running the `ssh` client: it is never routed to a device,
-	// dtach would attach a shell instead of the client, and the working directory is the
-	// server's home rather than a narrator workspace.
-	const sshCommand = opts.sshHostId?.trim() ? sshTerminalCommand(opts.sshHostId.trim()) : null;
+	// An SSH terminal lives on the remote host: it is never routed to a device, dtach has no
+	// local shell to attach, and the working directory is the remote login shell's rather than
+	// a narrator workspace.
+	const sshHostId = opts.sshHostId?.trim() || null;
 	const cols = opts.cols ?? 80;
 	const rows = opts.rows ?? 24;
 	let cwd: string;
@@ -728,7 +743,7 @@ async function createTerminal(opts: CreateTerminalOptions) {
 	const requestedDeviceId = opts.deviceId?.trim();
 	const hasExplicitDevice = requestedDeviceId !== undefined && requestedDeviceId !== "";
 	let deviceId: string | undefined =
-		!sshCommand && hasExplicitDevice && requestedDeviceId !== "local"
+		!sshHostId && hasExplicitDevice && requestedDeviceId !== "local"
 			? requestedDeviceId
 			: undefined;
 
@@ -741,14 +756,14 @@ async function createTerminal(opts: CreateTerminalOptions) {
 		);
 		if (!narrator) throw new NotFoundError("Narrator", narratorId);
 		if (
-			!sshCommand &&
+			!sshHostId &&
 			!hasExplicitDevice &&
 			narrator.defaultDeviceId &&
 			narrator.defaultDeviceId !== "local"
 		) {
 			deviceId = narrator.defaultDeviceId;
 		}
-		cwd = sshCommand ? getHome() : (narrator.cwd ?? getHome());
+		cwd = sshHostId ? getHome() : (narrator.cwd ?? getHome());
 		if (!cwd || cwd === getHome()) {
 			logger.warn("Narrator has no cwd, falling back", { narratorId, cwd });
 		}
@@ -803,7 +818,7 @@ async function createTerminal(opts: CreateTerminalOptions) {
 	buffer.startPeriodicFlush();
 	// Remote terminals run on a device PTY; dtach (local detach) does not apply.
 	const useRemote = !!deviceId;
-	const useDtach = !useRemote && !sshCommand && (await dtachService.isAvailable());
+	const useDtach = !useRemote && !sshHostId && (await dtachService.isAvailable());
 
 	let dtachSocket: string | null = null;
 	const executorSessionId = useRemote && durableRemote ? terminalSessionId(id) : null;
@@ -849,7 +864,7 @@ async function createTerminal(opts: CreateTerminalOptions) {
 		// (notably Android/proot), Bun.Terminal may be present but fail at spawn
 		// time, so keep the portable PTY as a Unix fallback too.
 		const spawnOpts: TerminalSpawnOptions = {
-			cmd: sshCommand ? sshCommand.cmd : [DEFAULT_SHELL, "-l"],
+			cmd: [DEFAULT_SHELL, "-l"],
 			cwd,
 			// User-facing shell: restore the ambient proxy variables NarraFork
 			// blanks for its own fetch, so the user's tools behave as they do
@@ -864,7 +879,14 @@ async function createTerminal(opts: CreateTerminalOptions) {
 			rows,
 			onData: (data) => onData(id, buffer, data),
 		};
-		if (IS_WINDOWS) {
+		if (sshHostId) {
+			runtime = spawnSshSession({
+				hostId: sshHostId,
+				cols,
+				rows,
+				onData: (data) => onData(id, buffer, data),
+			});
+		} else if (IS_WINDOWS) {
 			runtime = spawnPortablePty(spawnOpts);
 		} else {
 			try {
@@ -888,7 +910,9 @@ async function createTerminal(opts: CreateTerminalOptions) {
 			if (error instanceof RemoteSessionOpenUnknownError && deviceId && executorSessionId)
 				await stopExecutorSession(deviceId, executorSessionId);
 			throw new ValidationError(
-				`Remote terminal failed to start: ${error instanceof Error ? error.message : String(error)}`,
+				sshHostId
+					? `SSH terminal failed to start: ${error instanceof Error ? error.message : String(error)}`
+					: `Remote terminal failed to start: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
 	}
@@ -915,7 +939,7 @@ async function createTerminal(opts: CreateTerminalOptions) {
 		.values({
 			id,
 			narratorId: narratorId ?? null,
-			name: opts.name ?? sshCommand?.name ?? "Terminal",
+			name: opts.name ?? sshTerminalName(sshHostId) ?? "Terminal",
 			cwd,
 			dtachSocket,
 			deviceId: deviceId ?? null,

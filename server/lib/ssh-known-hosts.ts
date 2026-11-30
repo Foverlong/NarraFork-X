@@ -1,5 +1,5 @@
 /**
- * Our own OpenSSH `known_hosts` file.
+ * Our own host-key trust file.
  *
  * Why not `~/.ssh/known_hosts`: that file belongs to the operator's shell workflow, and
  * accepting a key there on the operator's behalf would silently widen trust for their own
@@ -7,14 +7,20 @@
  * it to every connection it makes, and shows its contents in the UI, so "trust this host"
  * is a decision made in one place about one file.
  *
- * The file is real OpenSSH syntax rather than a bespoke JSON store, so an operator can read
- * it, diff it, or hand it to `ssh -o UserKnownHostsFile=…` without a converter. Only the
- * parts NarraFork writes are written: plain hostnames and `[host]:port` entries, never
- * hashed or wildcard patterns — a pattern we cannot name is a trust decision the UI could
- * not show.
+ * Two line shapes are understood:
  *
- * This module never runs `ssh`: it only maintains the file and computes fingerprints, so it
- * stays unit-testable without a network or a binary.
+ *   `host keytype base64blob`   — OpenSSH's own format, still honored on read.
+ *   `host SHA256:…`            — a fingerprint record, which is all an in-process client
+ *                                 can observe: the negotiated key arrives already hashed,
+ *                                 never as a blob to store.
+ *
+ * Only what NarraFork writes gets written: plain hostnames and `[host]:port` entries, never
+ * hashed host fields or wildcard patterns — a pattern we cannot name is a trust decision the
+ * UI could not display. Comparison is always fingerprint against fingerprint, so an old
+ * OpenSSH-format line and a new fingerprint line describe the same trust.
+ *
+ * This module touches no network: it maintains the file and computes fingerprints, so it stays
+ * unit-testable without a server.
  */
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -27,7 +33,9 @@ export interface KnownHostEntry {
 	/** Host as written, without the `[host]:port` decoration. */
 	host: string;
 	port: number;
+	/** Empty for a fingerprint record, where the key type is unknown. */
 	keyType: string;
+	/** Empty for a fingerprint record: only the hash is known. */
 	keyBase64: string;
 	fingerprint: string;
 	/** The raw line, kept so a rewrite can preserve lines NarraFork did not author. */
@@ -45,6 +53,18 @@ export function fingerprintSha256(keyBase64: string): string {
 		.digest("base64")
 		.replace(/=+$/, "");
 	return `SHA256:${digest}`;
+}
+
+/**
+ * The same fingerprint, from the hex digest a client reports for the negotiated host key.
+ *
+ * ssh2 hands over the SHA-256 of the key blob as lowercase hex; OpenSSH prints it as
+ * `SHA256:` + unpadded base64. Converting here keeps one canonical form in the file, so a
+ * fingerprint copied from `ssh-keygen -lf` and one observed in-process compare equal.
+ */
+export function fingerprintFromHexDigest(hex: string): string {
+	const digest = Buffer.from(hex.trim().toLowerCase(), "hex");
+	return `SHA256:${digest.toString("base64").replace(/=+$/, "")}`;
 }
 
 /** How this host is written in the file: bare for 22, bracketed otherwise. */
@@ -74,12 +94,20 @@ export function parseKnownHosts(text: string): KnownHostEntry[] {
 		const trimmed = line.trim();
 		if (!trimmed || trimmed.startsWith("#")) continue;
 		const fields = trimmed.split(/\s+/);
-		if (fields.length < 3) continue;
+		if (fields.length < 2) continue;
 		if (fields[0]?.startsWith("@")) continue;
 		const target = parseHostField(fields[0] as string);
-		const keyType = fields[1] as string;
+		if (!target) continue;
+		// `host SHA256:…` — an in-process observation, no blob to keep.
+		const second = fields[1] as string;
+		if (second.startsWith("SHA256:")) {
+			if (fields.length > 2) continue;
+			entries.push({ ...target, keyType: "", keyBase64: "", fingerprint: second, raw: trimmed });
+			continue;
+		}
+		const keyType = second;
 		const keyBase64 = fields[2] as string;
-		if (!target || !keyType || !keyBase64) continue;
+		if (!keyType || !keyBase64) continue;
 		entries.push({
 			...target,
 			keyType,
@@ -114,22 +142,28 @@ export type KnownHostVerdict =
 /**
  * Compare what a server now offers against what was trusted.
  *
- * Both the key blob and its fingerprint are compared, because the same key written by a
- * different tool can differ in whitespace or in base64 padding while naming the same key —
- * refusing that would produce a "host key changed" alarm over a cosmetic difference.
+ * The comparison is fingerprint-based, because that is the only common form: a blob-line entry
+ * has its fingerprint computed on read, an observed key arrives already hashed, and the same
+ * key written by another tool must not alarm over base64 padding.
  */
 export function judgeKnownHost(
 	entries: readonly KnownHostEntry[],
 	host: string,
 	port: number,
-	observed?: { keyBase64: string; keyType?: string },
+	observed?: { fingerprint?: string; keyBase64?: string },
 ): KnownHostVerdict {
 	const entry = findKnownHostEntry(entries, host, port);
 	if (!entry) return { status: "unknown" };
 	if (!observed) return { status: "known", entry };
-	const sameBlob = entry.keyBase64 === observed.keyBase64.trim();
-	const sameFingerprint = entry.fingerprint === fingerprintSha256(observed.keyBase64);
-	return sameBlob || sameFingerprint ? { status: "known", entry } : { status: "changed", entry };
+	const observedFingerprint = observed.fingerprint
+		? observed.fingerprint.trim()
+		: observed.keyBase64
+			? fingerprintSha256(observed.keyBase64)
+			: "";
+	if (!observedFingerprint) return { status: "known", entry };
+	return entry.fingerprint === observedFingerprint
+		? { status: "known", entry }
+		: { status: "changed", entry };
 }
 
 function writeEntries(entries: readonly KnownHostEntry[]): void {
@@ -164,6 +198,33 @@ export function trustKnownHost(entry: {
 	};
 	const kept = readKnownHostsFile().filter(
 		(existing) => !(existing.host === host && existing.port === port),
+	);
+	writeEntries([...kept, recorded]);
+	return recorded;
+}
+
+/**
+ * Record the fingerprint trusted for one host and port.
+ *
+ * Replaces any existing entry for that host+port, for the same reason key rotation does: a
+ * stale line would let the old key keep matching.
+ */
+export function trustKnownHostFingerprint(entry: {
+	host: string;
+	port: number;
+	fingerprint: string;
+}): KnownHostEntry {
+	const host = entry.host.trim();
+	const recorded: KnownHostEntry = {
+		host,
+		port: entry.port,
+		keyType: "",
+		keyBase64: "",
+		fingerprint: entry.fingerprint.trim(),
+		raw: `${knownHostField(host, entry.port)} ${entry.fingerprint.trim()}`,
+	};
+	const kept = readKnownHostsFile().filter(
+		(existing) => !(existing.host === host && existing.port === entry.port),
 	);
 	writeEntries([...kept, recorded]);
 	return recorded;

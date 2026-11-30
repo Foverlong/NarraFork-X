@@ -66,18 +66,16 @@ export interface SshHostSummary {
 }
 
 /**
- * What this machine can actually do, which is not the same as what the profiles say.
+ * Which SSH client this server actually uses.
  *
- * NarraFork drives the system OpenSSH client instead of speaking the protocol in-process, so
- * "is there an `ssh` binary" is a real runtime question — an empty Windows Server image or a
- * slim container has the profiles and none of the transport.
+ * The connection is in-process (`ssh2`), so there is no binary to look for and no host
+ * dependency to satisfy: `available: false` now means the client module itself failed to
+ * load, which is a deployment fault rather than a missing OS feature.
  */
 export interface SshCapabilities {
 	available: boolean;
-	/** First line of `ssh -V`, for example `OpenSSH_9.5p1, OpenSSL 3.1.4`. */
+	/** Client identity, for example `ssh2 1.17.0`. */
 	version: string | null;
-	/** Absolute path of the client NarraFork will run, when it can be resolved. */
-	path: string | null;
 }
 
 export interface SshHostsSnapshot {

@@ -73,7 +73,7 @@ verified_at: 35c9099a0eac50f0d90fddb4b2724630aa2baeb9
 
 - 前端：`useCanOpenTerminals` 复用会话 ui-summary 的 `canWrite`，不为首屏额外读 `/access`；未知/失败不允许打开。`useNarratorTerminals` 只有真实可见、document 可见且写权限已知为 true 才拉实体，key 包含 narrator/user/token，AbortSignal 贯通（单次 512 KiB，30 秒 stale/60 秒 GC）；`useTreeTerminals` 仍为详情树按需读取。ui-summary 与 WS `terminal_count_changed`、普通终端实体列表统一排除 `worktreeResourceId` 非空的资源终端。管理员页 `/settings/terminals`（`routes/settings/terminals.tsx`）管理全部终端与孤儿 dtach socket（`/api/admin/terminals/*`：列表、终止、批量终止、`kill-orphan`、`reattach-orphan`），`/admin/terminals` 只是重定向到它。
 
-- SSH 终端：`createTerminal({ sshHostId })` 时本地 PTY 里跑系统 `ssh`（参数来自 `ssh-host-service.ts:buildSshArgs`），`deviceId` 被忽略、不走 dtach（dtach 附着的是 shell 而不是客户端），cwd 用服务器 home；`sshHostId` 存在时 `routes/terminals.ts` 额外要求管理员。
+- SSH 终端：`createTerminal({ sshHostId })` 用 `server/terminal/runtime-ssh.ts` 的运行时——远端登录 shell 在远端 PTY 里跑，本地只有 SSH 通道（无子进程、无本地 PTY），因此 `deviceId` 被忽略、不走 dtach（没有本地 shell 可附着）、本地 `cwd` 只用于记录。认证提示在握手期间经 `onKeyboardPrompt` 转接进终端，`^C` 取消挑战；`sshHostId` 存在时 `routes/terminals.ts` 额外要求管理员。
 
 ## 从哪读起
 - `server/services/terminal-service.ts`：创建、恢复、关闭、清理。

@@ -1,9 +1,10 @@
 /**
  * SSH tunnels and remote directory listing, shared by the server and the settings UI.
  *
- * A tunnel is a local forward: `ssh -N -L 127.0.0.1:LOCAL:REMOTE_HOST:REMOTE_PORT`. It is
- * bound to loopback only — exposing a tunnel to the LAN would turn a convenience feature into
- * an open relay to whatever the SSH host can reach.
+ * A tunnel is a local forward: every connection accepted on `127.0.0.1:LOCAL` becomes an SSH
+ * channel to `REMOTE_HOST:REMOTE_PORT` on one connection. It binds loopback only — exposing a
+ * tunnel to the LAN would turn a convenience feature into an open relay to whatever the SSH
+ * host can reach.
  */
 
 export const SSH_TUNNEL_LIMITS = {
@@ -11,8 +12,10 @@ export const SSH_TUNNEL_LIMITS = {
 	active: 16,
 	/** Finished tunnels kept for display before the oldest are dropped. */
 	kept: 32,
-	/** Bytes of `ssh` stderr kept for diagnosis. */
-	stderrTail: 4096,
+	/** Bytes of the last transport error kept for diagnosis. */
+	detailBytes: 4096,
+	/** Connections forwarded at once by one tunnel. */
+	channels: 64,
 	/** Entries returned by one remote directory listing. */
 	remoteEntries: 500,
 } as const;
@@ -28,14 +31,13 @@ export interface SshTunnelSummary {
 	listenPort: number;
 	remoteHost: string;
 	remotePort: number;
-	pid: number | null;
 	createdAt: string;
-	/** When the local listener started accepting connections. */
+	/** When the SSH connection was authenticated and forwarding could start. */
 	readyAt: string | null;
 	stoppedAt: string | null;
 	error: string | null;
-	/** Last lines of `ssh` stderr, kept bounded; never contains secrets by design. */
-	stderrTail: string | null;
+	/** The most recent channel error, kept bounded; never contains credentials by design. */
+	detail: string | null;
 }
 
 export interface CreateSshTunnelInput {
@@ -62,7 +64,7 @@ export interface SshRemoteEntry {
 }
 
 export interface SshRemoteListing {
-	/** Absolute path the remote shell resolved to, not the path that was asked for. */
+	/** Path that was listed, as sent to SFTP. */
 	path: string;
 	parent: string | null;
 	entries: SshRemoteEntry[];

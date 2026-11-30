@@ -594,8 +594,8 @@ function SshTunnelsSection({ host }: { host: SshHostSummary }) {
 									) : null}
 								</Stack>
 								<Group gap={4} wrap="nowrap">
-									{tunnel.stderrTail ? (
-										<Tooltip label={tunnel.stderrTail} multiline maw={420}>
+									{tunnel.detail ? (
+										<Tooltip label={tunnel.detail} multiline maw={420}>
 											<ActionIcon size="sm" variant="subtle">
 												<IconInfoCircle size={14} />
 											</ActionIcon>

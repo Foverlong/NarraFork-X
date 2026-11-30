@@ -3307,7 +3307,7 @@
 	"sshTunnelStatus_running": "running",
 	"sshTunnelStatus_failed": "failed",
 	"sshTunnelStatus_stopped": "stopped",
-	"sshCapabilityMissingTitle": "The OpenSSH client is not installed on the server",
-	"sshCapabilityMissingBody": "NarraFork drives the system ssh client rather than speaking the protocol itself, so no connection can be opened until it exists. Linux and macOS usually ship it; Windows needs the “OpenSSH Client” optional feature (Settings → Apps → Optional features, or `winget install Microsoft.OpenSSH.Client`).",
-	"sshCapabilityVersion": "Using {{version}}"
+	"sshCapabilityMissingTitle": "The in-process SSH client failed to load",
+	"sshCapabilityMissingBody": "NarraFork speaks SSH itself (ssh2) and does not use the system ssh binary. This message means the ssh2 module could not be loaded on the server, which is a deployment problem — reinstall dependencies (bun install) and restart; no OpenSSH install is needed.",
+	"sshCapabilityVersion": "SSH client: {{version}} (in-process, no system ssh)"
 }

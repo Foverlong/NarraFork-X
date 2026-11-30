@@ -5,14 +5,15 @@
 
 模型照搬 LiveAgent（`Stack-Cairn/LiveAgent` 的 `crates/agent-gui/src-tauri/src/commands/config/settings/ssh`）：
 一条配置 = 传输目标（`host` / `port` / `username`）+ 认证方式（`password` / `privateKey` /
-`keyboardInteractive`）+ 可选代理。存储与主机钥匙校验是 NarraFork 自己的选择。
+`keyboardInteractive`）+ 可选代理。传输层也是照它的路子：**自己实现协议**（LiveAgent 用 Rust 的
+`russh`，这里是 `ssh2`），不驱动系统的 `ssh` 二进制。存储与主机钥匙校验是 NarraFork 自己的选择。
 
 ## 存储
 
 | 文件 | 内容 | 形态 |
 |---|---|---|
 | `$NARRAFORK_HOME/ssh-hosts.json` | 全部配置，含密码、私钥正文、口令、代理密码 | `secret-store` 加密（AES-256-GCM），`settings.secrets.encrypt=false` 时明文 0600 |
-| `$NARRAFORK_HOME/ssh_known_hosts` | 已信任的主机钥匙 | OpenSSH 原生 `known_hosts` 格式，0600 |
+| `$NARRAFORK_HOME/ssh_known_hosts` | 已信任的主机钥匙指纹 | 纯文本，0600；兼容 OpenSSH 行，新写入用指纹行 |
 
 两个文件都在 `server/lib/fs-secret-paths.ts` 的拒读名单里，`/api/fs/preview|download` 取不到。
 
@@ -27,22 +28,23 @@
 | 方法与路径 | 作用 |
 |---|---|
 | `GET /api/ssh-hosts` | `{ hosts: SshHostSummary[], projectHostAssociations }` |
+| `GET /api/ssh-hosts/capabilities` | `{ available, version }`：进程内客户端能否加载、是什么版本 |
 | `POST /api/ssh-hosts` | 新建，返回摘要 |
 | `PATCH /api/ssh-hosts/:id` | 部分更新；`clearPassword` / `clearPrivateKey` / `clearPrivateKeyPassphrase` 显式清空 |
 | `DELETE /api/ssh-hosts/:id` | 删除，并从所有项目关联里摘掉 |
 | `PUT /api/ssh-hosts/associations` | 整份替换「项目目录 → 主机 id 列表」 |
 | `POST /api/ssh-hosts/:id/test` | 连通性探测，`timeoutMs` 上限 60s |
 | `GET /api/ssh-hosts/:id/known-host` | 当前信任状态：`unknown` / `known` / `changed` |
-| `POST /api/ssh-hosts/:id/known-host/scan` | 用 `ssh-keyscan` 取服务端此刻提供的钥匙与指纹，**不**信任 |
-| `POST /api/ssh-hosts/:id/known-host/trust` | 取钥匙并写入 `ssh_known_hosts` |
+| `POST /api/ssh-hosts/:id/known-host/scan` | 握手一次取服务端此刻提供的指纹，**不**信任 |
+| `POST /api/ssh-hosts/:id/known-host/trust` | 取指纹并写入 `ssh_known_hosts` |
 | `POST /api/ssh-hosts/:id/known-host/reset` | 忘掉这台主机这个端口的钥匙 |
 | `GET /api/ssh-hosts/tunnels` | 全部隧道（运行中 + 最近结束） |
 | `GET·POST /api/ssh-hosts/:id/tunnels` | 列出 / 新建一条本地转发 |
 | `DELETE /api/ssh-hosts/tunnels/:tunnelId` | 停止隧道（可重复调用） |
 | `GET /api/ssh-hosts/:id/remote-fs?path=` | 远端目录列表（路径选择器） |
 
-隧道与目录列表需要 `privateKey` + `privateKeyPath` 的配置：它们以 `BatchMode=yes` 运行，
-密码型配置只能交互使用，服务端无法代答提示。
+探测、隧道与目录列表对密码型与私钥型配置同样可用：连接在服务端进程内建立，不需要
+`BatchMode`，也不需要有人坐在终端前。
 
 ## 秘密不出服务端
 
@@ -54,58 +56,69 @@
 部分更新遵循同一逻辑：字段缺席 = 保留，空串 = 保留，清空必须显式。切到
 `keyboardInteractive` 会清掉用不上的密码与私钥。
 
+## 传输层：进程内 SSH（`ssh2`）
+
+`server/lib/ssh-transport.ts` 是唯一的连接实现，`openSshSession(spec, options)` 返回一个会话，
+往上的探测、终端、隧道、目录列表都只经它。
+
+| | 说明 |
+|---|---|
+| 依赖 | `ssh2`（纯 JS npm 包），机器上不需要装 OpenSSH，也不需要 `ssh` / `ssh-keyscan` |
+| 终端 | 远端分配 PTY，本地持有的是 SSH 通道：没有本地子进程，也没有本地 PTY |
+| 隧道 | 一个 SSH 连接，每条被接受的本地连接一个 `forwardOut` 通道 |
+| 远端目录 | SFTP `readdir`，不是 `ls` 加后缀解析 |
+| 认证 | 密码（也接受服务端把它降级成 keyboard-interactive）、私钥（含加密私钥 + passphrase） |
+| 失败 | 按类型返回（`SshFailure.kind`），不解析 stderr 文本 |
+
+`openSshSession` 的几个选项各有分工：`verifyHostKey` 决定观察到的指纹能否使用，`onHostKey`
+在比对前拿到指纹（扫描/信任用它），`allowInteractiveAuth` 放开需要提示的认证，
+`onKeyboardPrompt` 把提示交给调用方——它属于会话而不是 shell，因为挑战在握手期间到达，
+那时还没有通道。
+
+代价是这些语义要自己维护（known_hosts 比对、密钥解密、提示转接），换来的是零外部依赖：
+空的 Windows Server、slim 容器、没装 `ssh` 的机器都能用。
+
 ## 主机钥匙
 
-连接一律带：
+信任记录在 NarraFork 自己的 `$NARRAFORK_HOME/ssh_known_hosts` 里，不碰操作员的
+`~/.ssh/known_hosts`：在那里"顺手信任"会放宽他们自己 `ssh` 会话的信任面。
+
+两种行都能读，比对永远是「指纹对指纹」：
 
 ```
--o UserKnownHostsFile=$NARRAFORK_HOME/ssh_known_hosts
--o GlobalKnownHostsFile=/dev/null
--o StrictHostKeyChecking=yes
+10.0.0.11 ssh-ed25519 AAAA…     # OpenSSH 原生格式，读入时算出指纹
+[10.0.0.11]:2222 SHA256:abc…    # 指纹记录，进程内客户端能观察到的全部
 ```
 
-不写操作员的 `~/.ssh/known_hosts`：在那里"顺手信任"会放宽他们自己 `ssh` 会话的信任面。未知
-主机的连接直接失败，必须由 `known-host/trust` 显式导入指纹。
+写入只用第二种：协商只给出 SHA-256 摘要，不给公钥正文。指纹是 `SHA256:` + 去 padding 的
+base64，与 `ssh-keygen -lf` 一致（`fingerprintSha256(keyBase64)` 从 blob 算，
+`fingerprintFromHexDigest` 从客户端报告的 64 位十六进制算）。解析时忽略 `@cert-authority` /
+`@revoked` 标记行、逗号列表、通配符和 `|1|` 哈希行——无法命名成一条决策的信任项不展示，也不
+参与比较。
 
-指纹在本地算：`SHA256:` + base64（去 padding），与 `ssh-keygen -lf` 一致，因此不依赖
-`ssh-keygen` 二进制。解析时忽略 `@cert-authority` / `@revoked` 标记行、逗号列表、通配符和
-`|1|` 哈希行——无法命名成一条决策的信任项不展示，也不参与比较。
+未知主机一律拒绝；`scan` 只观察、`trust` 才落盘、`reset` 删除。轮换时按 `(host, port)`
+替换而不是按钥匙类型累加，否则旧行会让旧钥匙继续通过。
 
-轮换时按 `(host, port)` 替换而不是按钥匙类型累加：否则服务端轮换后残留的旧行会让
-`StrictHostKeyChecking` 继续接受旧钥匙。
-
-## 运行时依赖：系统 `ssh` 客户端
-
-这个功能不实现 SSH 协议，而是驱动系统的 OpenSSH 客户端（终端、隧道、远端目录全部如此）。
-代价是一条真实的运行时依赖：
-
-| 平台 | 情况 |
-|---|---|
-| Linux / macOS | 通常自带 `openssh-client`；slim 容器里常被裁掉 |
-| Windows 10 1809+ / Server 2019+ | 「OpenSSH 客户端」是可选功能，可能没装（`winget install Microsoft.OpenSSH.Client`） |
-
-因此 `GET /api/ssh-hosts/capabilities` 返回 `{ available, version, path }`（跑一次 `ssh -V`，
-版本取 stderr 首行的逗号前部分），设置页在没有客户端时直接显示红色横幅，而不是让每个按钮各自
-失败。探测结果里也有独立的 `ssh-missing`，不会伪装成「认证失败」。
-
-换来的好处是 OpenSSH 的全套语义免费得到：密钥格式、`SSH_AUTH_SOCK` 代理转发、`ProxyCommand`、
-keyboard-interactive、跳板机，以及随系统更新的安全修复。
-
-对照 LiveAgent：它用 Rust 的 `russh` 0.62 + `russh-sftp` 在进程内讲协议
-（`runtime/terminal/ssh_connect.rs`、`ssh_local_forward.rs`），所以**不需要**系统客户端，
-但自己承担 known_hosts 解析、密钥解密、认证提示等全部细节，以及 Rust 交叉编译成本。
+扫描与信任用**去掉凭据的 profile** 去握手：握手在认证之前就拿到主机钥匙，所以密码错了、私钥
+缺 passphrase 也不该妨碍操作员看清服务端提供的是哪把钥匙。
 
 ## 探测
 
 1. **TCP 握手**（`Bun.connect`，带超时）判断端口是否有人听。没人的端口毫秒级返回，不会等
-   连接超时，也不会把凭证递给不存在的主机。
-2. `password` / `keyboardInteractive`：到此为止，返回 `interactive-required`——端口通，但这种
-   认证只能在交互会话里验证。把它报成"认证失败"是错的提示。
-3. `privateKey` 且有 `privateKeyPath`：跑一次 `ssh -o BatchMode=yes -o IdentitiesOnly=yes
-   -i <key> … exit 0`，按 stderr 分类为 `ok` / `auth-failed` / `host-key-untrusted` /
-   `passphrase-required` / `unreachable` / `ssh-missing` / `timeout` / `error`。
+   连接超时，也不会把凭据递给不存在的主机。
+2. 连一次、认证、开一次 `exec` 通道（`exit 0`）：认证通过不等于能执行，服务端可能接受会话却
+   拒绝通道。
+3. 按 `SshFailure.kind` 落到 outcome：
 
-子进程有超时、`stdin: ignore`、输出只取尾部 400 字节（`stderrTail`），不会把海量输出堆进内存。
+| outcome | 含义 |
+|---|---|
+| `ok` | 认证成功且通道可用 |
+| `auth-failed` | 服务端拒绝凭据 |
+| `passphrase-required` | 私钥加密且没有存 passphrase |
+| `host-key-untrusted` | 指纹未知或已变更（`stderrTail` 里有新旧指纹） |
+| `interactive-required` | profile 是 `keyboardInteractive`，探测没有终端可问 |
+| `unreachable` / `timeout` | 端口不通 / 握手超时 |
+| `ssh-missing` | 保留值：进程内客户端模块加载失败 |
 
 ## 项目关联
 
@@ -118,67 +131,78 @@ keyboard-interactive、跳板机，以及随系统更新的安全修复。
 
 ## SSH 终端
 
-终端就是服务器上的一个本地 PTY，里面跑系统 `ssh`（`sshTerminalCommand`）：主机钥匙规则、
-agent 转发、交互式认证全都与操作员自己敲 `ssh` 无异。因此：
+终端是一层 `TerminalRuntime` 适配器（`server/terminal/runtime-ssh.ts`），背后是一个 SSH
+会话：远端登录 shell 在远端 PTY 里跑，本地只有通道。因此：
 
-- 不走设备路由（`deviceId` 被忽略），也不走 dtach——dtach 附着的是 shell，不是 `ssh` 客户端；
-- 工作目录是服务器的 home，不是叙述者工作区；
-- 认证保持交互：密码提示出现在操作员面前的终端里，而不是由服务端把保存的密码重放一遍。
+- 不走设备路由（`deviceId` 被忽略），也不走 dtach——没有本地 shell 可以附着；
+- 工作目录是远端登录 shell 的，不是叙述者工作区（本地 `cwd` 只用于记录）；
+- 远端没有 PTY 时通道直接报错，不会退化成本地 shell；
+- 认证提示**转接**到终端：服务端要密码或 OTP 时，提示打进终端，键入的字符回到挑战而不是
+  shell；`^C` 取消该挑战。只有终端能做这件事，所以 `interactive-required` 只在探测里出现。
 
 入口在叙述者终端的工具栏与空状态（`SshTerminalMenu`），只对管理员显示——主机清单是管理员
 可见的信息。创建时后端再次校验管理员身份，且不因叙述者写权限放宽。
 
 ## 端口转发
 
-每个隧道一个 `ssh -N -L` 子进程（`ssh-tunnel-service.ts`）：
+每个隧道一个 SSH 连接（`server/services/ssh-tunnel-service.ts`）：
 
 - 监听地址固定 `127.0.0.1`，不接受用户指定的监听地址。绑到 LAN 会把便利功能变成"谁能连这台
   SSH 主机就能借道访问它背后网络"的开放中继。
-- `-o ExitOnForwardFailure=yes`：本地端口被占用时立刻失败，而不是留一个看似成功、实际不通的会话。
-- 就绪判定是**连上本地端口**（轮询 TCP），不是"子进程还活着"；`stderr` 保留尾部 4 KiB 作为失败
-  原因。
+- 端口先绑再连：端口被占用时毫秒级报错，而不是等一轮握手；连接期间到达的本地连接等
+  `tunnel.ready` 而不是被丢弃。
+- 每条本地连接一个 `forwardOut` 通道，单隧道上限 64 条；通道错误记进 `detail`（尾部 4 KiB）。
 - 同时最多 16 条运行中隧道，结束后保留 32 条记录；服务器关闭时通过
-  `registerPostShutdownHook` 全部 kill，不留没人管的监听。
+  `registerPostShutdownHook` 停止监听并关闭连接，不留没人管的端口。
 
 ## 远端目录浏览
 
-一次 `ssh` 调用：`{ cd -- '<path>' || echo 哨兵; } && pwd && LC_ALL=C ls -1AF | head -n 501`。
+`SFTP.readdir`，一次往返：
 
-- 路径经 `shellQuote` 单引号转义，目录名里的 `'` 也不会逃出引号变成命令。
-- 远端 `head` 限流，而不是先收完再截断；返回上限 500 条，多出来的置 `truncated`。
-- `ls -F` 的标记转成类型（`/` 目录、`@` 符号链接、`*` 可执行、其余文件），目录排在前面。
-- 不是目录时返回明确错误，而不是列出别处。
+- 类型来自文件属性（`isDirectory` / `isSymbolicLink` / `isFile`，缺失时退回 POSIX mode 位），
+  不从名字后缀猜；目录排在前面。
+- 返回上限 500 条，多出来的置 `truncated`。
+- 远端路径是 POSIX 的：含 `\` 的路径直接拒绝并说明，而不是悄悄拼成一个"看起来存在"的路径。
+- 不是目录 / 不存在时返回明确错误。
 
 ## 界面
 
 设置页 `/settings/ssh`（`frontend/routes/settings/ssh.tsx`）在导航的「实例」组，仅管理员可见
 （`frontend/lib/settings-nav.ts` 的 `instanceItems` + `ADMIN_PATHS`）。页面列出主机卡片、认证方式、
-秘密是否存在、主机指纹状态、探测结果，并提供项目关联编辑。
+秘密是否存在、主机指纹状态、探测结果，并提供项目关联编辑；顶部一行显示当前客户端版本
+（`ssh2 x.y.z`），模块加载失败时换成红色横幅。
 
 表单里的秘密字段一律是空值加「已保存——留空表示保持不变」的占位符：页面从未收到过秘密，所以
 空串只能是"不改"，删除要勾选 `sshClearPassword` / `sshClearPrivateKey`。
 
 每张主机卡片还带端口转发面板：新建（远端主机/端口 + 可选本地端口）、运行状态、失败原因、
-`stderr` 尾部与停止按钮；有隧道在启动或运行时每 2 秒刷新一次。
+`detail` 与停止按钮；有隧道在启动或运行时每 2 秒刷新一次。
 
 叙述者终端里的「SSH 会话」菜单（`frontend/components/terminal/SshTerminalMenu.tsx`）列出主机，
 选中即在当前终端面板里开一个 SSH 会话。
 
 ## 边界
 
-- 传输层只有系统 `ssh` 客户端：终端、隧道、目录列表都从 `buildSshArgs` 取参数，主机校验模式
-  只有一处定义，不会两条路径各说一套。
-- 代理字段（`socks5` / `http`，含 `useSystemProxy`）已存储、界面可编辑，但 `ssh` 本身不读它——
-  实际使用需要 `ProxyCommand` 或 `nc`，目前未接。
+- 传输层只有进程内客户端：探测、终端、隧道、目录列表都经 `connectSshHost`，主机校验只有一处
+  实现，没有第二条路径能绕过它。
+- 代理字段（`socks5` / `http`，含 `useSystemProxy`）已存储、界面可编辑，但还没接进出站连接
+  （`ssh2` 支持经 `sock` 走代理，未实现）。
 - 远端目录列表只读：没有上传、下载或删除（SFTP 传输未做）。远端目录列表也不参与项目关联，
   关联键仍是本地目录。
+- 隧道只做本地转发（`-L`）；远端转发（`-R`）与动态转发（`-D`）不做。
 
 ## 测试
 
-- `server/lib/__tests__/ssh-known-hosts.test.ts`：解析、指纹、信任替换、重置、比较。
-- `server/services/__tests__/ssh-host-service.test.ts`：摘要脱敏、部分更新与显式清空、项目键
-  归一、加密落盘、`known-host` 状态机、探测分类、`buildSshArgs` 的信任参数。
-- `server/services/__tests__/ssh-tunnel-service.test.ts`：转发参数、显式端口、密码配置拒绝、
-  未就绪/超时/失败三种结局、停止幂等、摘要不含秘密。
-- `server/services/__tests__/ssh-remote-fs-service.test.ts`：`ls -F` 解析、父目录、命令引号
-  转义、目录优先排序、截断、非目录报错、密码配置拒绝。
+进程内 SSH 服务端 fixture（`server/services/__tests__/ssh-server-fixture.ts`）让测试跑真握手，
+不 spawn 任何进程：
+
+- `server/lib/__tests__/ssh-known-hosts.test.ts`：解析（两种行）、指纹、信任替换、重置、比较。
+- `server/services/__tests__/ssh-host-service.test.ts`：摘要脱敏、spec 归一、指纹策略、扫描/信任/
+  重置、探测各 outcome（真握手：密码、keyboard-interactive、加密私钥、错误密码、未知指纹）、
+  capabilities。
+- `server/services/__tests__/ssh-tunnel-service.test.ts`：双向转发、固定端口与端口占用、连接失败、
+  通道失败记录、上限、停止与关闭。
+- `server/services/__tests__/ssh-remote-fs-service.test.ts`：类型、目录优先、500 条上限、路径拒绝、
+  父路径。
+- `server/terminal/__tests__/runtime-ssh.test.ts`：真握手开 shell、keyboard-interactive 提示转接、
+  未信任指纹的失败、ready 之前键入的排队。

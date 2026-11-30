@@ -40,7 +40,9 @@ async function fetchSummary(): Promise<SummaryResponse> {
 }
 
 describe("GET /api/licenses", () => {
-	test("serves the manifest without requiring authentication", async () => {
+	// The first request in this file pays for a cold scan of node_modules, which is slower than
+	// the default per-test budget on a loaded machine.
+	test("serves the manifest without requiring authentication", { timeout: 30_000 }, async () => {
 		// The /licenses page is reachable from the login screen; auth here would break
 		// attribution for anyone not signed in.
 		const response = await app.request("/api/licenses");

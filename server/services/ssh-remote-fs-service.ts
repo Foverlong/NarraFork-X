@@ -1,25 +1,21 @@
 import { SSH_TUNNEL_LIMITS, type SshRemoteEntry, type SshRemoteListing } from "@shared/ssh-tunnels";
-import {
-	requireBatchSshHost,
-	runSshRemoteCommand,
-	type SshRunner,
-	shellQuote,
-} from "./ssh-host-service";
+import { ValidationError } from "../lib/errors";
+import type { SshDirectoryEntry, SshSession } from "../lib/ssh-transport";
+import { connectSshHost } from "./ssh-host-service";
 
 /**
  * Remote directory listing for the path picker.
  *
- * `ls -1AF` marks directories with `/`, symlinks with `@`, executables with `*` and so on; the
- * marker is stripped and turned into a type, so the UI can show a folder icon without a second
- * round trip. `cd` runs first so a bogus path reports itself instead of listing something else,
- * and `pwd` reports where the shell actually landed (a symlinked home, for instance).
+ * This is `SFTP.readdir`, not `ls` piped back through a shell: the entry type comes from the
+ * file attributes rather than from a suffix `ls -F` appended, there is no quoting to get wrong
+ * in a directory name, and no locale to fight. A `readdir` of a 200k-entry directory is still
+ * capped here, after the fact, because SFTP hands over the whole listing in one response.
  *
- * Output is bounded on the remote side with `head`, not after collection: a directory with
- * 200k entries must not travel down the SSH channel before being cut.
+ * Remote paths are POSIX (SFTP has its own separator), so a Windows-style path is refused
+ * instead of being silently mangled into something that happens to exist.
  */
 
 const LIST_TIMEOUT_MS = 15_000;
-const NOT_A_DIRECTORY = "__NARRAFORK_NOT_A_DIRECTORY__";
 
 export function remoteParentPath(path: string): string | null {
 	if (path === "/" || path === "") return null;
@@ -29,63 +25,50 @@ export function remoteParentPath(path: string): string | null {
 	return cut === 0 ? "/" : trimmed.slice(0, cut);
 }
 
-/** Turn one `ls -F` line into a typed entry. */
-export function parseRemoteListingLine(line: string): SshRemoteEntry | null {
-	const raw = line.replace(/\r$/, "");
-	if (!raw) return null;
-	const marker = raw.at(-1) ?? "";
-	if (marker === "/") return { name: raw.slice(0, -1), type: "dir" };
-	if (marker === "@") return { name: raw.slice(0, -1), type: "link" };
-	if (marker === "*" || marker === "=" || marker === "|") {
-		return { name: raw.slice(0, -1), type: "other" };
-	}
-	return { name: raw, type: "file" };
+function toEntry(entry: SshDirectoryEntry): SshRemoteEntry {
+	return { name: entry.name, type: entry.type === "other" ? "other" : entry.type };
 }
 
-export function buildRemoteListCommand(path: string, limit: number): string {
-	// `A || B && C` groups as `(A || B) && C`, so a successful `cd` skips the failure branch and
-	// still runs `pwd`. The failure branch exits 0 with only the sentinel, which keeps the
-	// classification in one place instead of inferring it from an exit code.
-	return [
-		`{ cd -- ${shellQuote(path)} 2>/dev/null || { echo ${NOT_A_DIRECTORY}; exit 0; }; }`,
-		"pwd",
-		`LC_ALL=C ls -1AF | head -n ${limit}`,
-	].join(" && ");
+export interface ListSshRemoteOptions {
+	/** Host id overriding the one in the argument, for callers that already resolved it. */
+	session?: SshSession;
 }
 
 export async function listSshRemoteDirectory(
 	hostId: string,
 	requestedPath: string,
-	options: { runner?: SshRunner } = {},
+	options: ListSshRemoteOptions = {},
 ): Promise<SshRemoteListing> {
-	const host = requireBatchSshHost(hostId);
-	const path = requestedPath.trim() === "" ? "~" : requestedPath.trim();
-	const limit = SSH_TUNNEL_LIMITS.remoteEntries + 1;
-	const output = await runSshRemoteCommand(host, buildRemoteListCommand(path, limit), {
-		timeoutMs: LIST_TIMEOUT_MS,
-		runner: options.runner,
-	});
-	const lines = output.split("\n");
-	const first = (lines.shift() ?? "").trim();
-	if (first === NOT_A_DIRECTORY) {
-		throw new Error(`Not a directory on the remote host: ${path}`);
+	const path = requestedPath.trim() === "" ? "." : requestedPath.trim();
+	if (path.includes("\\")) {
+		throw new ValidationError(
+			`Remote paths use forward slashes; ${path} looks like a local Windows path`,
+		);
 	}
-	const entries: SshRemoteEntry[] = [];
-	let truncated = false;
-	for (const line of lines) {
-		const entry = parseRemoteListingLine(line);
-		if (!entry) continue;
-		if (entries.length >= SSH_TUNNEL_LIMITS.remoteEntries) {
-			truncated = true;
-			break;
+
+	const session = options.session ?? (await connectSshHost(hostId, { timeoutMs: LIST_TIMEOUT_MS }));
+	const ownsSession = !options.session;
+	try {
+		const entries: SshRemoteEntry[] = [];
+		let truncated = false;
+		for (const entry of await session.readdir(path)) {
+			// SFTP servers generally omit these, but a listing that includes them would put
+			// "move up" entries in a picker that already has a parent button.
+			if (entry.name === "." || entry.name === "..") continue;
+			if (entries.length >= SSH_TUNNEL_LIMITS.remoteEntries) {
+				truncated = true;
+				break;
+			}
+			entries.push(toEntry(entry));
 		}
-		entries.push(entry);
+		entries.sort((a, b) => {
+			if (a.type === "dir" && b.type !== "dir") return -1;
+			if (b.type === "dir" && a.type !== "dir") return 1;
+			return a.name.localeCompare(b.name);
+		});
+		const absolute = path === "." ? "." : path;
+		return { path: absolute, parent: remoteParentPath(absolute), entries, truncated };
+	} finally {
+		if (ownsSession) session.close();
 	}
-	entries.sort((a, b) => {
-		if (a.type === "dir" && b.type !== "dir") return -1;
-		if (b.type === "dir" && a.type !== "dir") return 1;
-		return a.name.localeCompare(b.name);
-	});
-	const absolute = first === "" ? path : first;
-	return { path: absolute, parent: remoteParentPath(absolute), entries, truncated };
 }

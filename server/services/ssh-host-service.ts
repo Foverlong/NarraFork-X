@@ -7,9 +7,11 @@
  *
  *   - Profiles live in one encrypted file instead of a plaintext table, because a profile
  *     list plus its credentials is a map of the fleet (see `ssh-hosts-store.ts`).
- *   - Host keys are verified against NarraFork's own `known_hosts`, not the operator's
+ *   - Host keys are verified against NarraFork's own trust file, not the operator's
  *     `~/.ssh/known_hosts` (see `ssh-known-hosts.ts`), so trusting a host here cannot
  *     quietly widen trust for their own `ssh` sessions.
+ *   - The connection is in-process (`ssh-transport.ts`), so this works with no `ssh` binary
+ *     installed and failures arrive as kinds rather than as stderr text to parse.
  *
  * Everything that leaves this module is either a `SshHostSummary` (no secrets) or a probe
  * result. The stored host — passwords and key bodies included — never crosses a route
@@ -33,13 +35,20 @@ import { logger } from "../lib/logger";
 import { emptySshProxy, getSshHostStore, type StoredSshHost } from "../lib/ssh-hosts-store";
 import {
 	judgeKnownHost,
-	type KnownHostEntry,
-	knownHostsFilePath,
-	parseKnownHosts,
 	readKnownHostsFile,
 	resetKnownHost,
-	trustKnownHost,
+	trustKnownHostFingerprint,
 } from "../lib/ssh-known-hosts";
+import {
+	classifySshError,
+	type OpenSshSessionOptions,
+	openSshSession,
+	type SshAuthSpec,
+	type SshFailure,
+	type SshHostKeyVerdict,
+	type SshSession,
+	sshClientVersion,
+} from "../lib/ssh-transport";
 import type {
 	CreateSshHostInput,
 	SshProjectAssociationsInput,
@@ -221,53 +230,87 @@ export function getSshKnownHostState(id: string): SshKnownHostState {
 		port: host.port,
 		status: verdict.status,
 		fingerprint: verdict.entry.fingerprint,
-		keyType: verdict.entry.keyType,
+		keyType: verdict.entry.keyType || null,
 	};
 }
 
-/** Fetch the key the server offers right now, without trusting it. */
+/**
+ * Observe the host key a server presents right now, and close again.
+ *
+ * A handshake reaches the host key before any credential is offered, so this works for a
+ * profile whose password or key is wrong or missing — which is exactly when an operator needs
+ * to see the fingerprint. The negotiation reports a hash, never the key blob, so what comes
+ * back is a fingerprint and nothing else.
+ */
+async function observeHostKeyFingerprint(host: StoredSshHost, timeoutMs: number): Promise<string> {
+	let observed = "";
+	// Credentials are stripped on purpose: the handshake reaches the host key before any
+	// authentication, so a wrong password — or a key that needs a passphrase — must not stop an
+	// operator from seeing which key the server presents.
+	const credentialFree: StoredSshHost = {
+		...host,
+		authType: "keyboardInteractive",
+		password: "",
+		privateKey: "",
+		privateKeyPath: "",
+		privateKeyPassphrase: "",
+	};
+	try {
+		const session = await sessionFactory(credentialFree, {
+			timeoutMs,
+			allowInteractiveAuth: true,
+			onHostKey: (fingerprint) => {
+				observed = fingerprint;
+			},
+			verifyHostKey: () => ({ ok: true }),
+		});
+		session.close();
+	} catch (error) {
+		// Authentication fails after the handshake; the fingerprint is already captured.
+		if (!observed) throw classifySshError(error, authSpec(host));
+	}
+	if (!observed) {
+		throw new ValidationError(
+			`No host key was offered by ${host.host}:${host.port}; nothing to compare`,
+		);
+	}
+	return observed;
+}
+
+/** Fetch the host key the server offers right now, without trusting it. */
 export async function scanSshKnownHost(
 	id: string,
-	options: { timeoutMs?: number; runner?: SshRunner } = {},
+	options: { timeoutMs?: number } = {},
 ): Promise<SshKnownHostState> {
 	const host = getStoredSshHost(id);
-	const entries = await scanEntries(host, options);
-	const preferred = pickPreferredKey(entries);
-	const verdict = judgeKnownHost(
-		readKnownHostsFile(),
-		host.host,
-		host.port,
-		preferred ? { keyBase64: preferred.keyBase64 } : undefined,
+	const observed = await observeHostKeyFingerprint(
+		host,
+		options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS,
 	);
+	const verdict = judgeKnownHost(readKnownHostsFile(), host.host, host.port, {
+		fingerprint: observed,
+	});
 	return {
 		host: host.host,
 		port: host.port,
 		status: verdict.status,
 		fingerprint: verdict.status === "unknown" ? null : verdict.entry.fingerprint,
-		keyType: verdict.status === "unknown" ? null : verdict.entry.keyType,
-		observedFingerprint: preferred?.fingerprint ?? null,
-		observedKeyType: preferred?.keyType ?? null,
+		keyType: verdict.status === "unknown" ? null : verdict.entry.keyType || null,
+		observedFingerprint: observed,
+		observedKeyType: null,
 	};
 }
 
 export async function trustSshKnownHost(
 	id: string,
-	options: { timeoutMs?: number; runner?: SshRunner } = {},
+	options: { timeoutMs?: number } = {},
 ): Promise<SshKnownHostState> {
 	const host = getStoredSshHost(id);
-	const entries = await scanEntries(host, options);
-	const preferred = pickPreferredKey(entries);
-	if (!preferred) {
-		throw new ValidationError(
-			`No host key was offered by ${host.host}:${host.port}; nothing to trust`,
-		);
-	}
-	trustKnownHost({
-		host: host.host,
-		port: host.port,
-		keyType: preferred.keyType,
-		keyBase64: preferred.keyBase64,
-	});
+	const observed = await observeHostKeyFingerprint(
+		host,
+		options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS,
+	);
+	trustKnownHostFingerprint({ host: host.host, port: host.port, fingerprint: observed });
 	return getSshKnownHostState(id);
 }
 
@@ -277,95 +320,38 @@ export function resetSshKnownHost(id: string): SshKnownHostState {
 	return getSshKnownHostState(id);
 }
 
-/** Prefer ed25519, then ecdsa, then whatever is offered: the strongest key present. */
-function pickPreferredKey(entries: readonly KnownHostEntry[]): KnownHostEntry | undefined {
-	const order = ["ssh-ed25519", "ecdsa-sha2-nistp256", "rsa-sha2-512", "ssh-rsa"];
-	for (const keyType of order) {
-		const match = entries.find((entry) => entry.keyType === keyType);
-		if (match) return match;
-	}
-	return entries[0];
+/* ---------------------------------------------------------------- transport */
+
+/** A stored profile, in the shape the transport needs. */
+export function authSpec(host: StoredSshHost): SshAuthSpec {
+	return {
+		host: host.host,
+		port: host.port,
+		username: host.username,
+		authType: host.authType,
+		password: host.password || undefined,
+		privateKey: host.privateKey || undefined,
+		privateKeyPath: host.privateKeyPath || undefined,
+		privateKeyPassphrase: host.privateKeyPassphrase || undefined,
+	};
 }
 
-async function scanEntries(
+export type SshSessionFactory = (
 	host: StoredSshHost,
-	options: { timeoutMs?: number; runner?: SshRunner },
-): Promise<KnownHostEntry[]> {
-	const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
-	const result = await runSshCommand(
-		["-p", String(host.port), "-T", String(Math.ceil(timeoutMs / 1000)), host.host],
-		timeoutMs,
-		options.runner,
-		"ssh-keyscan",
-	);
-	if (result.missing) return [];
-	if (result.timedOut) return [];
-	return parseKnownHosts(result.stdout);
-}
+	options?: OpenSshSessionOptions,
+) => Promise<SshSession>;
 
-/* ---------------------------------------------------------------- probing */
-
-export interface SshRunResult {
-	code: number | null;
-	stdout: string;
-	stderr: string;
-	timedOut: boolean;
-	missing: boolean;
-	elapsedMs: number;
-}
-
-export type SshRunner = (
-	args: readonly string[],
-	options: { timeoutMs: number },
-	command?: string,
-) => Promise<SshRunResult>;
-
-/** Default runner: the platform `ssh` client through a bounded child process. */
-const defaultSshRunner: SshRunner = async (args, options, command = "ssh") => {
-	const startedAt = Date.now();
-	let proc: ReturnType<typeof Bun.spawn>;
-	try {
-		proc = Bun.spawn([command, ...args], {
-			stdin: "ignore",
-			stdout: "pipe",
-			stderr: "pipe",
-			env: { ...process.env, LC_ALL: "C", LANG: "C" },
-		});
-	} catch (error) {
-		return {
-			code: null,
-			stdout: "",
-			stderr: error instanceof Error ? error.message : String(error),
-			timedOut: false,
-			missing: (error as NodeJS.ErrnoException)?.code === "ENOENT",
-			elapsedMs: Date.now() - startedAt,
-		};
-	}
-	let timedOut = false;
-	const timer = setTimeout(() => {
-		timedOut = true;
-		proc.kill();
-	}, options.timeoutMs);
-	try {
-		const [stdout, stderr] = await Promise.all([
-			new Response(proc.stdout as ReadableStream).text(),
-			new Response(proc.stderr as ReadableStream).text(),
-		]);
-		const code = await proc.exited;
-		return { code, stdout, stderr, timedOut, missing: false, elapsedMs: Date.now() - startedAt };
-	} finally {
-		clearTimeout(timer);
-	}
-};
+const defaultSessionFactory: SshSessionFactory = (host, options) =>
+	openSshSession(authSpec(host), options);
 
 export type TcpProbe = (host: string, port: number, timeoutMs: number) => Promise<boolean>;
 
 /**
  * Is anything listening?
  *
- * A TCP handshake answers "is the port open" without an SSH client, and it is the half of a
- * probe that costs nothing: a closed port is reported in milliseconds instead of after a
- * connect timeout, and no credential is ever offered to a host that is not there.
+ * A TCP handshake answers "is the port open" without a client, and it is the half of a probe
+ * that costs nothing: a closed port is reported in milliseconds instead of after a connect
+ * timeout, and no credential is ever offered to a host that is not there.
  */
 const defaultTcpProbe: TcpProbe = (host, port, timeoutMs) =>
 	new Promise<boolean>((resolve) => {
@@ -400,226 +386,114 @@ const defaultTcpProbe: TcpProbe = (host, port, timeoutMs) =>
 		}).catch(() => finish(false));
 	});
 
-let sshRunner: SshRunner = defaultSshRunner;
+let sessionFactory: SshSessionFactory = defaultSessionFactory;
 let tcpProbe: TcpProbe = defaultTcpProbe;
 
-/** Tests replace the child process and the socket so no network or binary is needed. */
+/** Tests replace the connection and the socket so no network and no server are needed. */
 export function setSshHostTransportForTests(transport?: {
-	runner?: SshRunner;
+	connect?: SshSessionFactory;
 	tcpProbe?: TcpProbe;
 }): void {
-	sshRunner = transport?.runner ?? defaultSshRunner;
+	sessionFactory = transport?.connect ?? defaultSessionFactory;
 	tcpProbe = transport?.tcpProbe ?? defaultTcpProbe;
 }
 
-async function runSshCommand(
-	args: readonly string[],
-	timeoutMs: number,
-	override: SshRunner | undefined,
-	command?: string,
-): Promise<SshRunResult> {
-	const runner = override ?? sshRunner;
-	return runner(args, { timeoutMs }, command);
+/** The trust decision for one host, read from the trust file at connect time. */
+export function hostKeyPolicy(host: StoredSshHost): (fingerprint: string) => SshHostKeyVerdict {
+	const entries = readKnownHostsFile();
+	return (fingerprint) => {
+		const verdict = judgeKnownHost(entries, host.host, host.port, { fingerprint });
+		if (verdict.status === "known") return { ok: true };
+		if (verdict.status === "changed") {
+			return {
+				ok: false,
+				kind: "host-key-changed",
+				storedFingerprint: verdict.entry.fingerprint,
+			};
+		}
+		return { ok: false, kind: "host-key-unknown" };
+	};
 }
 
 /**
- * Arguments for `ssh`, shared by the probe, the terminal launcher, tunnels and remote
- * directory listing.
+ * One authenticated session for a stored profile.
  *
- * `StrictHostKeyChecking=accept-new` would be the convenient choice and is exactly what this
- * feature must not do: a changed key on a known host is the case that matters, so the mode
- * is `yes` and an unknown host is refused with an actionable error until the operator
- * imports its fingerprint in the UI (`trustSshKnownHost`).
- *
- * `extraOptions` are options only (`-L …`, `-N`, …) and land before the destination, because
- * `ssh` stops parsing options at the target and a flag after it would be read as a remote
- * command.
+ * Everything that talks to a remote host goes through here, so host-key verification has one
+ * implementation and no caller can connect without it.
  */
-export function buildSshArgs(
-	host: StoredSshHost,
+export async function connectSshHost(
+	hostId: string,
 	options: {
 		timeoutMs?: number;
-		batch?: boolean;
-		strictHostKeyChecking?: "yes" | "no" | "accept-new";
-		extraOptions?: readonly string[];
+		allowInteractiveAuth?: boolean;
+		onKeyboardPrompt?: OpenSshSessionOptions["onKeyboardPrompt"];
 	} = {},
-): string[] {
-	const args = [
-		"-p",
-		String(host.port),
-		"-o",
-		`ConnectTimeout=${Math.max(1, Math.ceil((options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS) / 1000))}`,
-		"-o",
-		"ServerAliveInterval=15",
-		"-o",
-		`UserKnownHostsFile=${knownHostsFilePath()}`,
-		"-o",
-		`StrictHostKeyChecking=${options.strictHostKeyChecking ?? "yes"}`,
-		"-o",
-		"GlobalKnownHostsFile=/dev/null",
-	];
-	if (options.batch) {
-		args.push("-o", "BatchMode=yes", "-o", "NumberOfPasswordPrompts=0");
-	}
-	if (host.authType === "privateKey") {
-		// IdentitiesOnly keeps an agent or a default key from silently succeeding with a
-		// different identity than the one the operator configured.
-		args.push("-o", "IdentitiesOnly=yes", "-o", "PreferredAuthentications=publickey");
-		if (host.privateKeyPath) args.push("-i", host.privateKeyPath);
-	} else {
-		args.push("-o", "PreferredAuthentications=password,keyboard-interactive");
-	}
-	if (options.extraOptions?.length) args.push(...options.extraOptions);
-	const target = host.username ? `${host.username}@${host.host}` : host.host;
-	args.push("--", target);
-	return args;
-}
-
-/**
- * What a terminal runs for this host: the system `ssh` client, with the same host-key rules
- * as the probe. Authentication stays interactive on purpose — a password prompt belongs on
- * the terminal the operator is looking at, not in a stored secret replayed by the server.
- */
-export function sshTerminalCommand(hostId: string): { cmd: string[]; name: string } {
+): Promise<SshSession> {
 	const host = getStoredSshHost(hostId);
-	const user = host.username ? `${host.username}@` : "";
-	return {
-		cmd: ["ssh", ...buildSshArgs(host, { timeoutMs: 15_000 })],
-		name: `SSH: ${user}${host.host}`,
-	};
+	return sessionFactory(host, {
+		timeoutMs: options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS,
+		verifyHostKey: hostKeyPolicy(host),
+		allowInteractiveAuth: options.allowInteractiveAuth,
+		onKeyboardPrompt: options.onKeyboardPrompt,
+	});
 }
 
-/**
- * Hosts that can run a non-interactive command (tunnels, remote listing).
- *
- * A stored password cannot be replayed here: OpenSSH reads passwords from a terminal, and
- * feeding it from a pipe would need `SSH_ASKPASS` plus a helper, which is exactly the kind of
- * credential plumbing this feature avoids. Saying so is more useful than a BatchMode failure
- * that reads like a wrong password.
- */
-export function requireBatchSshHost(hostId: string): StoredSshHost {
-	const host = getStoredSshHost(hostId);
-	if (host.authType !== "privateKey" || !host.privateKeyPath) {
-		throw new ValidationError(
-			"Non-interactive SSH work (tunnels, remote listing) needs a private-key profile with a key file; password profiles can only be used interactively",
-		);
-	}
-	return host;
-}
-
-/** Parse the version line out of `ssh -V` output (it goes to stderr on OpenSSH). */
-export function parseSshVersion(output: string): string | null {
-	const line = output
-		.split("\n")
-		.map((entry) => entry.trim())
-		.find((entry) => entry.length > 0);
-	if (!line) return null;
-	// "OpenSSH_9.5p1, OpenSSL 3.1.4 4 Jun 2024" → keep everything before the first comma.
-	return line.split(",")[0]?.trim() ?? null;
-}
-
-/**
- * Whether the transport this feature depends on exists on this machine.
- *
- * The UI asks once per settings visit: a missing `ssh` turns every action into a failure, and
- * "the client is not installed" is a completely different fix from "the host key is untrusted".
- */
+/** What the in-process client is, so the UI can name it instead of probing for a binary. */
 export async function getSshCapabilities(): Promise<SshCapabilities> {
-	const result = await runSshCommand(["-V"], 5_000, undefined);
-	if (result.missing) return { available: false, version: null, path: null };
-	const version = parseSshVersion(result.stderr) ?? parseSshVersion(result.stdout);
-	return {
-		available: result.code === 0 || version !== null,
-		version,
-		path: Bun.which("ssh") ?? null,
-	};
+	try {
+		await import("ssh2");
+		return { available: true, version: sshClientVersion() };
+	} catch {
+		return { available: false, version: null };
+	}
 }
 
-/** Run one command over SSH with BatchMode and a hard timeout; returns trimmed stdout. */
-export async function runSshRemoteCommand(
-	host: StoredSshHost,
-	command: string,
-	options: { timeoutMs?: number; runner?: SshRunner } = {},
-): Promise<string> {
-	const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
-	const result = await runSshCommand(
-		[...buildSshArgs(host, { timeoutMs, batch: true }), command],
-		timeoutMs,
-		options.runner,
-	);
-	if (result.missing) {
-		throw new ValidationError("The OpenSSH client (ssh) was not found on this machine");
+/** Map a transport failure onto the outcome vocabulary the UI already speaks. */
+function outcomeFor(failure: SshFailure): SshProbeOutcome {
+	switch (failure.kind) {
+		case "auth-failed":
+			return "auth-failed";
+		case "passphrase-required":
+			return "passphrase-required";
+		case "host-key-unknown":
+		case "host-key-changed":
+			return "host-key-untrusted";
+		case "interactive-required":
+			return "interactive-required";
+		case "timeout":
+			return "timeout";
+		case "unreachable":
+			return "unreachable";
+		default:
+			return "error";
 	}
-	if (result.timedOut) throw new ValidationError("The SSH command timed out");
-	if (result.code !== 0) {
-		throw new ValidationError(
-			result.stderr.trim().slice(-300) || `The SSH command failed (exit ${result.code})`,
-		);
-	}
-	return result.stdout;
 }
 
-/** Single-quote a path for a POSIX shell, so a directory name cannot inject a command. */
-export function shellQuote(value: string): string {
-	return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
-/** Classify what `ssh` said, because its exit code alone does not distinguish the causes. */
-function classify(
-	result: SshRunResult,
-	reachable: boolean,
-): { outcome: SshProbeOutcome; message: string } {
-	if (result.missing) {
-		return {
-			outcome: "ssh-missing",
-			message: "The OpenSSH client (ssh) was not found on this machine",
-		};
-	}
-	if (result.timedOut) {
-		return { outcome: "timeout", message: "The SSH connection timed out" };
-	}
-	const stderr = result.stderr.toLowerCase();
-	if (result.code === 0) return { outcome: "ok", message: "Connected and authenticated" };
-	if (!reachable && /refused|unreachable|timed out|resolve|no route/.test(stderr)) {
-		return { outcome: "unreachable", message: "The SSH server is not reachable" };
-	}
-	if (/host key verification failed|remote host identification has changed/.test(stderr)) {
-		return {
-			outcome: "host-key-untrusted",
-			message: "The server's host key is not trusted yet; import its fingerprint first",
-		};
-	}
-	if (/permission denied/.test(stderr)) {
-		return { outcome: "auth-failed", message: "Authentication was rejected" };
-	}
-	if (/enter passphrase|incorrect passphrase|bad passphrase/.test(stderr)) {
-		return {
-			outcome: "passphrase-required",
-			message: "The private key is encrypted; SSH needs its passphrase interactively",
-		};
-	}
-	if (
-		/refused|no route to host|unreachable|could not resolve|name or service not known/.test(stderr)
-	) {
-		return { outcome: "unreachable", message: "The SSH server is not reachable" };
-	}
-	return {
-		outcome: "error",
-		message: result.stderr.trim().slice(0, 300) || "The SSH probe failed",
-	};
-}
+const OUTCOME_MESSAGES: Record<SshProbeOutcome, string> = {
+	ok: "Connected and authenticated",
+	unreachable: "The SSH server is not reachable",
+	"auth-failed": "Authentication was rejected",
+	"passphrase-required": "The private key is encrypted and no passphrase is stored",
+	"host-key-untrusted": "The server's host key is not trusted yet; import its fingerprint first",
+	"interactive-required":
+		"This profile needs keyboard-interactive authentication, which only a terminal can answer",
+	timeout: "The SSH connection timed out",
+	"ssh-missing": "The in-process SSH client is unavailable on this server",
+	error: "The SSH probe failed",
+};
 
 export async function probeSshHost(
 	id: string,
-	options: { timeoutMs?: number; runner?: SshRunner; tcp?: TcpProbe } = {},
+	options: { timeoutMs?: number; tcp?: TcpProbe } = {},
 ): Promise<SshProbeResult> {
 	const host = getStoredSshHost(id);
 	const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
 	const startedAt = Date.now();
-	const reachable = await (options.tcp ?? tcpProbe)(host.host, host.port, timeoutMs);
 	const target = host.username
 		? `${host.username}@${host.host}:${host.port}`
 		: `${host.host}:${host.port}`;
+
+	const reachable = await (options.tcp ?? tcpProbe)(host.host, host.port, timeoutMs);
 	if (!reachable) {
 		return {
 			hostId: host.id,
@@ -630,34 +504,52 @@ export async function probeSshHost(
 			reachable: false,
 		};
 	}
-	// Password and keyboard-interactive auth need a terminal on the other end. Saying so is
-	// more useful than a BatchMode failure that looks like a wrong password.
-	if (host.authType !== "privateKey" || !host.privateKeyPath) {
+
+	// No stored credential exists for this mode, and there is no terminal here to prompt in.
+	if (host.authType === "keyboardInteractive") {
 		return {
 			hostId: host.id,
 			outcome: "interactive-required",
-			message:
-				"The port is reachable; this auth mode can only be verified in an interactive session",
+			message: OUTCOME_MESSAGES["interactive-required"],
 			target,
 			elapsedMs: Date.now() - startedAt,
 			reachable: true,
 		};
 	}
-	const result = await runSshCommand(
-		[...buildSshArgs(host, { timeoutMs, batch: true }), "exit 0"],
-		timeoutMs,
-		options.runner,
-	);
-	const classified = classify(result, reachable);
-	return {
-		hostId: host.id,
-		outcome: classified.outcome,
-		message: classified.message,
-		target,
-		elapsedMs: Date.now() - startedAt,
-		reachable,
-		stderrTail: result.stderr.trim().slice(-400) || undefined,
-	};
+
+	try {
+		const session = await sessionFactory(host, {
+			timeoutMs,
+			verifyHostKey: hostKeyPolicy(host),
+		});
+		try {
+			// Authenticating is not the same as being able to run something: a server may accept
+			// the session and still refuse the channel.
+			await session.exec("exit 0", { timeoutMs });
+		} finally {
+			session.close();
+		}
+		return {
+			hostId: host.id,
+			outcome: "ok",
+			message: OUTCOME_MESSAGES.ok,
+			target,
+			elapsedMs: Date.now() - startedAt,
+			reachable: true,
+		};
+	} catch (error) {
+		const failure = classifySshError(error, authSpec(host));
+		const outcome = outcomeFor(failure);
+		return {
+			hostId: host.id,
+			outcome,
+			message: OUTCOME_MESSAGES[outcome],
+			target,
+			elapsedMs: Date.now() - startedAt,
+			reachable: true,
+			stderrTail: failure.message.slice(-400),
+		};
+	}
 }
 
 /** Logged once per probe so a failing connection leaves a trace without leaking secrets. */
