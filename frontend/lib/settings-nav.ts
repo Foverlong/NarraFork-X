@@ -8,6 +8,7 @@ import {
 	IconCpu,
 	IconDatabase,
 	IconDeviceLaptop,
+	IconFileText,
 	IconHistory,
 	IconInfoCircle,
 	IconKey,
@@ -76,6 +77,8 @@ export const ADMIN_PATHS: ReadonlySet<string> = new Set([
 	// Models and agent defaults are instance-wide (PATCH /api/settings), not per-user.
 	"/settings/models",
 	"/settings/agent",
+	// 提示词 (prompt) settings: instance-wide, admin-only.
+	"/settings/prompts",
 	"/settings/authentication",
 	"/settings/oauth-apps",
 	"/settings/users",
@@ -133,6 +136,7 @@ const instanceItems: readonly SettingsNavItem[] = [
 	{ to: "/settings/providers", labelKey: "providersSection", Icon: IconCloud },
 	{ to: "/settings/models", labelKey: "modelsSection", Icon: IconCpu },
 	{ to: "/settings/agent", labelKey: "agentSection", Icon: IconBrain },
+	{ to: "/settings/prompts", labelKey: "promptsSection", Icon: IconFileText },
 	{ to: "/settings/search", labelKey: "searchSection", Icon: IconSearch },
 	{ to: "/settings/proxy", labelKey: "proxyManagementSection", Icon: IconShield },
 	{ to: "/settings/workspace", labelKey: "workspaceAndContainersSection", Icon: IconBox },

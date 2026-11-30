@@ -609,7 +609,19 @@ export const updateSettingsSchema = z
 						proxy: proxyOverrideSchema,
 					})
 					.optional(),
-				defaultSystemPrompt: z.string().max(50000).optional(),
+				// No length cap: a system prompt is prose, and a provider that dislikes its size
+				// says so with a clear error. A cap here only truncated prompts silently.
+				defaultSystemPrompt: z.string().optional(),
+				modelSystemPrompts: z
+					.array(
+						z.object({
+							model: z.string().trim().min(1).max(200),
+							prompt: z.string(),
+							enabled: z.boolean().optional(),
+						}),
+					)
+					.max(200)
+					.optional(),
 				modelAggregations: z
 					.array(
 						z.object({

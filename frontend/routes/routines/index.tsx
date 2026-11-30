@@ -43,7 +43,6 @@ import {
 	IconSparkles,
 	IconTrash,
 } from "@tabler/icons-react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -136,8 +135,6 @@ export const Route = createFileRoute("/routines/")({
 	component: RoutinesPage,
 });
 
-const ROUTINES_SETTINGS_QUERY_GC_TIME_MS = 60_000;
-
 // === Helpers ===
 
 function getSourceLabel(location: string): string {
@@ -214,7 +211,6 @@ function RoutinesPage() {
 					<Tabs.Tab value="project-skills">{t("tabProjectSkills")}</Tabs.Tab>
 					<Tabs.Tab value="custom-subagents">{t("tabCustomSubagents")}</Tabs.Tab>
 					<Tabs.Tab value="global-prompt">{t("tabGlobalPrompt")}</Tabs.Tab>
-					<Tabs.Tab value="default-system-prompt">{t("tabDefaultSystemPrompt")}</Tabs.Tab>
 					<Tabs.Tab value="prompt-library">{t("tabPromptLibrary")}</Tabs.Tab>
 					<Tabs.Tab value="mcp-tools">{t("tabMcpTools")}</Tabs.Tab>
 					<Tabs.Tab value="hooks">{t("tabHooks")}</Tabs.Tab>
@@ -243,9 +239,6 @@ function RoutinesPage() {
 				</Tabs.Panel>
 				<Tabs.Panel value="global-prompt">
 					<GlobalPromptTab />
-				</Tabs.Panel>
-				<Tabs.Panel value="default-system-prompt">
-					<DefaultSystemPromptTab />
 				</Tabs.Panel>
 				<Tabs.Panel value="mcp-tools">
 					<McpToolsTab />
@@ -1498,98 +1491,6 @@ function GlobalPromptTab() {
 						{t("globalPromptSave")}
 					</Button>
 				)}
-			</Group>
-		</Stack>
-	);
-}
-
-// === Tab: Default System Prompt ===
-
-function DefaultSystemPromptTab() {
-	const { t } = useTranslation("routines");
-	const { data: settings, isLoading } = useQuery({
-		queryKey: ["settings"],
-		queryFn: api.getSettings,
-		gcTime: ROUTINES_SETTINGS_QUERY_GC_TIME_MS,
-	});
-	const qc = useQueryClient();
-	const updateMutation = useMutation({
-		mutationFn: api.updateSettings,
-		onSuccess: (data) => {
-			qc.setQueryData(["settings"], data);
-		},
-	});
-
-	const [content, setContent] = useState("");
-	const [dirty, setDirty] = useState(false);
-	const [saved, setSaved] = useState(false);
-
-	// Sync fetched content into local state
-	useEffect(() => {
-		const val = settings?.agent?.defaultSystemPrompt ?? "";
-		if (!dirty) {
-			setContent(val);
-		}
-	}, [settings?.agent?.defaultSystemPrompt, dirty]);
-
-	const handleChange = useCallback((val: string) => {
-		setContent(val);
-		setDirty(true);
-		setSaved(false);
-	}, []);
-
-	const handleSave = useCallback(() => {
-		updateMutation.mutate(
-			{
-				// Send "" (not undefined) so clearing the prompt actually persists —
-				// JSON.stringify drops undefined fields and the PATCH merge would
-				// keep the previous value.
-				agent: {
-					defaultSystemPrompt: content,
-				},
-			},
-			{
-				onSuccess: () => {
-					setDirty(false);
-					setSaved(true);
-				},
-			},
-		);
-	}, [content, updateMutation]);
-
-	if (isLoading) {
-		return (
-			<Text size="sm" c="dimmed">
-				Loading...
-			</Text>
-		);
-	}
-
-	return (
-		<Stack>
-			<Text size="sm" c="dimmed">
-				{t("defaultSystemPromptDesc")}
-			</Text>
-
-			<Textarea
-				placeholder={t("defaultSystemPromptPlaceholder")}
-				value={content}
-				onChange={(e) => handleChange(e.currentTarget.value)}
-				autosize
-				minRows={10}
-				maxRows={30}
-				styles={{ input: { fontFamily: "monospace", fontSize: 13 } }}
-			/>
-
-			<Group justify="flex-end" gap="xs">
-				{saved && (
-					<Text size="xs" c="green">
-						{t("defaultSystemPromptSaved")}
-					</Text>
-				)}
-				<Button size="xs" onClick={handleSave} loading={updateMutation.isPending} disabled={!dirty}>
-					{t("defaultSystemPromptSave")}
-				</Button>
 			</Group>
 		</Stack>
 	);

@@ -395,6 +395,22 @@ export interface ModelAggregation {
 	routingMode: "priority" | "balanced";
 }
 
+/**
+ * A system prompt that applies to one model.
+ *
+ * Keyed by the model value a narrator can be pinned to (`provider:model`), matched exactly and
+ * case-insensitively. An entry only applies when the narrator has no system prompt of its own,
+ * and it wins over `defaultSystemPrompt`.
+ */
+export interface ModelSystemPromptOverride {
+	/** Model value to match, e.g. `anthropic:claude-opus-4-6`. */
+	model: string;
+	/** Prompt text. Empty means "no override" rather than "empty prompt". */
+	prompt: string;
+	/** Set false to keep the entry without applying it. */
+	enabled?: boolean;
+}
+
 /** Per-tool permission behavior override for an MCP server. */
 export interface McpToolPermission {
 	/** Tool name as reported by the MCP server (original name, NOT the mcp__prefix__name format). */
@@ -968,6 +984,11 @@ export interface NarraForkSettings {
 		}>;
 		/** Default system prompt — used as base prompt for all narrators when their own systemPrompt is null. */
 		defaultSystemPrompt?: string;
+		/**
+		 * System prompts for specific models. A narrator without its own prompt uses the entry
+		 * naming its effective model before falling back to `defaultSystemPrompt`.
+		 */
+		modelSystemPrompts?: ModelSystemPromptOverride[];
 		/**
 		 * Model aggregations — group models from different providers under a single virtual entry.
 		 * Users can select an aggregation and route to a specific provider or use auto mode.

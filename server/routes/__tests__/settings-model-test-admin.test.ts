@@ -444,6 +444,35 @@ describe("settings conditional admin guards", () => {
 		settings.auth.trustedProxyCidrs = original;
 	});
 
+	test("stores model-scoped prompts and does not cap prompt length", async () => {
+		const original = structuredClone(settings);
+		try {
+			// A prompt is prose: 60 000 characters must survive the route, not be rejected.
+			const longPrompt = "x".repeat(60_000);
+			const response = await appForRole("admin").request("/settings", {
+				method: "PATCH",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					agent: {
+						defaultSystemPrompt: longPrompt,
+						modelSystemPrompts: [
+							{ model: "anthropic:claude-opus-4-6", prompt: "OPUS ONLY" },
+							{ model: "openai:gpt-5", prompt: "OFF", enabled: false },
+						],
+					},
+				}),
+			});
+
+			expect(response.status).toBe(200);
+			expect(settings.agent.defaultSystemPrompt).toBe(longPrompt);
+			expect(settings.agent.modelSystemPrompts).toEqual([
+				{ model: "anthropic:claude-opus-4-6", prompt: "OPUS ONLY" },
+				{ model: "openai:gpt-5", prompt: "OFF", enabled: false },
+			]);
+		} finally {
+			saveSettings(original);
+		}
+	});
 	test("clears text settings when the patch sends an explicit empty string", async () => {
 		const original = structuredClone(settings);
 		try {

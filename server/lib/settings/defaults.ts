@@ -785,6 +785,10 @@ export const SETTING_DOCS: Record<string, FieldDoc> = {
 		desc: "全局命令黑名单。匹配的命令自动拒绝。每项含 pattern、denyPrompt(拒绝提示)、enabled。",
 		type: "array",
 	},
+	"agent.modelSystemPrompts": {
+		desc: "按模型生效的系统提示词。每项含 model(如 anthropic:claude-opus-4-6)、prompt、enabled。叙述者自身 systemPrompt 为空时，先匹配它的实际模型，再回退到 defaultSystemPrompt。prompt 无长度上限。",
+		type: "array",
+	},
 	"agent.defaultSystemPrompt": {
 		desc: "默认系统提示词。所有叙述者在自身 systemPrompt 为空时使用此值作为基础提示。",
 		type: "string",

@@ -124,6 +124,7 @@ import {
 	resolveProvider,
 	settings,
 } from "../lib/settings";
+import { defaultPromptForModel, safeEffectiveModel } from "../lib/settings/model-prompts";
 import { sideCarBodyWithText } from "../lib/sidecar-templates";
 import type { ImageRef, PersistedUserImageBlock, TextFileRef } from "../lib/uploads";
 import {
@@ -1577,7 +1578,8 @@ async function createNarrator(
 		replyInUserLanguage,
 		isPlanMode,
 		planFileId,
-		settings.agent.defaultSystemPrompt,
+		// The narrator's own prompt still wins; this is what it falls back to.
+		defaultPromptForModel(safeEffectiveModel(narrator.model)),
 		{
 			devices: sessionDevices,
 			defaultDeviceId: initialOAuthRuntime?.defaultDeviceId ?? narrator.defaultDeviceId ?? null,

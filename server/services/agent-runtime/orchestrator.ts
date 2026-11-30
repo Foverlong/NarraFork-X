@@ -97,6 +97,7 @@ import {
 	usesCodexModel,
 	usesStatefulModel,
 } from "../../lib/settings";
+import { defaultPromptForModel } from "../../lib/settings/model-prompts";
 import { sideCarBodyWithText } from "../../lib/sidecar-templates";
 import type { ImageRef, PersistedUserImageBlock, TextFileRef } from "../../lib/uploads";
 import {
@@ -372,8 +373,11 @@ export function runtimeBasePrompt(
 	policy: RuntimePolicy,
 	/** A team subagent's team brief (`teamBriefForSubagent`), read for this request. */
 	teamBrief?: string | null,
+	/** The model this request actually runs on; selects a model-scoped prompt. */
+	model?: string | null,
 ): string | null {
-	const base = row.systemPrompt ?? settings.agent.defaultSystemPrompt ?? null;
+	// Own prompt, then the entry for the model in use, then the instance default.
+	const base = row.systemPrompt ?? defaultPromptForModel(model) ?? null;
 	const sections: string[] = [];
 	if (isBotNarrator(row.traits)) sections.push(getBotModePrompt(locale));
 	// A team coordinator's duties are a protocol like the bot's: after its own prompt.
@@ -1430,6 +1434,7 @@ export async function runAgentLoopUnlocked(
 									locale,
 									runtimePolicy,
 									(await import("../teams/team-membership")).teamBriefForSubagent(current),
+									active.model,
 								),
 						contextSummary: current.contextSummary,
 					},
@@ -1438,7 +1443,7 @@ export async function runAgentLoopUnlocked(
 					replyInUserLanguage,
 					planMode,
 					active._planFileId,
-					settings.agent.defaultSystemPrompt,
+					defaultPromptForModel(active.model),
 					{
 						devices: turnSessionDevices,
 						defaultDeviceId: currentOAuth?.defaultDeviceId ?? active._defaultDeviceId ?? null,
