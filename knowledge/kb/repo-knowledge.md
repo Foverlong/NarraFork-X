@@ -22,7 +22,7 @@ keywords:
   - 改它时
   - TEAM_WORK_ITEM_KNOWLEDGE_STALE
 status: draft
-verified_at: cbf0722e0
+verified_at: 0d017e042d6121f078378dba7eaa7d52d685b41f
 ---
 # 仓库知识树
 

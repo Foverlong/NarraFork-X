@@ -17,6 +17,7 @@ anchors:
   - server/db/sqlite-dialect-inventory.guard.test.ts
   - server/services/__tests__/file-worker-database.ts
   - server/services/__tests__/narrator-worker-fixture.ts
+  - tests/ssh-test-home.ts
   - frontend/components/narrator/spec/SpecImportBanner.test.tsx
   - frontend/components/plugins/plugin-overlay.browser.test.ts
 keywords:
@@ -42,7 +43,7 @@ keywords:
   - narrafork-test-
   - HTMLElement.prototype
 status: draft
-verified_at: 89af66e0a05493a069adc935c97ed7f12b95abd6
+verified_at: 0d017e042d6121f078378dba7eaa7d52d685b41f
 ---
 # 测试
 
@@ -53,6 +54,7 @@ verified_at: 89af66e0a05493a069adc935c97ed7f12b95abd6
 - `tests/preload.ts` 在每个测试进程里：创建临时 HOME/`NARRAFORK_HOME`（`narrafork-test-*`），拒绝指向真实 `~/.narrafork`，设置 `NARRAFORK_TEST=1`，从预迁移的 SQLite 模板播种数据库（`tests/sqlite-template.ts`），并在 `beforeEach/afterEach` 里把 `settings` 单例恢复到预载快照。`tests/preload-isolation.test.ts` 校验这件事，CI 先单独跑它。
 - CI（`.github/workflows/ci.yml`）：static-checks（含知识树检查 `bun scripts/knowledge.ts check`）、build（前端构建 + tsgo + 远程前端构建，产物上传）、tests 四分片（`matrix.shard: [1..4]`）、最后 CI Gate。分片入口 `bun scripts/run-ci-tests.ts --isolate --only-failures --shard=N/4 --parallel=2 --timings=… --update-timings --reporter=junit`；`run-ci-tests.ts:buildNativeTestCommand` 只接受这组固定参数；计时文件 `.github/test-timings.json` 仅作调度提示，bun 仍自行发现全部测试文件。
 - 测试作业会装 zstd/podman/git/ripgrep，拉 `postgres:17-alpine` 镜像，并安装固定版本 Chrome（146.0.7680.31）到 `NF_TEST_CHROMIUM_PATH`；`tests/scripts/ci-workflow.test.ts` 本身断言工作流的权限、动作 pin、各步骤顺序。
+- `bun test` 会**并发**跑不同文件，而 preload 只装一个 `NARRAFORK_HOME`：两个文件都重写同一个 `ssh_known_hosts`/`ssh-hosts.json` 时，一个文件的 `beforeEach` 会把另一个文件的 fixture 删掉，表现为「主机指纹策略时好时坏」。`tests/ssh-test-home.ts` 的 `createIsolatedSshHome(label)` 在 `beforeEach` 里把 `NARRAFORK_HOME` 换成本文件独占的临时目录（`getNarraforkHome()` 每次调用都读环境变量），`afterEach` 还原；新的 SSH 相关测试文件都要用它。
 - 需要协议对端的测试用**进程内服务端**，不 spawn 外部程序：`server/services/__tests__/ssh-server-fixture.ts` 起一个 `ssh2.Server`（真握手、密码/keyboard-interactive/publickey、exec、shell），端口由内核分配，断言跑在回环上。这样测的是协商与认证行为，而不是桩的返回值；失败路径（拒绝主机钥匙、错误密码）也要覆盖，并且给服务端挂 `error` 监听，否则被拒的握手会变成未捕获异常让测试挂掉。
 - 浏览器测试：`*.browser.test.ts(x)` 用 `puppeteer-core` + `Bun.build` 打包 `*.browser-fixture.tsx`，在真实 Chrome 中跑（当前约 70 个，例如 `frontend/components/narrator/composer/NarratorComposer.browser.test.ts`）；Chrome 路径取 `NF_TEST_CHROMIUM_PATH`，不存在则 `beforeAll` 抛错。
 - 守卫测试：用 `readFileSync` 读源码文本或枚举目录来保证“某个结构不变量”，命名多为 `*.guard.test.ts`（当前约 30 个，如 `vlist-isolation.guard.test.ts`、`zero-dom-measure.guard.test.ts`、`server/lib/compiled-worker.guard.test.ts`）。它们以字符串引用文件路径，移动/重命名被引用的源文件后类型检查与构建都不会报错，必须全仓搜索旧路径。

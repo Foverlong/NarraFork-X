@@ -25,6 +25,7 @@ anchors:
   - server/services/terminal-service.ts
   - frontend/lib/api/ssh-hosts.ts
   - frontend/routes/settings/ssh.tsx
+  - frontend/components/ssh/SshRemoteBrowser.tsx
 keywords:
   - SSH
   - SSH 主机
@@ -53,7 +54,7 @@ keywords:
   - SFTP
   - remote-fs
 status: draft
-verified_at: 89af66e0a05493a069adc935c97ed7f12b95abd6
+verified_at: 0d017e042d6121f078378dba7eaa7d52d685b41f
 ---
 # SSH 主机
 
@@ -71,13 +72,15 @@ verified_at: 89af66e0a05493a069adc935c97ed7f12b95abd6
 - 未知主机一律拒绝；`scan` 只观察不落盘，`trust` 才写，`reset` 删除。扫描/信任用**去掉凭据**的 profile 握手：握手在认证之前拿到主机钥匙，密码错或缺 passphrase 不该妨碍看清服务端提供哪把钥匙。
 - 探测两步：先 TCP 握手（`Bun.connect`）判断端口通不通（不通则毫秒级返回、不递凭据），再连一次、认证、开一次 `exec` 通道。失败按 `SshFailure.kind` 映射成 `auth-failed` / `passphrase-required` / `host-key-untrusted` / `interactive-required` / `unreachable` / `timeout`，不解析 stderr 文本。密码可以走 `password`，也可以走服务端降级的 keyboard-interactive；`keyboardInteractive` profile 没有存储秘密，探测报 `interactive-required`（探测没有终端可问）。
 - 认证提示属于**会话**（`OpenSshSessionOptions.onKeyboardPrompt`）而不是 shell：挑战在握手期间到达，那时还没有通道。终端把它转接进界面（提示打进终端、键入回到挑战、`^C` 取消），探测则直接报 `interactive-required`。
+- 只有「带不起凭据的 keyboard-interactive 配置」才算非交互不可用：`authType === "keyboardInteractive"` 且没存密码时 `openSshSession` 立刻抛 `interactive-required`，界面据此显示隧道提示（`needsTerminal`）。存了密码的 KBI 配置和密码型一样能建隧道、列目录。
 - 项目关联的键一律经 `normalizeSshProjectPathKey`：分隔符归一、去重复与尾部斜杠、盘符路径小写（POSIX 大小写敏感，保留）。删除主机时自动从所有关联里摘掉；写入时丢弃未知主机 id。
 - 整组路由 `assertAdmin`，读也要求管理员：配置里是"这台实例能进哪些机器"的清单，属基础设施信息，与 `/api/devices` 同一把尺。
 - `ssh-hosts.json` 与 `ssh_known_hosts` 都进了 `fs-secret-paths.ts` 的拒读名单，`/api/fs/preview|download` 取不到。
 - SSH 终端（`createTerminal({ sshHostId })`）是 `server/terminal/runtime-ssh.ts` 提供的 `TerminalRuntime`：远端登录 shell 跑在远端 PTY 里，本地只有通道，所以忽略 `deviceId`、不走 dtach（没有本地 shell 可附着）、本地 `cwd` 只用于记录。路由层对 `sshHostId` 额外要求管理员，叙述者写权限不放宽它。
 - 隧道是**一个 SSH 连接 + 每条本地连接一个 `forwardOut` 通道**：监听地址写死 `127.0.0.1`，端口先绑再连（占用时毫秒级报错），连接期间到达的本地连接等 `tunnel.ready`；单隧道通道上限 64，通道错误记进 `detail`（尾部 4 KiB）；上限 16 条运行中、保留 32 条记录，服务器关闭时由 `registerPostShutdownHook` 停止监听并关连接。
 - 隧道与远端目录对密码型与私钥型 profile 同样可用：连接在服务端进程内建立，不需要 `BatchMode`，也不需要有人坐在终端前。
-- 远端目录是 SFTP `readdir`（一次往返）：类型来自文件属性（缺失时退回 POSIX mode 位），目录优先排序，上限 500 条并置 `truncated`，含 `\` 的路径直接拒绝并说明是本地 Windows 路径。
+- 远端目录是 SFTP `readdir`（一次往返）：类型来自文件属性（缺失时退回 POSIX mode 位），目录优先排序，上限 500 条并置 `truncated`，含 `\` 的路径直接拒绝并说明是本地 Windows 路径。界面入口是 `frontend/components/ssh/SshRemoteBrowser.tsx`（主机卡片里、隧道面板下方）：路径框 + 上一级 + 只读列表，空路径即登录目录，错误的 `message` 原样显示。
+- 界面上与传输能力相关的开关只允许有一处判断：隧道面板按「能否无终端认证」放行，能力横幅按 `capabilities.available` 显示，两者的文案都必须说清是进程内客户端（旧文案「需要装 OpenSSH」「隧道无法回答密码提示」是 shell-out 时代的）。
 
 ## 从哪读起
 
