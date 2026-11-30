@@ -65,9 +65,9 @@ afterEach(() => {
 	rmSync(getSshHostStore().filePath, { force: true });
 	rmSync(knownHostsFilePath(), { force: true });
 	resetSshHostStoreForTests();
+	sshHome?.restore();
+	sshHome = null;
 });
-sshHome?.restore();
-sshHome = null;
 
 describe("remote parent paths", () => {
 	test("walks up one segment and stops at the root", () => {
@@ -116,13 +116,15 @@ describe("listing a remote directory", () => {
 	test("an empty path lists the login directory", async () => {
 		const host = profile();
 		let asked: string | null = null;
+		// Written inside the fake session's readdir; a direct read would be narrowed to `null`.
+		const askedPath = () => asked;
 		const listing = await listSshRemoteDirectory(host.id, "   ", {
 			session: sessionWith(async (path) => {
 				asked = path;
 				return [];
 			}),
 		});
-		expect(asked).toBe(".");
+		expect(askedPath()).toBe(".");
 		expect(listing.entries).toEqual([]);
 	});
 

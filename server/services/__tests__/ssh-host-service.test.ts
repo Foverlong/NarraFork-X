@@ -65,9 +65,9 @@ afterEach(async () => {
 	rmSync(knownHostsFilePath(), { force: true });
 	resetSshHostStoreForTests();
 	setSshHostTransportForTests();
+	sshHome?.restore();
+	sshHome = null;
 });
-sshHome?.restore();
-sshHome = null;
 
 describe("ssh host summaries", () => {
 	test("never returns a stored secret, only whether one exists", () => {
@@ -217,6 +217,7 @@ describe("probing", () => {
 		const encrypted = utils.generateKeyPairSync("ed25519", {
 			passphrase: "secret",
 			cipher: "aes256-ctr",
+			rounds: 16,
 		});
 		fixture = await startSshServerFixture({ acceptAnyPublicKey: true });
 		const created = createProfile({
@@ -235,6 +236,7 @@ describe("probing", () => {
 		const encrypted = utils.generateKeyPairSync("ed25519", {
 			passphrase: "secret",
 			cipher: "aes256-ctr",
+			rounds: 16,
 		});
 		fixture = await startSshServerFixture({ acceptAnyPublicKey: true });
 		const created = createProfile({

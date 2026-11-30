@@ -637,7 +637,8 @@ function SshHostModal({
 	host: SshHostSummary | null;
 	loading: boolean;
 	onClose: () => void;
-	onSubmit: (input: CreateSshHostInput | UpdateSshHostInput) => void;
+	// The form always emits a complete payload; an update accepts a create payload as-is.
+	onSubmit: (input: CreateSshHostInput) => void;
 }) {
 	const { t } = useTranslation("settings");
 	const [name, setName] = useState("");

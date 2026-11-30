@@ -141,6 +141,8 @@ afterEach(() => {
 describe("starting a tunnel", () => {
 	test("binds a loopback port and forwards the connection to the remote target", async () => {
 		let seen: { host: string; port: number } | null = null;
+		// The transport callback is the only writer, so a direct read would be narrowed to `null`.
+		const seenEndpoint = () => seen;
 		const session = fakeSession({
 			forwardOut: async (host, port) => {
 				seen = { host, port };
@@ -158,12 +160,13 @@ describe("starting a tunnel", () => {
 
 		const client = await connectLocal(tunnel.listenPort);
 		await waitFor(() => seen !== null);
-		expect(seen).toEqual({ host: "db.internal", port: 5432 });
+		expect(seenEndpoint()).toEqual({ host: "db.internal", port: 5432 });
 		client.socket.end();
 	});
 
 	test("moves bytes in both directions", async () => {
 		let channel: FakeChannel | null = null;
+		const activeChannel = () => channel;
 		setSshTunnelTransportForTests({
 			connect: async () =>
 				fakeSession({
@@ -179,9 +182,9 @@ describe("starting a tunnel", () => {
 		await waitFor(() => channel !== null);
 
 		client.socket.write("select 1;");
-		await waitFor(() => channel?.text.includes("select 1;") === true);
+		await waitFor(() => activeChannel()?.text.includes("select 1;") === true);
 
-		channel?.fromRemote("ok");
+		activeChannel()?.fromRemote("ok");
 		await waitFor(() => client.received().includes("ok"));
 		client.socket.end();
 	});

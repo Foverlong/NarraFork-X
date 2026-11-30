@@ -53,9 +53,9 @@ afterEach(async () => {
 	rmSync(knownHostsFilePath(), { force: true });
 	resetSshHostStoreForTests();
 	setSshHostTransportForTests();
+	sshHome?.restore();
+	sshHome = null;
 });
-sshHome?.restore();
-sshHome = null;
 
 describe("an SSH terminal", () => {
 	test("opens a shell on the remote host and shows what it prints", async () => {
