@@ -242,6 +242,32 @@ describe("A3 prompt projections do not classify control grants as roles", () => 
 			settings.agent.defaultSystemPrompt = previous;
 		}
 	});
+	test("a model-scoped prompt wins over the global default and loses to an own prompt", async () => {
+		const previousPrompt = settings.agent.defaultSystemPrompt;
+		const previousRows = settings.agent.modelSystemPrompts;
+		settings.agent.defaultSystemPrompt = "GLOBAL DEFAULT";
+		settings.agent.modelSystemPrompts = [
+			{ model: "anthropic:claude-opus-4-6", prompt: "OPUS ONLY" },
+		];
+		try {
+			const policy = resolveRuntimePolicy([]);
+			// The narrator runs on the model the entry names and has no prompt of its own.
+			expect(
+				runtimeBasePrompt({ systemPrompt: null }, "en", policy, null, "anthropic:claude-opus-4-6"),
+			).toBe("OPUS ONLY");
+			// Another model falls back to the default prompt.
+			expect(runtimeBasePrompt({ systemPrompt: null }, "en", policy, null, "openai:gpt-5")).toBe(
+				"GLOBAL DEFAULT",
+			);
+			// An own prompt still wins over both.
+			expect(
+				runtimeBasePrompt({ systemPrompt: "OWN" }, "en", policy, null, "anthropic:claude-opus-4-6"),
+			).toBe("OWN");
+		} finally {
+			settings.agent.defaultSystemPrompt = previousPrompt;
+			settings.agent.modelSystemPrompts = previousRows;
+		}
+	});
 	test("an ordinary control grant adds no reporting role or Watch prohibition", () => {
 		const prompt = runtimeBasePrompt(base, "en", resolveRuntimePolicy([]));
 		expect(prompt).toBe("BASE");
