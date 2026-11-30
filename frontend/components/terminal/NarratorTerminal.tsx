@@ -12,7 +12,9 @@ import {
 	useRenameTerminal,
 } from "../../hooks/useTerminals";
 import { useTerminalViewState } from "../../hooks/useTerminalViewState";
+import type { SshHostSummary } from "../../lib/api/ssh-hosts";
 import { LayoutSelector, type TerminalLayout } from "./LayoutSelector";
+import { SshTerminalMenu } from "./SshTerminalMenu";
 import { TerminalGrid } from "./TerminalGrid";
 import { TerminalTabBar } from "./TerminalTabBar";
 
@@ -146,6 +148,24 @@ function NarratorTerminalContent({ narratorId, onSendToChat, onExit }: NarratorT
 		);
 	}, [terminalSupported, runningTerminals.length, createTerminal, viewState]);
 
+	/** Open a saved SSH host here; the terminal runs `ssh` in a local PTY. */
+	const handleCreateSsh = useCallback(
+		(host: SshHostSummary) => {
+			if (!terminalSupported) return;
+			const user = host.username ? `${host.username}@` : "";
+			createTerminal.mutate(
+				{ name: `SSH: ${user}${host.host}`, sshHostId: host.id },
+				{
+					// biome-ignore lint/suspicious/noExplicitAny: dynamic JSON structure
+					onSuccess: (newTerm: any) => {
+						setActiveId(newTerm.id);
+						viewState.update({ activeTabId: newTerm.id });
+					},
+				},
+			);
+		},
+		[terminalSupported, createTerminal, viewState],
+	);
 	const handleClose = useCallback(
 		(terminalId: string) => {
 			deleteTerminal.mutate(terminalId);
@@ -221,6 +241,11 @@ function NarratorTerminalContent({ narratorId, onSendToChat, onExit }: NarratorT
 						<IconPlus size={16} />
 					</ActionIcon>
 				</Tooltip>
+				<SshTerminalMenu
+					onPick={handleCreateSsh}
+					disabled={!terminalSupported}
+					pending={createTerminal.isPending}
+				/>
 			</Group>
 		);
 	}
@@ -242,6 +267,13 @@ function NarratorTerminalContent({ narratorId, onSendToChat, onExit }: NarratorT
 				/>
 				<Box style={{ flexShrink: 0 }}>
 					<LayoutSelector value={layout} onChange={handleLayoutChange} />
+				</Box>
+				<Box style={{ flexShrink: 0 }}>
+					<SshTerminalMenu
+						onPick={handleCreateSsh}
+						disabled={!terminalSupported}
+						pending={createTerminal.isPending}
+					/>
 				</Box>
 			</Group>
 			<Box style={{ flex: 1, minHeight: 0 }}>

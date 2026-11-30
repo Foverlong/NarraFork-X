@@ -113,7 +113,13 @@ export function useCreateNarratorTerminal(narratorId: string) {
 	const { generation } = useNarratorUiScope();
 	const queryKey = ["terminals", { narratorId }, generation] as const;
 	return useMutation({
-		mutationFn: (data?: { name?: string; cols?: number; rows?: number; deviceId?: string }) => {
+		mutationFn: (data?: {
+			name?: string;
+			cols?: number;
+			rows?: number;
+			deviceId?: string;
+			sshHostId?: string;
+		}) => {
 			if (!terminalCapability.supported) {
 				return Promise.reject(
 					new Error(terminalCapability.reason ?? "Terminal runtime is not supported"),

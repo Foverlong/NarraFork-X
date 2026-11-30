@@ -1,6 +1,7 @@
 # SSH 主机管理
 
-管理员维护的一组 SSH 连接配置，以及每条连接的主机钥匙信任状态。
+管理员维护的一组 SSH 连接配置、每条连接的主机钥匙信任状态，以及基于它的三件事：
+交互式 SSH 终端、远端目录浏览与本地端口转发。
 
 模型照搬 LiveAgent（`Stack-Cairn/LiveAgent` 的 `crates/agent-gui/src-tauri/src/commands/config/settings/ssh`）：
 一条配置 = 传输目标（`host` / `port` / `username`）+ 认证方式（`password` / `privateKey` /
@@ -35,6 +36,13 @@
 | `POST /api/ssh-hosts/:id/known-host/scan` | 用 `ssh-keyscan` 取服务端此刻提供的钥匙与指纹，**不**信任 |
 | `POST /api/ssh-hosts/:id/known-host/trust` | 取钥匙并写入 `ssh_known_hosts` |
 | `POST /api/ssh-hosts/:id/known-host/reset` | 忘掉这台主机这个端口的钥匙 |
+| `GET /api/ssh-hosts/tunnels` | 全部隧道（运行中 + 最近结束） |
+| `GET·POST /api/ssh-hosts/:id/tunnels` | 列出 / 新建一条本地转发 |
+| `DELETE /api/ssh-hosts/tunnels/:tunnelId` | 停止隧道（可重复调用） |
+| `GET /api/ssh-hosts/:id/remote-fs?path=` | 远端目录列表（路径选择器） |
+
+隧道与目录列表需要 `privateKey` + `privateKeyPath` 的配置：它们以 `BatchMode=yes` 运行，
+密码型配置只能交互使用，服务端无法代答提示。
 
 ## 秘密不出服务端
 
@@ -87,6 +95,39 @@
 
 写入时丢弃未知主机 id；删除主机时自动摘除。
 
+## SSH 终端
+
+终端就是服务器上的一个本地 PTY，里面跑系统 `ssh`（`sshTerminalCommand`）：主机钥匙规则、
+agent 转发、交互式认证全都与操作员自己敲 `ssh` 无异。因此：
+
+- 不走设备路由（`deviceId` 被忽略），也不走 dtach——dtach 附着的是 shell，不是 `ssh` 客户端；
+- 工作目录是服务器的 home，不是叙述者工作区；
+- 认证保持交互：密码提示出现在操作员面前的终端里，而不是由服务端把保存的密码重放一遍。
+
+入口在叙述者终端的工具栏与空状态（`SshTerminalMenu`），只对管理员显示——主机清单是管理员
+可见的信息。创建时后端再次校验管理员身份，且不因叙述者写权限放宽。
+
+## 端口转发
+
+每个隧道一个 `ssh -N -L` 子进程（`ssh-tunnel-service.ts`）：
+
+- 监听地址固定 `127.0.0.1`，不接受用户指定的监听地址。绑到 LAN 会把便利功能变成"谁能连这台
+  SSH 主机就能借道访问它背后网络"的开放中继。
+- `-o ExitOnForwardFailure=yes`：本地端口被占用时立刻失败，而不是留一个看似成功、实际不通的会话。
+- 就绪判定是**连上本地端口**（轮询 TCP），不是"子进程还活着"；`stderr` 保留尾部 4 KiB 作为失败
+  原因。
+- 同时最多 16 条运行中隧道，结束后保留 32 条记录；服务器关闭时通过
+  `registerPostShutdownHook` 全部 kill，不留没人管的监听。
+
+## 远端目录浏览
+
+一次 `ssh` 调用：`{ cd -- '<path>' || echo 哨兵; } && pwd && LC_ALL=C ls -1AF | head -n 501`。
+
+- 路径经 `shellQuote` 单引号转义，目录名里的 `'` 也不会逃出引号变成命令。
+- 远端 `head` 限流，而不是先收完再截断；返回上限 500 条，多出来的置 `truncated`。
+- `ls -F` 的标记转成类型（`/` 目录、`@` 符号链接、`*` 可执行、其余文件），目录排在前面。
+- 不是目录时返回明确错误，而不是列出别处。
+
 ## 界面
 
 设置页 `/settings/ssh`（`frontend/routes/settings/ssh.tsx`）在导航的「实例」组，仅管理员可见
@@ -96,14 +137,27 @@
 表单里的秘密字段一律是空值加「已保存——留空表示保持不变」的占位符：页面从未收到过秘密，所以
 空串只能是"不改"，删除要勾选 `sshClearPassword` / `sshClearPrivateKey`。
 
+每张主机卡片还带端口转发面板：新建（远端主机/端口 + 可选本地端口）、运行状态、失败原因、
+`stderr` 尾部与停止按钮；有隧道在启动或运行时每 2 秒刷新一次。
+
+叙述者终端里的「SSH 会话」菜单（`frontend/components/terminal/SshTerminalMenu.tsx`）列出主机，
+选中即在当前终端面板里开一个 SSH 会话。
+
 ## 边界
 
-- 目前提供连接管理、钥匙信任与连通性探测，外加设置页。交互式 SSH 终端会话、SFTP 浏览与端口
-  转发尚未接入；终端侧若要复用，参数只应从 `buildSshArgs` 取，避免两条路径的主机校验模式分叉。
-- 代理字段（`socks5` / `http`，含 `useSystemProxy`）已存储、界面可编辑，探测路径不消费它。
+- 传输层只有系统 `ssh` 客户端：终端、隧道、目录列表都从 `buildSshArgs` 取参数，主机校验模式
+  只有一处定义，不会两条路径各说一套。
+- 代理字段（`socks5` / `http`，含 `useSystemProxy`）已存储、界面可编辑，但 `ssh` 本身不读它——
+  实际使用需要 `ProxyCommand` 或 `nc`，目前未接。
+- 远端目录列表只读：没有上传、下载或删除（SFTP 传输未做）。远端目录列表也不参与项目关联，
+  关联键仍是本地目录。
 
 ## 测试
 
 - `server/lib/__tests__/ssh-known-hosts.test.ts`：解析、指纹、信任替换、重置、比较。
 - `server/services/__tests__/ssh-host-service.test.ts`：摘要脱敏、部分更新与显式清空、项目键
   归一、加密落盘、`known-host` 状态机、探测分类、`buildSshArgs` 的信任参数。
+- `server/services/__tests__/ssh-tunnel-service.test.ts`：转发参数、显式端口、密码配置拒绝、
+  未就绪/超时/失败三种结局、停止幂等、摘要不含秘密。
+- `server/services/__tests__/ssh-remote-fs-service.test.ts`：`ls -F` 解析、父目录、命令引号
+  转义、目录优先排序、截断、非目录报错、密码配置拒绝。

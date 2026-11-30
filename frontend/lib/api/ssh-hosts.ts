@@ -6,8 +6,16 @@ import type {
 	SshProbeResult,
 	SshProxyType,
 } from "@shared/ssh-hosts";
+import type { CreateSshTunnelInput, SshRemoteListing, SshTunnelSummary } from "@shared/ssh-tunnels";
 import { request } from "./client";
 
+export type {
+	CreateSshTunnelInput,
+	SshRemoteEntry,
+	SshRemoteListing,
+	SshTunnelStatus,
+	SshTunnelSummary,
+} from "@shared/ssh-tunnels";
 export type { SshAuthType, SshHostSummary, SshHostsSnapshot, SshKnownHostState, SshProbeResult };
 
 export interface SshProxyInput {
@@ -77,4 +85,20 @@ export const sshHostsApi = {
 			method: "POST",
 			body: JSON.stringify({}),
 		}),
+
+	/** Every tunnel of every host, newest first (running and recently finished). */
+	listSshTunnels: () => request<{ tunnels: SshTunnelSummary[] }>("/ssh-hosts/tunnels"),
+	listSshHostTunnels: (id: string) =>
+		request<{ tunnels: SshTunnelSummary[] }>(`/ssh-hosts/${id}/tunnels`),
+	startSshTunnel: (id: string, input: CreateSshTunnelInput) =>
+		request<SshTunnelSummary>(`/ssh-hosts/${id}/tunnels`, {
+			method: "POST",
+			body: JSON.stringify(input),
+		}),
+	stopSshTunnel: (tunnelId: string) =>
+		request<SshTunnelSummary>(`/ssh-hosts/tunnels/${tunnelId}`, { method: "DELETE" }),
+
+	/** Remote directory listing for the path picker (throws on a non-directory path). */
+	listSshRemoteDirectory: (id: string, path: string) =>
+		request<SshRemoteListing>(`/ssh-hosts/${id}/remote-fs?${new URLSearchParams({ path })}`),
 };

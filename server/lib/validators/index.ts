@@ -276,6 +276,7 @@ export {
 	sshProxySchema,
 	updateSshHostSchema,
 } from "./ssh-hosts";
+export { createSshTunnelSchema, sshRemotePathSchema } from "./ssh-tunnels";
 export { createTerminalSchema, updateTerminalViewStateSchema } from "./terminals";
 export { unattendedOptionsSchema } from "./unattended";
 export { narratorWsMessageSchema, terminalWsMessageSchema } from "./websocket";

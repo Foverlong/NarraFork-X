@@ -422,12 +422,17 @@ async function runSshCommand(
 }
 
 /**
- * Arguments for `ssh`, shared by the probe here and the terminal launcher later.
+ * Arguments for `ssh`, shared by the probe, the terminal launcher, tunnels and remote
+ * directory listing.
  *
  * `StrictHostKeyChecking=accept-new` would be the convenient choice and is exactly what this
  * feature must not do: a changed key on a known host is the case that matters, so the mode
  * is `yes` and an unknown host is refused with an actionable error until the operator
  * imports its fingerprint in the UI (`trustSshKnownHost`).
+ *
+ * `extraOptions` are options only (`-L …`, `-N`, …) and land before the destination, because
+ * `ssh` stops parsing options at the target and a flag after it would be read as a remote
+ * command.
  */
 export function buildSshArgs(
 	host: StoredSshHost,
@@ -435,6 +440,7 @@ export function buildSshArgs(
 		timeoutMs?: number;
 		batch?: boolean;
 		strictHostKeyChecking?: "yes" | "no" | "accept-new";
+		extraOptions?: readonly string[];
 	} = {},
 ): string[] {
 	const args = [
@@ -462,9 +468,71 @@ export function buildSshArgs(
 	} else {
 		args.push("-o", "PreferredAuthentications=password,keyboard-interactive");
 	}
+	if (options.extraOptions?.length) args.push(...options.extraOptions);
 	const target = host.username ? `${host.username}@${host.host}` : host.host;
 	args.push("--", target);
 	return args;
+}
+
+/**
+ * What a terminal runs for this host: the system `ssh` client, with the same host-key rules
+ * as the probe. Authentication stays interactive on purpose — a password prompt belongs on
+ * the terminal the operator is looking at, not in a stored secret replayed by the server.
+ */
+export function sshTerminalCommand(hostId: string): { cmd: string[]; name: string } {
+	const host = getStoredSshHost(hostId);
+	const user = host.username ? `${host.username}@` : "";
+	return {
+		cmd: ["ssh", ...buildSshArgs(host, { timeoutMs: 15_000 })],
+		name: `SSH: ${user}${host.host}`,
+	};
+}
+
+/**
+ * Hosts that can run a non-interactive command (tunnels, remote listing).
+ *
+ * A stored password cannot be replayed here: OpenSSH reads passwords from a terminal, and
+ * feeding it from a pipe would need `SSH_ASKPASS` plus a helper, which is exactly the kind of
+ * credential plumbing this feature avoids. Saying so is more useful than a BatchMode failure
+ * that reads like a wrong password.
+ */
+export function requireBatchSshHost(hostId: string): StoredSshHost {
+	const host = getStoredSshHost(hostId);
+	if (host.authType !== "privateKey" || !host.privateKeyPath) {
+		throw new ValidationError(
+			"Non-interactive SSH work (tunnels, remote listing) needs a private-key profile with a key file; password profiles can only be used interactively",
+		);
+	}
+	return host;
+}
+
+/** Run one command over SSH with BatchMode and a hard timeout; returns trimmed stdout. */
+export async function runSshRemoteCommand(
+	host: StoredSshHost,
+	command: string,
+	options: { timeoutMs?: number; runner?: SshRunner } = {},
+): Promise<string> {
+	const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+	const result = await runSshCommand(
+		[...buildSshArgs(host, { timeoutMs, batch: true }), command],
+		timeoutMs,
+		options.runner,
+	);
+	if (result.missing) {
+		throw new ValidationError("The OpenSSH client (ssh) was not found on this machine");
+	}
+	if (result.timedOut) throw new ValidationError("The SSH command timed out");
+	if (result.code !== 0) {
+		throw new ValidationError(
+			result.stderr.trim().slice(-300) || `The SSH command failed (exit ${result.code})`,
+		);
+	}
+	return result.stdout;
+}
+
+/** Single-quote a path for a POSIX shell, so a directory name cannot inject a command. */
+export function shellQuote(value: string): string {
+	return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 /** Classify what `ssh` said, because its exit code alone does not distinguish the causes. */

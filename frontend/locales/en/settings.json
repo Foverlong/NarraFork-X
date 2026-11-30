@@ -3289,5 +3289,22 @@
 	"sshProbe_interactiveRequired": "Port reachable — verify in an interactive session",
 	"sshProbe_timeout": "Timed out",
 	"sshProbe_sshMissing": "OpenSSH client not found on the server",
-	"sshProbe_error": "Probe failed"
+	"sshProbe_error": "Probe failed",
+	"sshTunnelsTitle": "Port forwarding",
+	"sshTunnelsHint": "Each tunnel listens on loopback only and is closed when NarraFork stops. Key auth with a key file is required — a tunnel cannot answer a password prompt.",
+	"sshTunnelKeyOnly": "Port forwarding needs a private-key profile with a key file; this host authenticates interactively.",
+	"sshTunnelRemoteHost": "Remote host",
+	"sshTunnelRemotePort": "Remote port",
+	"sshTunnelLocalPort": "Local port",
+	"sshTunnelLocalPortHint": "empty picks one",
+	"sshTunnelCreate": "New tunnel",
+	"sshTunnelStart": "Start",
+	"sshTunnelStop": "Stop",
+	"sshTunnelEmpty": "No tunnel yet.",
+	"sshTunnelStarted": "Tunnel open: {{endpoint}}",
+	"sshTunnelFailed": "The tunnel did not start",
+	"sshTunnelStatus_starting": "starting",
+	"sshTunnelStatus_running": "running",
+	"sshTunnelStatus_failed": "failed",
+	"sshTunnelStatus_stopped": "stopped"
 }

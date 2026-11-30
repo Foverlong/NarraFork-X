@@ -2,7 +2,7 @@ import { type Context, Hono } from "hono";
 import { NotFoundError, ValidationError } from "../lib/errors";
 import { narratorPrincipalOf, requireNarratorAccess } from "../lib/narrator-access";
 import { createTerminalSchema, updateTerminalViewStateSchema } from "../lib/validators";
-import { requireAuth } from "../middleware/auth";
+import { assertAdmin, requireAuth } from "../middleware/auth";
 import type { NarratorAccessNeed } from "../services/narrator-acl";
 import { canWriteNarrator } from "../services/narrator-acl";
 import { listTreeTerminals } from "../services/subagent-terminals";
@@ -77,12 +77,16 @@ terminalRoutes.post("/", async (c) => {
 	if (parsed.data.narratorId) {
 		await requireNarratorAccess(c, parsed.data.narratorId, "write");
 	}
+	// The SSH host inventory is admin-only, and an SSH terminal runs with the host's own
+	// credentials, so opening one is an admin action even inside a narrator workspace.
+	if (parsed.data.sshHostId) await assertAdmin(c);
 	const terminal = await terminalService.create({
 		narratorId: parsed.data.narratorId,
 		name: parsed.data.name,
 		cols: parsed.data.cols,
 		rows: parsed.data.rows,
 		deviceId: parsed.data.deviceId,
+		sshHostId: parsed.data.sshHostId,
 	});
 	if (!parsed.data.narratorId)
 		rememberStandaloneTerminalCreator(terminal.id, narratorPrincipalOf(c).userId);

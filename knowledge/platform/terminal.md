@@ -73,6 +73,8 @@ verified_at: ba64719c705fcd73c898448738ffb0dc2acd9bf7
 
 - 前端：`useCanOpenTerminals` 复用会话 ui-summary 的 `canWrite`，不为首屏额外读 `/access`；未知/失败不允许打开。`useNarratorTerminals` 只有真实可见、document 可见且写权限已知为 true 才拉实体，key 包含 narrator/user/token，AbortSignal 贯通（单次 512 KiB，30 秒 stale/60 秒 GC）；`useTreeTerminals` 仍为详情树按需读取。ui-summary 与 WS `terminal_count_changed`、普通终端实体列表统一排除 `worktreeResourceId` 非空的资源终端。管理员页 `/settings/terminals`（`routes/settings/terminals.tsx`）管理全部终端与孤儿 dtach socket（`/api/admin/terminals/*`：列表、终止、批量终止、`kill-orphan`、`reattach-orphan`），`/admin/terminals` 只是重定向到它。
 
+- SSH 终端：`createTerminal({ sshHostId })` 时本地 PTY 里跑系统 `ssh`（参数来自 `ssh-host-service.ts:buildSshArgs`），`deviceId` 被忽略、不走 dtach（dtach 附着的是 shell 而不是客户端），cwd 用服务器 home；`sshHostId` 存在时 `routes/terminals.ts` 额外要求管理员。
+
 ## 从哪读起
 - `server/services/terminal-service.ts`：创建、恢复、关闭、清理。
 - `server/terminal/runtime*.ts`、`remote-session.ts`、`dtach-service.ts`：各后端。

@@ -38,6 +38,7 @@ import {
 	requireAuthorizedDeviceForProject,
 } from "./device-service";
 import { recordExecutorCleanup, stopExecutorSession } from "./executor-session-cleanup";
+import { sshTerminalCommand } from "./ssh-host-service";
 import {
 	checkTextWatchesNow,
 	endWatchesForBuffer,
@@ -704,11 +705,21 @@ interface CreateTerminalOptions {
 	/** Route this terminal to a remote executor device. */
 	deviceId?: string;
 	worktreeResourceId?: string;
+	/**
+	 * Open an SSH session instead of a local shell. The terminal runs the system `ssh`
+	 * client in a local PTY, so host-key rules, agent forwarding and interactive
+	 * authentication all behave exactly as they do in a normal terminal.
+	 */
+	sshHostId?: string;
 }
 
 /** Spawn the PTY and record the terminal; the subagent cap is checked by `create`. */
 async function createTerminal(opts: CreateTerminalOptions) {
 	assertLegacyRuntimeOwner(opts);
+	// An SSH terminal is a local PTY running the `ssh` client: it is never routed to a device,
+	// dtach would attach a shell instead of the client, and the working directory is the
+	// server's home rather than a narrator workspace.
+	const sshCommand = opts.sshHostId?.trim() ? sshTerminalCommand(opts.sshHostId.trim()) : null;
 	const cols = opts.cols ?? 80;
 	const rows = opts.rows ?? 24;
 	let cwd: string;
@@ -717,7 +728,9 @@ async function createTerminal(opts: CreateTerminalOptions) {
 	const requestedDeviceId = opts.deviceId?.trim();
 	const hasExplicitDevice = requestedDeviceId !== undefined && requestedDeviceId !== "";
 	let deviceId: string | undefined =
-		hasExplicitDevice && requestedDeviceId !== "local" ? requestedDeviceId : undefined;
+		!sshCommand && hasExplicitDevice && requestedDeviceId !== "local"
+			? requestedDeviceId
+			: undefined;
 
 	if (narratorId) {
 		const narrator = await readQuery(
@@ -727,10 +740,15 @@ async function createTerminal(opts: CreateTerminalOptions) {
 			{ executionPolicy: "worker-required" },
 		);
 		if (!narrator) throw new NotFoundError("Narrator", narratorId);
-		if (!hasExplicitDevice && narrator.defaultDeviceId && narrator.defaultDeviceId !== "local") {
+		if (
+			!sshCommand &&
+			!hasExplicitDevice &&
+			narrator.defaultDeviceId &&
+			narrator.defaultDeviceId !== "local"
+		) {
 			deviceId = narrator.defaultDeviceId;
 		}
-		cwd = narrator.cwd ?? getHome();
+		cwd = sshCommand ? getHome() : (narrator.cwd ?? getHome());
 		if (!cwd || cwd === getHome()) {
 			logger.warn("Narrator has no cwd, falling back", { narratorId, cwd });
 		}
@@ -785,7 +803,7 @@ async function createTerminal(opts: CreateTerminalOptions) {
 	buffer.startPeriodicFlush();
 	// Remote terminals run on a device PTY; dtach (local detach) does not apply.
 	const useRemote = !!deviceId;
-	const useDtach = !useRemote && (await dtachService.isAvailable());
+	const useDtach = !useRemote && !sshCommand && (await dtachService.isAvailable());
 
 	let dtachSocket: string | null = null;
 	const executorSessionId = useRemote && durableRemote ? terminalSessionId(id) : null;
@@ -831,7 +849,7 @@ async function createTerminal(opts: CreateTerminalOptions) {
 		// (notably Android/proot), Bun.Terminal may be present but fail at spawn
 		// time, so keep the portable PTY as a Unix fallback too.
 		const spawnOpts: TerminalSpawnOptions = {
-			cmd: [DEFAULT_SHELL, "-l"],
+			cmd: sshCommand ? sshCommand.cmd : [DEFAULT_SHELL, "-l"],
 			cwd,
 			// User-facing shell: restore the ambient proxy variables NarraFork
 			// blanks for its own fetch, so the user's tools behave as they do
@@ -897,7 +915,7 @@ async function createTerminal(opts: CreateTerminalOptions) {
 		.values({
 			id,
 			narratorId: narratorId ?? null,
-			name: opts.name ?? "Terminal",
+			name: opts.name ?? sshCommand?.name ?? "Terminal",
 			cwd,
 			dtachSocket,
 			deviceId: deviceId ?? null,

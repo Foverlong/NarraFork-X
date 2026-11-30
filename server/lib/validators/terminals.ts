@@ -22,6 +22,8 @@ export const createTerminalSchema = z.preprocess(
 		cols: z.number().int().min(10).max(500).optional(),
 		rows: z.number().int().min(2).max(200).optional(),
 		deviceId: z.string().min(1).optional(),
+		/** Open an SSH session to a saved host instead of a local shell. */
+		sshHostId: z.string().min(1).max(120).optional(),
 	}),
 );
 

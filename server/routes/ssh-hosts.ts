@@ -10,8 +10,10 @@ import { Hono } from "hono";
 import { NotFoundError, ValidationError } from "../lib/errors";
 import {
 	createSshHostSchema,
+	createSshTunnelSchema,
 	sshHostTestSchema,
 	sshProjectAssociationsSchema,
+	sshRemotePathSchema,
 	updateSshHostSchema,
 } from "../lib/validators";
 import { assertAdmin } from "../middleware/auth";
@@ -29,6 +31,13 @@ import {
 	trustSshKnownHost,
 	updateSshHost,
 } from "../services/ssh-host-service";
+import { listSshRemoteDirectory } from "../services/ssh-remote-fs-service";
+import {
+	getSshTunnel,
+	listSshTunnels,
+	startSshTunnel,
+	stopSshTunnel,
+} from "../services/ssh-tunnel-service";
 
 export const sshHostRoutes = new Hono();
 
@@ -118,4 +127,46 @@ sshHostRoutes.post("/:id/known-host/reset", (c) => {
 	const id = c.req.param("id");
 	if (!id) throw new NotFoundError("SSH host", "");
 	return c.json(resetSshKnownHost(id));
+});
+
+// ── Tunnels ──────────────────────────────────────────────────────────────────
+
+/** Declared before `/:id` so "tunnels" is never read as a host id. */
+sshHostRoutes.get("/tunnels", (c) => c.json({ tunnels: listSshTunnels() }));
+
+sshHostRoutes.delete("/tunnels/:tunnelId", (c) => {
+	const tunnelId = c.req.param("tunnelId");
+	if (!tunnelId) throw new NotFoundError("SSH tunnel", "");
+	return c.json(stopSshTunnel(tunnelId));
+});
+
+sshHostRoutes.get("/:id/tunnels", (c) => {
+	const id = c.req.param("id");
+	if (!id) throw new NotFoundError("SSH host", "");
+	getSshHostSummary(id);
+	return c.json({ tunnels: listSshTunnels(id) });
+});
+
+sshHostRoutes.post("/:id/tunnels", async (c) => {
+	const id = c.req.param("id");
+	if (!id) throw new NotFoundError("SSH host", "");
+	const parsed = createSshTunnelSchema.safeParse(await body(c));
+	if (!parsed.success) throw new ValidationError(parsed.error.message);
+	return c.json(await startSshTunnel(id, parsed.data), 201);
+});
+
+sshHostRoutes.get("/:id/tunnels/:tunnelId", (c) => {
+	const tunnelId = c.req.param("tunnelId");
+	if (!tunnelId) throw new NotFoundError("SSH tunnel", "");
+	return c.json(getSshTunnel(tunnelId));
+});
+
+// ── Remote directory listing (path picker) ───────────────────────────────────
+
+sshHostRoutes.get("/:id/remote-fs", async (c) => {
+	const id = c.req.param("id");
+	if (!id) throw new NotFoundError("SSH host", "");
+	const parsed = sshRemotePathSchema.safeParse({ path: c.req.query("path") });
+	if (!parsed.success) throw new ValidationError(parsed.error.message);
+	return c.json(await listSshRemoteDirectory(id, parsed.data.path ?? ""));
 });

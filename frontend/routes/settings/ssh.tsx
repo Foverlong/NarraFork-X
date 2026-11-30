@@ -23,7 +23,8 @@ import {
 	Tooltip,
 } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
-import { IconPlus, IconTrash } from "@tabler/icons-react";
+import { formatSshTunnelEndpoint } from "@shared/ssh-tunnels";
+import { IconInfoCircle, IconPlus, IconTrash } from "@tabler/icons-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
@@ -36,6 +37,7 @@ import type {
 	SshAuthType,
 	SshHostSummary,
 	SshProbeResult,
+	SshTunnelSummary,
 	UpdateSshHostInput,
 } from "../../lib/api/ssh-hosts";
 
@@ -385,6 +387,7 @@ function SshHostCard({
 						</Button>
 					</Group>
 				</Group>
+				<SshTunnelsSection host={host} />
 				{probe ? (
 					<Alert
 						color={
@@ -431,6 +434,173 @@ function SshHostCard({
 						{t("sshKnownHostReset")}
 					</Button>
 				) : null}
+			</Stack>
+		</Card>
+	);
+}
+
+function SshTunnelsSection({ host }: { host: SshHostSummary }) {
+	const { t } = useTranslation("settings");
+	const qc = useQueryClient();
+	const [remoteHost, setRemoteHost] = useState("127.0.0.1");
+	const [remotePort, setRemotePort] = useState<number | string>("");
+	const [listenPort, setListenPort] = useState<number | string>("");
+	const [open, setOpen] = useState(false);
+
+	const tunnelsQuery = useQuery({
+		queryKey: ["sshTunnels", host.id],
+		queryFn: () => api.listSshHostTunnels(host.id),
+		refetchInterval: (query) =>
+			query.state.data?.tunnels.some(
+				(tunnel) => tunnel.status === "starting" || tunnel.status === "running",
+			)
+				? 2000
+				: false,
+	});
+	const startMut = useMutation({
+		mutationFn: (input: { remoteHost: string; remotePort: number; listenPort?: number }) =>
+			api.startSshTunnel(host.id, input),
+		onSuccess: (tunnel) => {
+			qc.setQueryData<{ tunnels: SshTunnelSummary[] }>(["sshTunnels", host.id], (current) => {
+				const others = (current?.tunnels ?? []).filter((entry) => entry.id !== tunnel.id);
+				return { tunnels: [tunnel, ...others] };
+			});
+			qc.invalidateQueries({ queryKey: ["sshTunnels", host.id] });
+			notifications.show({
+				color: tunnel.status === "running" ? "green" : "red",
+				message:
+					tunnel.status === "running"
+						? t("sshTunnelStarted", { endpoint: formatSshTunnelEndpoint(tunnel) })
+						: (tunnel.error ?? t("sshTunnelFailed")),
+			});
+		},
+		onError: showError,
+	});
+	const stopMut = useMutation({
+		mutationFn: (tunnelId: string) => api.stopSshTunnel(tunnelId),
+		onSuccess: () => qc.invalidateQueries({ queryKey: ["sshTunnels", host.id] }),
+		onError: showError,
+	});
+
+	const tunnels = tunnelsQuery.data?.tunnels ?? [];
+	const keyOnly = host.authType === "privateKey" && !!host.privateKeyPath;
+
+	return (
+		<Card withBorder padding="sm" bg="var(--mantine-color-default-hover)">
+			<Stack gap="xs">
+				<Group justify="space-between">
+					<Text size="sm" fw={600}>
+						{t("sshTunnelsTitle")}
+					</Text>
+					<Button size="compact-xs" variant="subtle" onClick={() => setOpen((value) => !value)}>
+						{open ? t("cancel") : t("sshTunnelCreate")}
+					</Button>
+				</Group>
+				{!keyOnly ? (
+					<Text size="xs" c="dimmed">
+						{t("sshTunnelKeyOnly")}
+					</Text>
+				) : open ? (
+					<Group align="flex-end" wrap="wrap">
+						<TextInput
+							size="xs"
+							label={t("sshTunnelRemoteHost")}
+							value={remoteHost}
+							onChange={(event) => setRemoteHost(event.currentTarget.value)}
+							style={{ minWidth: 180 }}
+						/>
+						<NumberInput
+							size="xs"
+							label={t("sshTunnelRemotePort")}
+							min={1}
+							max={65535}
+							value={remotePort}
+							onChange={setRemotePort}
+							style={{ width: 120 }}
+						/>
+						<NumberInput
+							size="xs"
+							label={t("sshTunnelLocalPort")}
+							description={t("sshTunnelLocalPortHint")}
+							min={1}
+							max={65535}
+							value={listenPort}
+							onChange={setListenPort}
+							style={{ width: 140 }}
+						/>
+						<Button
+							size="xs"
+							loading={startMut.isPending}
+							disabled={!remoteHost.trim() || !Number(remotePort)}
+							onClick={() =>
+								startMut.mutate({
+									remoteHost: remoteHost.trim(),
+									remotePort: Number(remotePort),
+									...(Number(listenPort) ? { listenPort: Number(listenPort) } : {}),
+								})
+							}
+						>
+							{t("sshTunnelStart")}
+						</Button>
+					</Group>
+				) : null}
+				{tunnels.length === 0 ? (
+					<Text size="xs" c="dimmed">
+						{t("sshTunnelEmpty")}
+					</Text>
+				) : (
+					<Stack gap={6}>
+						{tunnels.map((tunnel) => (
+							<Group key={tunnel.id} justify="space-between" wrap="nowrap" gap="xs">
+								<Stack gap={0} style={{ minWidth: 0 }}>
+									<Group gap={6} wrap="nowrap">
+										<Badge
+											size="xs"
+											color={
+												tunnel.status === "running"
+													? "green"
+													: tunnel.status === "starting"
+														? "blue"
+														: tunnel.status === "failed"
+															? "red"
+															: "gray"
+											}
+											variant="light"
+										>
+											{t(`sshTunnelStatus_${tunnel.status}`)}
+										</Badge>
+										<Code style={{ fontSize: 11 }}>{formatSshTunnelEndpoint(tunnel)}</Code>
+									</Group>
+									{tunnel.error ? (
+										<Text size="xs" c="red">
+											{tunnel.error}
+										</Text>
+									) : null}
+								</Stack>
+								<Group gap={4} wrap="nowrap">
+									{tunnel.stderrTail ? (
+										<Tooltip label={tunnel.stderrTail} multiline maw={420}>
+											<ActionIcon size="sm" variant="subtle">
+												<IconInfoCircle size={14} />
+											</ActionIcon>
+										</Tooltip>
+									) : null}
+									{tunnel.status === "running" || tunnel.status === "starting" ? (
+										<Button
+											size="compact-xs"
+											variant="subtle"
+											color="red"
+											loading={stopMut.isPending && stopMut.variables === tunnel.id}
+											onClick={() => stopMut.mutate(tunnel.id)}
+										>
+											{t("sshTunnelStop")}
+										</Button>
+									) : null}
+								</Group>
+							</Group>
+						))}
+					</Stack>
+				)}
 			</Stack>
 		</Card>
 	);

@@ -3289,5 +3289,22 @@
 	"sshProbe_interactiveRequired": "端口可达——需在交互会话中验证",
 	"sshProbe_timeout": "超时",
 	"sshProbe_sshMissing": "服务器上找不到 OpenSSH 客户端",
-	"sshProbe_error": "探测失败"
+	"sshProbe_error": "探测失败",
+	"sshTunnelsTitle": "端口转发",
+	"sshTunnelsHint": "隧道只绑定回环地址，NarraFork 停止时一并关闭。需要私钥文件认证——隧道无法回答密码提示。",
+	"sshTunnelKeyOnly": "端口转发需要带私钥文件的配置；这台主机使用交互式认证。",
+	"sshTunnelRemoteHost": "远端主机",
+	"sshTunnelRemotePort": "远端端口",
+	"sshTunnelLocalPort": "本地端口",
+	"sshTunnelLocalPortHint": "留空自动分配",
+	"sshTunnelCreate": "新建隧道",
+	"sshTunnelStart": "开始转发",
+	"sshTunnelStop": "停止",
+	"sshTunnelEmpty": "还没有隧道。",
+	"sshTunnelStarted": "隧道已开启：{{endpoint}}",
+	"sshTunnelFailed": "隧道未能建立",
+	"sshTunnelStatus_starting": "启动中",
+	"sshTunnelStatus_running": "运行中",
+	"sshTunnelStatus_failed": "失败",
+	"sshTunnelStatus_stopped": "已停止"
 }

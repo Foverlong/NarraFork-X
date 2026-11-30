@@ -34,6 +34,8 @@ mock.module("../lib/agent/tools/terminal", () => ({ resetCursorForTerminal: () =
 // boundaries are stubbed. HTTP narrator access uses the real fixture-backed ACL.
 mock.module("../middleware/auth", () => ({
 	requireAuth: async (_c: unknown, next: () => Promise<void>) => next(),
+	// `routes/terminals.ts` gates SSH-backed terminals on this; these tests never create one.
+	assertAdmin: async () => {},
 }));
 mock.module("./device-connection-service", () => ({
 	getConnectedDeviceHello: () => null,

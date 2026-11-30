@@ -41,6 +41,8 @@ export const terminalsApi = {
 		cols?: number;
 		rows?: number;
 		deviceId?: string;
+		/** Open an SSH session to a saved host instead of a local shell (admin only). */
+		sshHostId?: string;
 	}) => request<ApiEntity>("/terminals", { method: "POST", body: JSON.stringify(data) }),
 	getTerminal: (id: string) => request<ApiEntity>(`/terminals/${id}`),
 	getTerminalProcesses: (id: string) =>
