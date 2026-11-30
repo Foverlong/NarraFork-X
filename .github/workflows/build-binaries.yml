@@ -1,0 +1,53 @@
+name: Build binaries
+
+# The release pipeline is wired to the upstream repository: it resolves component pins from
+# commits that only exist there and publishes through that repository's release environment.
+# This workflow is the fork-local way to get runnable binaries out of the default branch.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-binaries
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BUN_CONFIG_REGISTRY: https://registry.npmjs.org
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - linux-x64
+          - win-x64
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.3
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+        env:
+          BUN_CONFIG_REGISTRY: https://registry.npmjs.org
+      - name: Build ${{ matrix.platform }} binary
+        run: bun scripts/build-cross-platform.ts --platform=${{ matrix.platform }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: narrafork-${{ matrix.platform }}-${{ github.sha }}
+          path: dist/narrafork-*
+          if-no-files-found: error
+          retention-days: 14
