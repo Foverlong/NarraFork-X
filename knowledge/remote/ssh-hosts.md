@@ -47,7 +47,7 @@ keywords:
   - 远端目录
   - remote-fs
 status: draft
-verified_at: 35c9099a0eac50f0d90fddb4b2724630aa2baeb9
+verified_at: 3cd8db7a3189bf626cecfbd4dc2e88a2351a734f
 ---
 # SSH 主机
 
