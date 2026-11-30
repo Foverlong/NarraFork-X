@@ -82,6 +82,12 @@ function SettingsSshPage() {
 	const [assocPath, setAssocPath] = useState("");
 	const [assocHost, setAssocHost] = useState<string | null>(null);
 
+	const capabilitiesQuery = useQuery({
+		queryKey: ["sshCapabilities"],
+		queryFn: () => api.getSshCapabilities(),
+		enabled: isAdmin,
+		staleTime: 60_000,
+	});
 	const hostsQuery = useQuery({
 		queryKey: ["sshHosts"],
 		queryFn: () => api.listSshHosts(),
@@ -169,6 +175,16 @@ function SettingsSshPage() {
 			<Text c="dimmed" size="sm" mb="lg">
 				{t("sshDescription")}
 			</Text>
+			{capabilitiesQuery.data && !capabilitiesQuery.data.available ? (
+				<Alert color="red" variant="light" mb="md" title={t("sshCapabilityMissingTitle")}>
+					{t("sshCapabilityMissingBody")}
+				</Alert>
+			) : null}
+			{capabilitiesQuery.data?.version ? (
+				<Text size="xs" c="dimmed" mb="md">
+					{t("sshCapabilityVersion", { version: capabilitiesQuery.data.version })}
+				</Text>
+			) : null}
 
 			{hostsQuery.isLoading ? (
 				<Loader />

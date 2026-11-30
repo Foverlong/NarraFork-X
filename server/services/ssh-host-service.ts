@@ -18,6 +18,7 @@
 
 import type {
 	SshAuthType,
+	SshCapabilities,
 	SshHostSummary,
 	SshHostsSnapshot,
 	SshKnownHostState,
@@ -504,6 +505,34 @@ export function requireBatchSshHost(hostId: string): StoredSshHost {
 		);
 	}
 	return host;
+}
+
+/** Parse the version line out of `ssh -V` output (it goes to stderr on OpenSSH). */
+export function parseSshVersion(output: string): string | null {
+	const line = output
+		.split("\n")
+		.map((entry) => entry.trim())
+		.find((entry) => entry.length > 0);
+	if (!line) return null;
+	// "OpenSSH_9.5p1, OpenSSL 3.1.4 4 Jun 2024" → keep everything before the first comma.
+	return line.split(",")[0]?.trim() ?? null;
+}
+
+/**
+ * Whether the transport this feature depends on exists on this machine.
+ *
+ * The UI asks once per settings visit: a missing `ssh` turns every action into a failure, and
+ * "the client is not installed" is a completely different fix from "the host key is untrusted".
+ */
+export async function getSshCapabilities(): Promise<SshCapabilities> {
+	const result = await runSshCommand(["-V"], 5_000, undefined);
+	if (result.missing) return { available: false, version: null, path: null };
+	const version = parseSshVersion(result.stderr) ?? parseSshVersion(result.stdout);
+	return {
+		available: result.code === 0 || version !== null,
+		version,
+		path: Bun.which("ssh") ?? null,
+	};
 }
 
 /** Run one command over SSH with BatchMode and a hard timeout; returns trimmed stdout. */

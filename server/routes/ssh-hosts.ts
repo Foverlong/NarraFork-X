@@ -20,6 +20,7 @@ import { assertAdmin } from "../middleware/auth";
 import {
 	createSshHost,
 	deleteSshHost,
+	getSshCapabilities,
 	getSshHostSummary,
 	getSshKnownHostState,
 	listSshHosts,
@@ -69,6 +70,9 @@ sshHostRoutes.put("/associations", async (c) => {
 	if (!parsed.success) throw new ValidationError(parsed.error.message);
 	return c.json(setProjectHostAssociations(parsed.data));
 });
+
+/** Declared before `/:id`: the settings page needs it before it knows any host id. */
+sshHostRoutes.get("/capabilities", async (c) => c.json(await getSshCapabilities()));
 
 sshHostRoutes.get("/:id", (c) => {
 	const id = c.req.param("id");

@@ -74,6 +74,27 @@
 轮换时按 `(host, port)` 替换而不是按钥匙类型累加：否则服务端轮换后残留的旧行会让
 `StrictHostKeyChecking` 继续接受旧钥匙。
 
+## 运行时依赖：系统 `ssh` 客户端
+
+这个功能不实现 SSH 协议，而是驱动系统的 OpenSSH 客户端（终端、隧道、远端目录全部如此）。
+代价是一条真实的运行时依赖：
+
+| 平台 | 情况 |
+|---|---|
+| Linux / macOS | 通常自带 `openssh-client`；slim 容器里常被裁掉 |
+| Windows 10 1809+ / Server 2019+ | 「OpenSSH 客户端」是可选功能，可能没装（`winget install Microsoft.OpenSSH.Client`） |
+
+因此 `GET /api/ssh-hosts/capabilities` 返回 `{ available, version, path }`（跑一次 `ssh -V`，
+版本取 stderr 首行的逗号前部分），设置页在没有客户端时直接显示红色横幅，而不是让每个按钮各自
+失败。探测结果里也有独立的 `ssh-missing`，不会伪装成「认证失败」。
+
+换来的好处是 OpenSSH 的全套语义免费得到：密钥格式、`SSH_AUTH_SOCK` 代理转发、`ProxyCommand`、
+keyboard-interactive、跳板机，以及随系统更新的安全修复。
+
+对照 LiveAgent：它用 Rust 的 `russh` 0.62 + `russh-sftp` 在进程内讲协议
+（`runtime/terminal/ssh_connect.rs`、`ssh_local_forward.rs`），所以**不需要**系统客户端，
+但自己承担 known_hosts 解析、密钥解密、认证提示等全部细节，以及 Rust 交叉编译成本。
+
 ## 探测
 
 1. **TCP 握手**（`Bun.connect`，带超时）判断端口是否有人听。没人的端口毫秒级返回，不会等

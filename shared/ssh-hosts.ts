@@ -65,6 +65,21 @@ export interface SshHostSummary {
 	updatedAt: string;
 }
 
+/**
+ * What this machine can actually do, which is not the same as what the profiles say.
+ *
+ * NarraFork drives the system OpenSSH client instead of speaking the protocol in-process, so
+ * "is there an `ssh` binary" is a real runtime question — an empty Windows Server image or a
+ * slim container has the profiles and none of the transport.
+ */
+export interface SshCapabilities {
+	available: boolean;
+	/** First line of `ssh -V`, for example `OpenSSH_9.5p1, OpenSSL 3.1.4`. */
+	version: string | null;
+	/** Absolute path of the client NarraFork will run, when it can be resolved. */
+	path: string | null;
+}
+
 export interface SshHostsSnapshot {
 	hosts: SshHostSummary[];
 	/** Normalized project directory → the hosts that serve it, in display order. */

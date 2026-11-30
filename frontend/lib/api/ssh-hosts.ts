@@ -1,5 +1,6 @@
 import type {
 	SshAuthType,
+	SshCapabilities,
 	SshHostSummary,
 	SshHostsSnapshot,
 	SshKnownHostState,
@@ -16,7 +17,14 @@ export type {
 	SshTunnelStatus,
 	SshTunnelSummary,
 } from "@shared/ssh-tunnels";
-export type { SshAuthType, SshHostSummary, SshHostsSnapshot, SshKnownHostState, SshProbeResult };
+export type {
+	SshAuthType,
+	SshCapabilities,
+	SshHostSummary,
+	SshHostsSnapshot,
+	SshKnownHostState,
+	SshProbeResult,
+};
 
 export interface SshProxyInput {
 	type?: SshProxyType;
@@ -54,6 +62,7 @@ export interface UpdateSshHostInput extends Partial<CreateSshHostInput> {
 
 export const sshHostsApi = {
 	listSshHosts: () => request<SshHostsSnapshot>("/ssh-hosts"),
+	getSshCapabilities: () => request<SshCapabilities>("/ssh-hosts/capabilities"),
 	createSshHost: (input: CreateSshHostInput) =>
 		request<SshHostSummary>("/ssh-hosts", { method: "POST", body: JSON.stringify(input) }),
 	updateSshHost: (id: string, input: UpdateSshHostInput) =>

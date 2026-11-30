@@ -67,6 +67,9 @@ verified_at: 35c9099a0eac50f0d90fddb4b2724630aa2baeb9
 - SSH 终端（`createTerminal({ sshHostId })`）是本地 PTY 里跑系统 `ssh`：忽略 `deviceId`、不走 dtach（dtach 附着的是 shell 而不是客户端）、cwd 用服务器 home。认证保持交互，服务端不重放保存的密码。路由层对 `sshHostId` 额外要求管理员，叙述者写权限不放宽它。
 - 隧道是 `ssh -N -L 127.0.0.1:PORT:remoteHost:remotePort` 子进程，监听地址写死回环、`ExitOnForwardFailure=yes`、就绪判定是连得上本地端口而不是进程还活着；上限 16 条运行中、保留 32 条记录，服务器关闭时由 `registerPostShutdownHook` 全部 kill。
 - 隧道与远端目录列表都需要 `privateKey` + `privateKeyPath`（`requireBatchSshHost`）：`BatchMode=yes` 无法代答密码提示，密码型配置直接报明确错误而不是伪装成认证失败。
+- 传输层是系统 OpenSSH 客户端，所以「这台机器有没有 `ssh`」是运行时问题：`getSshCapabilities()`
+  跑一次 `ssh -V`（版本取 stderr 首行逗号前的部分），设置页据此显示横幅。缺客户端时探测报
+  `ssh-missing`，不要并进「认证失败」。
 - 远端目录列表一次 `ssh` 调用：`{ cd -- '<path>' || 哨兵; } && pwd && LC_ALL=C ls -1AF | head -n 501`。路径经 `shellQuote` 转义，远端 `head` 限流，返回上限 500 条并带 `truncated`。
 
 ## 从哪读起
@@ -78,7 +81,7 @@ verified_at: 35c9099a0eac50f0d90fddb4b2724630aa2baeb9
 - `server/services/ssh-tunnel-service.ts`：隧道生命周期（分配端口、启动、就绪轮询、失败归类、停止、关闭钩子）；`setSshTunnelTransportForTests` 注入假进程/假探测/假分配器。
 - `server/services/ssh-remote-fs-service.ts`：远端目录命令构造与 `ls -F` 解析。
 - `shared/ssh-tunnels.ts`：隧道与目录列表的共享类型、限额、端点格式化。
-- `server/routes/ssh-hosts.ts`：`/api/ssh-hosts` 全部端点（含 `/tunnels` 与 `/remote-fs`）。
+- `server/routes/ssh-hosts.ts`：`/api/ssh-hosts` 全部端点（含 `/capabilities`、`/tunnels` 与 `/remote-fs`）。
 - `frontend/routes/settings/ssh.tsx` + `frontend/lib/api/ssh-hosts.ts`：设置页 `/settings/ssh`（导航项在 `frontend/lib/settings-nav.ts` 的 `instance` 组、`ADMIN_PATHS` 里）。表单只有"已保存"占位符，清空靠显式勾选，因为页面从未收到过秘密；`SshTunnelsSection` 是卡内的转发面板。
 - `frontend/components/terminal/SshTerminalMenu.tsx`：叙述者终端里的「SSH 会话」入口，非管理员不渲染。
 

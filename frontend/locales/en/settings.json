@@ -3306,5 +3306,8 @@
 	"sshTunnelStatus_starting": "starting",
 	"sshTunnelStatus_running": "running",
 	"sshTunnelStatus_failed": "failed",
-	"sshTunnelStatus_stopped": "stopped"
+	"sshTunnelStatus_stopped": "stopped",
+	"sshCapabilityMissingTitle": "The OpenSSH client is not installed on the server",
+	"sshCapabilityMissingBody": "NarraFork drives the system ssh client rather than speaking the protocol itself, so no connection can be opened until it exists. Linux and macOS usually ship it; Windows needs the “OpenSSH Client” optional feature (Settings → Apps → Optional features, or `winget install Microsoft.OpenSSH.Client`).",
+	"sshCapabilityVersion": "Using {{version}}"
 }

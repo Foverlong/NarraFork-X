@@ -13,10 +13,12 @@ import {
 	buildSshArgs,
 	createSshHost,
 	deleteSshHost,
+	getSshCapabilities,
 	getSshHostSummary,
 	getSshKnownHostState,
 	getStoredSshHost,
 	listSshHosts,
+	parseSshVersion,
 	probeSshHost,
 	resetSshKnownHost,
 	type SshRunner,
@@ -338,5 +340,34 @@ describe("ssh validators", () => {
 		expect(sshHostTestSchema.safeParse({ timeoutMs: 10 }).success).toBe(false);
 		expect(sshHostTestSchema.safeParse({ timeoutMs: 120_000 }).success).toBe(false);
 		expect(sshHostTestSchema.safeParse({ timeoutMs: 5000 }).success).toBe(true);
+	});
+});
+
+describe("capabilities", () => {
+	test("reads the version out of ssh -V output", () => {
+		expect(parseSshVersion("OpenSSH_9.5p1, OpenSSL 3.1.4 4 Jun 2024\n")).toBe("OpenSSH_9.5p1");
+		expect(parseSshVersion("\n  OpenSSH_for_Windows_9.5p1, LibreSSL 3.8.2\n")).toBe(
+			"OpenSSH_for_Windows_9.5p1",
+		);
+		expect(parseSshVersion("")).toBeNull();
+	});
+
+	test("a missing client is reported as unavailable rather than as a failed host", async () => {
+		const { runner } = fakeRunner({ missing: true, code: null, stderr: "spawn ssh ENOENT" });
+		setSshHostTransportForTests({ runner });
+		const capabilities = await getSshCapabilities();
+		expect(capabilities.available).toBe(false);
+		expect(capabilities.version).toBeNull();
+	});
+
+	test("an installed client reports its version", async () => {
+		const { runner } = fakeRunner({
+			code: 0,
+			stderr: "OpenSSH_8.9p1 Ubuntu-3ubuntu0.10, OpenSSL 3.0.2\n",
+		});
+		setSshHostTransportForTests({ runner });
+		const capabilities = await getSshCapabilities();
+		expect(capabilities.available).toBe(true);
+		expect(capabilities.version).toBe("OpenSSH_8.9p1 Ubuntu-3ubuntu0.10");
 	});
 });
