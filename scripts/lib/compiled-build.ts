@@ -5,7 +5,12 @@ export const COMPILED_BUILD_OPTIONS = {
 	target: "bun",
 	minify: true,
 	naming: { asset: "[dir]/[name].[ext]" },
-	external: ["electron"],
+	// `electron` is only present in the VS Code extension build. `cpu-features` is the
+	// optional native speedup ssh2 loads inside a try/catch: its prebuilt `.node` binary is
+	// fetched by an install script we do not run, so bundling it turns into an unresolvable
+	// `../build/Release/cpufeatures.node` at build time. Keeping it external leaves ssh2 on
+	// its pure-JS path, which is the same behaviour as a runtime that lacked the binary.
+	external: ["electron", "cpu-features"],
 } satisfies Partial<BuildConfig>;
 
 export function runtimeBuildDefines(buildId: string, local: boolean): Record<string, string> {
