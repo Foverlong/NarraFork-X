@@ -86,7 +86,7 @@ export async function prepareZstdHelper(
 				ZSTD_LINUX_IMAGE,
 				"sh",
 				"-ec",
-				"apk add --no-cache gcc=14.2.0-r6 musl-dev=1.2.5-r12 musl=1.2.5-r12 binutils=2.44-r3 make=4.4.1-r3; make -j2 CFLAGS='-O2 -static -fno-ident -ffile-prefix-map=/work/zstd-1.5.7=zstd' LDFLAGS=-static ZSTD_LEGACY_SUPPORT=0 ZSTD_DISABLE_ASM=1 zstd-release; strip programs/zstd; ! readelf -l programs/zstd | busybox grep INTERP",
+				"apk add --no-cache gcc=14.2.0-r6 musl-dev=1.2.5-r13 musl=1.2.5-r13 binutils=2.44-r3 make=4.4.1-r3; make -j2 CFLAGS='-O2 -static -fno-ident -ffile-prefix-map=/work/zstd-1.5.7=zstd' LDFLAGS=-static ZSTD_LEGACY_SUPPORT=0 ZSTD_DISABLE_ASM=1 zstd-release; strip programs/zstd; ! readelf -l programs/zstd | busybox grep INTERP",
 			],
 			15 * 60_000,
 		);

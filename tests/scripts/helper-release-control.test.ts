@@ -818,7 +818,7 @@ describe("protected workflow and pinned recipe guards", () => {
 	test("Linux/source/toolchain cannot silently float or use native CPU tuning", () => {
 		expect(build).toMatch(/alpine:3\.22\.1@sha256:[0-9a-f]{64}/);
 		expect(build).toContain("gcc=14.2.0-r6");
-		expect(build).toContain("musl-dev=1.2.5-r12");
+		expect(build).toContain("musl-dev=1.2.5-r13 musl=1.2.5-r13");
 		expect(build).toContain("Xcode 26.0.1");
 		expect(build).not.toContain("-march=native");
 		expect(build).not.toContain("musl.cc");
