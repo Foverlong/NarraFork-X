@@ -1,212 +1,321 @@
-# NarraFork
+# NarraFork-X
 
 [简体中文](README.md) · English
 
-**An efficient durable harness for collaboration across people, models, and devices**
+**A self-hosted workspace for AI conversations, code, terminals, and remote machines.**
 
-NarraFork is a self-hosted workspace for AI-assisted coding and collaboration. Deploy it on your own computer or server, then use your browser to organize AI conversations, work with code and terminals, and manage agent context and permissions—for yourself or your team.
+NarraFork-X is a maintained fork of [NarraFork](https://github.com/NarraFork/NarraFork) for individual developers and teams. Connect model providers, organize agents, manage task context, review code changes, and work with local or remote environments from a browser. This fork maintains its own source, Releases, and update index while preserving upstream licensing and contribution history.
 
-[Quick Start](#quick-start) · [Core Capabilities](#core-capabilities) · [Development](#development) · [Documentation](#documentation) · [License](#license)
+[Download](https://github.com/Foverlong/NarraFork-X/releases) · [Quick Start](#quick-start) · [SSH Hosts and Terminals](#ssh-hosts-and-terminals) · [Prompts and Model Configuration](#prompts-and-model-configuration) · [Development and Releases](#development-and-releases) · [Documentation](#documentation)
 
-![NarraFork conversation and file preview](docs/images/overview.png)
+![Conversation and file preview example](docs/images/overview.png)
 
-## Core Capabilities
+## This Fork at a Glance
 
-| Capability | What you can do |
+This guide uses **v0.9.18** as its reference version. It is published in this repository as a **Beta / Pre-release**; open the specific Release and expand Assets to download it. Executables retain the `narrafork-*` names, and the default data directory remains `~/.narrafork/`.
+
+| Focus | Available functionality |
 | --- | --- |
-| Multi-session workspaces | [Organize conversation panels](#organize-conversation-panels), save and restore layouts, and switch between tasks |
-| Multi-agent collaboration | Delegate exploration, implementation, and review tasks; [message subagents directly and take over their conversations](#message-subagents-and-take-over-conversations) |
-| Context management | Gain unprecedented control over context with [low-cost forks](#low-cost-forks) and [reversible, editable compaction](#reversible-editable-compaction) |
-| Development tools | Read and edit files, search code, run commands, and use [interactive terminals](#interactive-terminals) and Git workflows |
-| Permissions and approvals | Configure access rules for directories and commands, and approve operations that require authorization |
-| Model integrations | Configure different model providers, including Anthropic- and OpenAI-compatible protocols |
-| Extensions and automation | Use Skills, routines, and MCP tools to turn repetitive work into reusable workflows |
-| Team knowledge | Share projects, exchange in-app messages, and use a knowledge base with access controlled by clearance levels and tags |
-| Cross-device workflows | Access the workspace through a browser, [connect remote execution devices](#connect-remote-execution-devices), and [follow tasks on your phone](#follow-tasks-on-your-phone) |
+| SSH host management | Store connections, passwords and private keys; inspect and trust host fingerprints; test connections and open SSH terminals |
+| SSH utilities | Read-only SFTP directory browsing and local port forwarding bound to the server's loopback interface |
+| Prompt settings | A dedicated settings page with an instance default, per-model overrides, and controls to enable, disable or remove overrides |
+| Reusable instructions | A prompt library, project prompt editor, and separately managed project and global instruction files |
+| Independent distribution | Eight application targets, pinned auxiliary components, checksums, and this repository's own update index |
+| Component alignment | v0.9.18 pins executor 0.9.9, including the session-management implementation required by the application |
 
-Simplified Chinese and English are currently supported. The architecture is ready for additional languages, and translation contributions are welcome.
+### Workspace Capabilities
 
-## Feature Highlights
-
-### Low-Cost Forks
-
-![Forking from a historical message](docs/images/fork-from-message.png)
-
-Instead of storing a separate JSONL file for every conversation, NarraFork stores messages in a database. Forking copies only the necessary references, so shared context is stored once rather than duplicated with every fork.
-
-### Reversible, Editable Compaction
-
-Each compaction leaves a "compaction marker" in the conversation. Messages before the marker remain visible to humans, but are replaced by the compaction summary for the model. Through the marker, you can view and edit the summary, or undo the compaction to restore the corresponding conversation history. Compaction is no longer an invisible, irreversible, one-time operation.
-
-![Compaction marker in a conversation](docs/images/compact-marker.png)
-
-![Undoing and editing a compaction summary](docs/images/compact-actions.png)
-
-### Interactive Terminals
-
-There is no need to repeat environment variables or add long `ssh` and `sshpass` prefixes every time you run a command. Once you log into a remote machine and configure the environment in an interactive terminal, the agent can keep running commands in that same session. You can watch input and output in real time and intervene whenever needed.
-
-### Organize Conversation Panels
-
-Drag a conversation from RecentTabs on the left to the right to create a workspace and manage multiple conversations in one interface.
-
-![Managing conversations side by side in a workspace](docs/images/workspace.png)
-
-### Message Subagents and Take Over Conversations
-
-Open a subagent's conversation directly to send messages, add requirements, or take over the discussion—without routing everything through the primary agent.
-
-![Opening and interacting with a subagent conversation directly](docs/images/subagent-conversation.png)
-
-### Connect Remote Execution Devices
-
-![Installing the remote executor on a target machine](docs/images/remote-executor-install.png)
-
-Connect your computer or server so agents can read and write files and run commands on the designated machine without switching workspaces back and forth.
-
-### Follow Tasks on Your Phone
-
-![Swipe-left message menu on mobile](docs/images/mobile-swipe-menu.jpg)
-
-Mobile access is an everyday way to use NarraFork, not just a fallback. We designed interactions specifically for phones—for example, swiping left on a conversation message opens its action menu. Rich conversation controls remain within reach on a small screen, so you can do more than check progress.
+| Capability | What it supports |
+| --- | --- |
+| Multiple conversations | Arrange conversation, file and terminal panels side by side; save and restore layouts |
+| Multiple agents and models | Delegate exploration, implementation and review; choose models by task; message or take over subagents |
+| Context management | Fork from earlier messages; inspect, edit and undo compaction summaries for longer tasks |
+| Code and Git | Browse and edit files, search code, inspect diffs, and work with branches, worktrees and change groups |
+| Terminals and browser tools | Run commands, retain interactive terminal sessions, and enable web or browser tools as configured |
+| Plans and tasks | Review implementation steps before execution and track progress; optional outline views organize blocks and task trees |
+| Access control | Manage access by user, conversation, directory and command, with tool authorization and dangerous-operation checks |
+| Extensions | Combine Skills, routines, MCP tools and plugins into reusable workflows |
+| Team collaboration | Share projects and knowledge, exchange messages, delegate tasks and manage team work items |
+| Remote devices | Connect an executor so file and command tools run on a selected machine |
+| Integrations | VS Code, OAuth / External API, and configured messaging channels |
+| Mobile access | Follow tasks, send messages and use conversation actions on a phone; Simplified Chinese and English interfaces |
 
 ## Quick Start
 
-### Run a Prebuilt Binary
+### Download and Run
 
-Visit [GitHub Releases](https://github.com/NarraFork/narrafork/releases) and download the executable for your operating system and CPU architecture from the release's Assets section. You do not need to install Bun or build the project yourself. Git is still required for project and version management.
+Open [Foverlong/NarraFork-X Releases](https://github.com/Foverlong/NarraFork-X/releases). Prebuilt executables do not require Bun. Git is required for project and version operations, and model calls require your own provider account or API credentials.
 
-- **Windows**: Download the `.exe` file and run it directly.
-- **Linux / macOS**: Make the downloaded file executable, then run it. For example:
+The [v0.9.18 Release](https://github.com/Foverlong/NarraFork-X/releases/tag/v0.9.18) includes these executables:
 
-  ```sh
-  chmod +x ./narrafork-<version>-<platform>-<arch>
-  ./narrafork-<version>-<platform>-<arch>
-  ```
+| Operating system and architecture | File |
+| --- | --- |
+| Windows x64 | `narrafork-0.9.18-windows-x64.exe` |
+| Windows x64 baseline | `narrafork-0.9.18-windows-x64-baseline.exe` |
+| Windows ARM64 | `narrafork-0.9.18-windows-arm64.exe` |
+| Linux x64 | `narrafork-0.9.18-linux-x64` |
+| Linux x64 baseline | `narrafork-0.9.18-linux-x64-baseline` |
+| Linux ARM64 | `narrafork-0.9.18-linux-arm64` |
+| macOS Intel | `narrafork-0.9.18-macos-x64` |
+| macOS Apple Silicon | `narrafork-0.9.18-macos-arm64` |
 
-  Replace the example filename with the actual name of your download.
+`baseline` is a separately provided x64 build target. Passing tests on a modern runner does not establish compatibility with every older CPU. See [Build Guide](docs/BUILD.md) and [Release Guide](docs/RELEASE.md) for platform and signing details.
 
-For older x64 CPUs, you can choose the compatibility variant with a `baseline` suffix. Note that this is not a distinction based on AVX-512 support: according to [Bun's current documentation](https://bun.com/docs/bundler/executables), x64 builds have been unified, and `baseline` remains as a compatibility alias. Refer to the specific release notes for details.
+On Windows, run the downloaded `.exe` directly or use PowerShell:
 
-After startup, open `http://localhost:7778`. Use the address shown in the startup logs if it differs.
+```powershell
+.\narrafork-0.9.18-windows-x64.exe
+```
+
+For Linux x64:
+
+```sh
+chmod +x ./narrafork-0.9.18-linux-x64
+./narrafork-0.9.18-linux-x64
+```
+
+On macOS, make the corresponding `macos-x64` or `macos-arm64` file executable before running it. Open `http://localhost:7778` after startup; the startup log is authoritative if your address differs.
+
+Each executable has a matching `.metadata.json`. The Release also includes `narrafork-0.9.18-SHA256SUMS` and `narrafork-0.9.18-checksums.txt`. Calculate the downloaded file's digest with PowerShell's `Get-FileHash -Algorithm SHA256`, Linux's `sha256sum`, or macOS's `shasum -a 256`, and compare it with the published value.
+
+### Initial Setup
+
+1. Open the workspace and register an account. The first registered user becomes an administrator.
+2. Configure credentials, available models and a default model under **Settings → Providers / Models**.
+3. Choose an existing working directory and create a conversation. Git repositories provide project association and version operations.
+4. Optionally configure defaults under **Settings → Prompts** and remote connections under **Settings → SSH**.
+5. Check the conversation's permission mode, submit a task, and review tool output, code changes and terminal activity.
+
+New conversations currently default to “Allow all,” while directory rules, execution permissions and dangerous-operation checks still apply. Select a mode appropriate for your working directories and collaborators.
+
+A useful first task is:
+
+> Read this repository and explain its entry points, main modules and testing workflow. Propose implementation steps and wait for my confirmation before editing code.
 
 ### Run from Source
 
-Download this repository's source code and open a terminal at the repository root.
-
-#### Prerequisites
-
-- **Bun**: We recommend the version specified by `packageManager` in [package.json](package.json).
-- **Git**: Required for project and version management.
-- **Model credentials**: Prepare an API key or the appropriate authorization for your chosen provider. NarraFork does not include model service credits.
-
-#### Install and Run
+Install Git and **Bun 1.4.3**, the version pinned in [package.json](package.json), then run:
 
 ```sh
+git clone https://github.com/Foverlong/NarraFork-X.git
+cd NarraFork-X
 bun install --frozen-lockfile
 bun run build
 bun run start
 ```
 
-Startup runs database migrations before starting the service. The default address is `http://localhost:7778`; if you change the port, use the address shown in the startup logs.
+`bun run build` generates the frontend. `bun run start` builds a frozen local runtime and starts the service; migrations run during backend startup. You can reuse the runtime path printed in the log for later starts. See [Local Runtime](docs/BUILD.md#本机稳定运行).
 
-### Complete Your First Task
+Use `bun run dev:all` for source development. `bun run start:dev` runs a source backend alongside Vite. These modes serve different purposes from the frozen runtime; see the [Build Guide](docs/BUILD.md).
 
-1. Open the page and register an account. The first registered user becomes the administrator.
-2. Configure model providers and available models in Settings.
-3. Create a project linked to a local Git repository, or start a conversation from a working directory.
-4. Choose a model and describe your task. AI conversations in NarraFork are called "Narrators."
-5. Review file changes and tool results. When a permission request appears, verify the operation before approving it.
+## SSH Hosts and Terminals
 
-Start with a small task, such as: "Read this repository and explain its entry points and main modules. Do not modify any code yet."
+**Entry points: Settings → SSH (`/settings/ssh`) and the SSH session menu in a conversation's terminal panel.** Managing hosts and creating SSH terminals require an administrator. Once a terminal belongs to a conversation, subsequent access follows that conversation's permissions.
 
-### Data and Access Boundaries
+SSH runs through the in-process `ssh2` client. The NarraFork host does not need `ssh`, `sshpass` or `ssh-keyscan`, and credentials do not need to be placed in command-line arguments.
 
-- The default data directory is `~/.narrafork/`, which contains the database and configuration. Back it up and protect its access permissions.
-- By default, the service listens on `localhost` for local access only. Configure the listening address and network access before connecting from a phone or allowing other team members to connect.
-- **Self-hosting does not mean all model inference runs locally.** When you use external model or tool services, the conversation, code, or tool results needed for a request may be sent to those services.
-- **Agents can actually modify files and execute commands.** Permission approvals are not an operating-system sandbox. Use appropriate system accounts and working directories, and review generated changes.
-- Before exposing the service externally, complete administrator setup and configure HTTPS and access controls. Do not expose an unconfigured instance directly to the public internet.
+### Connect to a Host
 
-## Development
+1. Add a connection name, hostname, port and username.
+2. Choose password, private-key or interactive authentication. Encrypted private keys can use a passphrase. A private-key file path refers to the server running NarraFork.
+3. Scan the host fingerprint, verify it and explicitly trust it. Unknown or changed host keys prevent connection; scanning alone does not establish trust.
+4. Test the connection and inspect network, authentication, passphrase or host-key errors.
+5. Open the SSH session menu in a conversation's terminal and select the host to enter its remote shell.
 
-After installing dependencies, start the development environment:
+Host credentials are encrypted by the secret store by default. The interface reports whether a credential is configured without returning saved passwords or private-key bodies. Host trust is stored in NarraFork's own `ssh_known_hosts`, separately from the operator's OpenSSH trust file.
 
-```sh
-bun run dev:all
-```
+### Directory Browsing and Port Forwarding
 
-This command runs migrations and starts both the backend and frontend development servers. The default frontend port is `41221`, and the backend port is `7778`.
+- **Remote directories:** list directories through SFTP to inspect and select paths. This is currently a read-only directory listing.
+- **Local forwarding:** forward `127.0.0.1:<local-port>` on the machine running NarraFork to a host and port reachable through the SSH connection. Inspect tunnel status or stop it from the interface.
+- **Interactive authentication:** SSH terminals can relay password or OTP challenges. An unattended connection test may report that interactive authentication is required.
 
-Common checks:
+When NarraFork runs on a server, the tunnel listens on that server's loopback interface, not on the laptop or phone displaying the page.
 
-```sh
-# Code style and static checks
-bunx @biomejs/biome check .
+### Current Limits
 
-# TypeScript type checking
-bunx tsgo --noEmit
+| Area | Current behavior |
+| --- | --- |
+| SOCKS5 / HTTP proxy settings | Editable and persisted, but not connected to the outbound SSH transport; proxy or jump-host routing is not available through these fields |
+| Project-to-host associations | Associations can be saved; the terminal menu still lists all hosts, without project filtering or automatic default selection |
+| SFTP transfers | Directory browsing only; no file upload, download or deletion interface |
+| Forwarding modes | Local forwarding only; no remote forwarding or dynamic SOCKS forwarding |
+| Agent working directory | Opening an SSH terminal does not move file tools to the remote machine; use remote devices for remote file and command execution |
 
-# Run tests in isolation
-bun run test
-```
+See [SSH Host Management](docs/SSH_HOSTS.md) for storage, connection behavior and API details.
 
-When running a subset of tests, also use isolation mode: `bun test --isolate <test-file-path>`. See [Testing Guidelines](docs/TESTING.md) for testing conventions.
+## Prompts and Model Configuration
 
-### Release Checklist
+**Entry point: Settings → Prompts (`/settings/prompts`).** These administrator-managed settings apply across the instance to conversations that inherit them.
 
-1. Check Git status in the primary repository workspace, then prepare the version and bilingual changelog.
-2. Review auxiliary component source changes, update component versions as needed, and run component identity and version tests with `--isolate`.
-3. Build, natively verify, approve, and publicly release updated auxiliary components. Confirm that the application's declared dependencies are available.
-4. Push the application version commit to the default branch, then create and push its version tag.
-5. Trigger the application release workflow and complete full CI, eight-platform builds, native verification, and release approval.
-6. Verify the public Release version, commit, and assets, then read back the update index target version, commit, and generation to confirm completion.
+### Base Prompt Precedence
 
-See [Release Guidelines](docs/RELEASE.md) for commands, component version rules, and failure recovery.
+| Priority | Source | Applies when |
+| --- | --- | --- |
+| 1 | Conversation `systemPrompt` field | A prompt was supplied through the creation API, a subagent template or another field-setting path |
+| 2 | Per-model override | The model actually running has an enabled, nonempty override |
+| 3 | Instance default | Neither the conversation nor the model supplies an override |
 
-### Repository Structure
+This selects a base prompt; it does not concatenate all three. Project instructions, global instruction files, tool rules and permission constraints are composed separately by the workspace.
+
+The standard conversation interface currently has no separate `systemPrompt` editor. The interface exposes instance defaults, model overrides, project instructions and the prompt library.
+
+To configure prompts:
+
+1. Put shared preferences, such as response language, verification expectations and reporting style, in the default prompt.
+2. Add a model override, select the full model identifier and enter model-specific instructions.
+3. Enable, disable or remove overrides as needed, then save.
+4. For repository-specific instructions, open the project prompt editor from the new-conversation dialog and save the file separately.
+
+Model identifiers match exactly after trimming whitespace and ignoring case. Similar model names do not inherit each other's overrides. The first enabled matching entry is selected in configuration order. If that entry is blank, or no entry matches, the instance default applies. Disabled entries are skipped, so a later entry for the same model may still apply.
+
+Saved changes apply to the next model request without restarting; a conversation's own prompt continues to take precedence. Only an unset conversation prompt inherits defaults; an explicitly stored empty string also counts as a conversation override.
+
+### Prompt Library and Project Instructions
+
+- **Routines → Prompt Library** stores reusable task text. Apply it through the project prompt editor in the new-conversation dialog: insert or replace text, then save the file separately. Applying an entry copies its text; changing the template does not update previously applied text.
+- **Project instruction files** hold repository conventions. The first existing file in the working directory is selected in this order: `AGENTS.override.md`, `AGENTS.md`, `AGENT.md`, `CLAUDE.md`.
+- The **global prompt tab under Routines** edits a global instruction file. It is separate from the instance-default base prompt under Settings → Prompts.
+
+The instance default and per-model prompt bodies no longer have the previous field-level length cap. Model context and request limits still apply. Conversation prompts and prompt-library entries currently each have a **10,000-character** limit. Repository instructions and on-demand Skills can hold rules intended for longer-term reuse.
+
+## Conversations, Agents and Context
+
+### Workspaces and Delegation
+
+Drag conversations into a workspace to view discussions, files and terminals side by side. A primary agent can delegate exploration, implementation and review. You can also open a subagent's conversation to clarify requirements or take over. Models come from configured providers and can be selected by task; the application includes no model service credits.
+
+![Conversations and development panels arranged side by side](docs/images/workspace.png)
+
+Conversation Dynamic Spec files can track task progress. When enabled, the outline offers blocks, task trees and plan review. **The outline is disabled by default** and is an optional task organization mode.
+
+### Forks and Compaction
+
+Fork from a historical message to explore different approaches from shared context. Database references reuse shared messages instead of copying an entire transcript for each branch.
+
+Compaction leaves a visible marker. Earlier messages remain available to people; the summary can be edited, and compaction can be undone. These controls work alongside delegation, takeover and workspace layouts for longer development tasks.
+
+![Forking from a historical message](docs/images/fork-from-message.png)
+
+### Tools and Extensions
+
+The workspace includes file editing, code search, structural code inspection, terminals and Git operations. Structural analysis requires the corresponding language parser, managed under **Settings → Structural Parsing**. Browser automation also needs a working browser environment.
+
+Skills store reusable task instructions. Routines manage manual, automatic-discovery and resident tool modes. MCP connects external tools, and plugins add model, search, tool, command or interface contributions. Administrators manage plugin installation, activation and removal. Available tools remain subject to configuration, permissions and device capabilities.
+
+The knowledge base supports collections, revision history, personal drafts and publication review, with access controlled by clearance and tags. Teams can exchange in-app messages and coordinate work items and branches; the work-item team feature currently requires SQLite.
+
+The VS Code / code-server extension opens a running workspace in an editor panel; the backend must still be deployed separately. OAuth / External API and messaging channels can be configured as needed. Relevant guides are linked below.
+
+## Remote Workflows
+
+| Method | Typical use | Prerequisite |
+| --- | --- | --- |
+| Browser access to an instance | Continue the same workspace from another computer or phone | Configure listening address, network access, authentication and HTTPS |
+| SSH sessions | Use an existing SSH server's shell and local port forwards | An administrator configures the host and verifies its fingerprint |
+| Remote execution devices | Run agent file, command and terminal tools on a selected device | Register a device under **Settings → Devices** and install its executor |
+| remote-peer / standalone remote frontend | Remote access scenarios requiring separate deployment | Explicitly enable remote access and configure infrastructure such as a WSS coordination service |
+
+Interactive terminals on remote execution devices depend on device capabilities. **Remote Windows devices currently do not support interactive PTY terminals**; local Windows terminals are a separate feature.
+
+remote-peer is an independent, optional component. Remote access is disabled by default, and the default configuration does not download or launch it. Once installed, configured and enabled, the component starts with the service. The standalone remote frontend covers a limited set of pages such as login, projects and conversations. Publishing its component and archive does not automatically configure connectivity or provide the complete workspace interface. See [Remote Access Design](docs/WEBRTC_REMOTE_ACCESS_DESIGN.md) and [Remote Frontend Builds](docs/BUILD.md#远程专用前端与本地静态托管m2).
+
+## Updates, Data and Deployment
+
+### This Repository's Update Source
+
+Check the source under **Settings → About (`/settings/about`)**. A fresh installation built from this repository defaults to `Foverlong/NarraFork-X`; a source explicitly saved by an existing installation is preserved.
+
+v0.9.18 belongs to the **Beta** channel. The Stable channel will not offer it as a stable update. Download it from its Release or select Beta. This repository's `narrafork-updates` branch holds its own update index.
+
+Application and auxiliary releases are separate:
+
+| Component used by v0.9.18 | Tag | Purpose |
+| --- | --- | --- |
+| helpers | `helpers-v1.0.0` | ripgrep / zstd tools |
+| executor | `executor-v0.9.9` | Remote execution devices |
+| remote-peer | `remote-peer-v0.2.0-alpha.3` | Optional remote access component |
+
+Auxiliary tools are acquired at pinned component versions when needed. Copying only an application Release does not supply those component releases. An independent update server must provide the corresponding versions and components; a failed download does not automatically switch to the upstream repository.
+
+### Data and Backups
+
+The default SQLite database, settings and credentials live in `~/.narrafork/`. Use `NARRAFORK_HOME` for a separate data directory. Backups and migrations must preserve the `secret.key` needed to decrypt credentials; encrypted configuration files alone cannot restore them.
+
+Back up data before upgrading. Follow [Data Import and Export](docs/DATA_PORTABILITY.md) for migration between instances. Model requests send the required conversations, code and tool output to the configured service. Self-hosting describes where the workspace and data storage run; inference location depends on your model configuration.
+
+### Networking and Runtime
+
+The default listener is `localhost:7778`. Before remote access, configure the server's listening and access settings, initialize the administrator account, and set up HTTPS and access control. Consult startup logs after changing the port.
+
+Do not share one live database between two instances. File and command approvals are application controls, not operating-system account isolation. During source development, preserve running instances so loading changes does not interrupt active work.
+
+## Development and Releases
+
+### Common Commands
+
+| Command | Purpose |
+| --- | --- |
+| `bun run dev:all` | Start the source backend and Vite; default ports are 7778 / 41221 |
+| `bun run build` | Build frontend and bundled plugin resources |
+| `bun run build:runtime --frontend` | Build a frozen local runtime |
+| `bun run start` | Build and start the frozen runtime |
+| `bun run start:dev` | Run a source backend alongside Vite |
+| `bun run build:cross` | Build all application targets |
+| `bun run build:windows` / `bun run build:linux` / `bun run build:macos` | Build targets for one operating system |
+| `bun run build:remote` | Build a standalone remote frontend package |
+| `bunx @biomejs/biome check .` | Code style and static checks |
+| `bunx tsgo --noEmit` | TypeScript checks |
+| `bun test --isolate <test-file-path>` | Run relevant tests in isolation |
+
+Prefer tests related to your change locally; CI runs the full suite in shards. See [Development Conventions](CLAUDE.md), [Build Guide](docs/BUILD.md) and [Testing Guidelines](docs/TESTING.md) for dependencies, migrations and generated files.
+
+### Release Process
+
+1. Prepare the version and bilingual changelog, reviewing actual application and component source changes.
+2. Bump independent component pins when production inputs change, and publish matching components while preserving existing public assets.
+3. Push version commits and tags, then use `.github/workflows/release.yml` for tests, eight-platform builds and native checks.
+4. Reuse a successful build's `source_run_id`, complete the `release` Environment review and publish those original artifacts.
+5. Verify the public Release, checksums and update index. Publication is complete after readback verification succeeds.
+
+A fork's first publication also needs its own auxiliary releases and a `release` Environment with required reviewers and a policy allowing only the default branch. If the upstream `narrafork-updates` branch was copied, archive it before freeing the canonical index branch so this repository's publisher can create an index with the correct identity. See [Release Guide](docs/RELEASE.md) for details and recovery procedures.
+
+### Repository Layout
 
 ```text
-frontend/         React frontend, workspace UI, and browser interactions
-server/           HTTP / WebSocket services, agent framework, and business logic
-shared/           Types and protocols shared by frontend and backend
-remote-executor/  Remote execution devices
-vscode-extension/ VS Code extension
-scripts/          Development, build, and release scripts
+frontend/          Browser workspace, settings, editor and terminals
+server/            HTTP / WebSocket services, agents and business logic
+shared/            Shared types, protocols and component versions
+remote-executor/   Go remote executor
+remote-peer/       Optional Go remote access component
+vscode-extension/  VS Code extension
+examples/plugins/  Example plugins
+server/builtin-plugins/ Bundled plugins
+scripts/           Development, build, verification and release scripts
+changelogs/        Bilingual release notes
+knowledge/         Repository knowledge linked to implementation
+docs/              Feature, deployment and development documentation
 ```
 
-The main technology stack includes Bun, TypeScript, React, Mantine, Hono, Drizzle ORM, and SQLite as the default storage backend.
-
-### Contributing
-
-Issues with bug reports, reproduction steps, and user feedback are welcome, as are Pull Requests improving code, tests, translations, and documentation.
-
-- For significant features or architectural changes, discuss the scope and approach in an Issue first.
-- When fixing a bug, provide reproduction steps and relevant tests whenever possible.
-- When changing UI text, update both the English and Simplified Chinese translations.
-- Remove API keys, access tokens, and other sensitive information before submitting logs, screenshots, or reproduction materials.
-- Contributions must be covered by a signed [Contributor License Agreement (CLA)](CLA.md#english-reference) before merging. The CLA authorizes future relicensing under permissive open-source licenses; the Chinese text prevails if the versions differ.
-
-Signing uses CLA Assistant and your GitHub account by default; no legal name is required. The flow is: open a PR → follow the bot prompt → sign in and accept → the PR's CLA status updates. While the agreement version is unchanged, later contributions rely on your existing signature. Corporate authorization, third-party materials, and historical contributions follow the agreement.
-
-**CLA Assistant is pending configuration.** Signing opens after the agreement is linked and tested; mandatory merge checks are configured separately.
+The main stack is Bun, TypeScript, React, Mantine, Hono, Drizzle ORM and SQLite. Remote components use Go.
 
 ## Documentation
 
-- [Testing Guidelines](docs/TESTING.md)
-- [Knowledge Base and Permission Model](docs/KNOWLEDGE_BASE.md)
-- [OAuth and External API](docs/OPEN_API.md)
-- [VS Code Extension](docs/VSCODE_EXTENSION.md)
-- [Model Provider Implementation Notes](docs/AGENT_PROVIDERS.md)
-- [Third-Party License Notes](docs/LICENSES.md)
+| Topic | Guide |
+| --- | --- |
+| Building and running | [Build Guide](docs/BUILD.md) |
+| Releases and upgrades | [Release Guide](docs/RELEASE.md), [v0.9.18 Notes](changelogs/v0.9.18.json) |
+| SSH | [Hosts, Authentication, Terminals and Forwarding](docs/SSH_HOSTS.md) |
+| Prompts | [Prompts, Model Overrides and Instruction Injection](knowledge/narrator/prompts.md) |
+| Team knowledge | [Knowledge Base and Permissions](docs/KNOWLEDGE_BASE.md) |
+| Data migration | [Data Import and Export](docs/DATA_PORTABILITY.md) |
+| Integrations | [OAuth / External API](docs/OPEN_API.md), [VS Code](docs/VSCODE_EXTENSION.md) |
+| Messaging | [Bots and Messaging Channels](docs/BOT_NARRATOR.md) |
+| Git collaboration | [Change Groups](docs/GIT_STAGING_LISTS.md) |
+| Contribution checks | [Testing Guidelines](docs/TESTING.md), [Development Conventions](CLAUDE.md) |
 
-## License
+## Contributing, License and Acknowledgments
 
-NarraFork is licensed under the [Mozilla Public License 2.0 (MPL-2.0)](LICENSE), a **file-level weak copyleft** license:
+Contributions through [Pull Requests](https://github.com/Foverlong/NarraFork-X/pulls) are welcome. Explain the reason for a change, how it was verified and its user-visible effects. Keep both READMEs and interface translations aligned when features or wording change, and remove credentials and private information from submitted materials. The repository's contributor agreement is in [CLA.md](CLA.md).
 
-- Use, modification, and commercial use are permitted.
-- When distributing the software, MPL-covered files and their modifications must remain available as source under the MPL, with license and copyright notices preserved.
-- MPL-covered files may be combined with independent files under other licenses; the entire project does not have to adopt the MPL.
-- Internal use or modification without external distribution does not require publishing the modified source code.
-
-This is a brief summary; the full license text governs. Third-party components follow their respective licenses. See [CLA.md](CLA.md) for the contributor agreement.
+This project is based on NarraFork and uses [MPL-2.0](LICENSE). Thanks to the upstream project and all contributors. Third-party components retain their respective licenses; see [Third-Party Licenses](docs/LICENSES.md).
