@@ -13,6 +13,12 @@ on:
         required: true
         type: boolean
         default: false
+      platform_scope:
+        description: Application binaries to publish; Windows includes x64, baseline, and ARM64
+        required: true
+        type: choice
+        options: [all, windows]
+        default: all
       index_only:
         description: Repair the index of an already-public release without building or publishing assets
         required: true
@@ -104,6 +110,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
           PUBLISH_REQUESTED: ${{ inputs.publish }}
+          PLATFORM_SCOPE: ${{ inputs.platform_scope }}
           SOURCE_RUN_ID: ${{ inputs.source_run_id }}
           INDEX_ONLY: ${{ inputs.index_only }}
           BUILD_RUN_ID: ${{ inputs.build_run_id }}
@@ -111,7 +118,7 @@ jobs:
           SMOKE_TARGET: ${{ inputs.smoke_target }}
         run: >-
           bun scripts/ci-release.ts preflight --tag="$RELEASE_TAG"
-          --publish="$PUBLISH_REQUESTED" --source-run-id="$SOURCE_RUN_ID" --index-only="$INDEX_ONLY"
+          --publish="$PUBLISH_REQUESTED" --platform-scope="$PLATFORM_SCOPE" --source-run-id="$SOURCE_RUN_ID" --index-only="$INDEX_ONLY"
           --build-run-id="$BUILD_RUN_ID" --build-run-attempt="$BUILD_RUN_ATTEMPT" --smoke-target="$SMOKE_TARGET"
           --plan=.ci-release/control/plan.json
       - name: Bundle trusted control code for jobs without dependency installation

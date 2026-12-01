@@ -36,11 +36,12 @@ import {
 } from "./ci-release-io";
 import { validateCiComponentDependencies, validateCiReleasePlan } from "./ci-release-plan";
 import {
-	CI_RELEASE_TARGETS,
+	type CI_RELEASE_TARGETS,
 	type CiReleaseBaseline,
 	type CiReleaseManifest,
 	type CiReleasePlan,
 	type CiReleaseSmokeResult,
+	ciReleaseTargets,
 } from "./ci-release-types";
 import { publishGitHubRelease } from "./github-release";
 import { validateBaselineMetadata } from "./github-release-baseline";
@@ -90,9 +91,9 @@ const manifestSchema = z
 					})
 					.strict(),
 			)
-			.min(18)
+			.min(8)
 			.max(52),
-		smoke: z.array(smokeSchema).length(8),
+		smoke: z.array(smokeSchema).min(3).max(8),
 	})
 	.strict();
 
@@ -145,13 +146,16 @@ function assertIdentity(
 }
 
 function validateBaselines(plan: CiReleasePlan): void {
-	if (plan.buildSource && plan.buildSource.platforms.length !== CI_RELEASE_TARGETS.length)
+	const targets = ciReleaseTargets(plan);
+	if (plan.platformScope === "windows" && plan.buildSource)
+		throw new Error("Windows release scope does not support buildSource");
+	if (plan.buildSource && plan.buildSource.platforms.length !== targets.length)
 		throw new Error("Single-platform diagnostics cannot become a release bundle");
-	if (plan.baselines.length > 16) throw new Error("Baseline count limit exceeded");
+	if (plan.baselines.length > targets.length * 2) throw new Error("Baseline count limit exceeded");
 	const seen = new Set<string>();
 	const counts = new Map<string, number>();
 	for (const baseline of plan.baselines) {
-		const target = CI_RELEASE_TARGETS.find((entry) => entry.platform === baseline.platform);
+		const target = ciReleaseTargets(plan).find((entry) => entry.platform === baseline.platform);
 		if (!target || compareReleaseVersions(baseline.version, plan.version) >= 0)
 			throw new Error("Invalid baseline version/platform");
 		const key = `${baseline.platform}:${baseline.version}`;
@@ -273,7 +277,7 @@ async function readBinary(
 }
 
 function patchName(plan: CiReleasePlan, baseline: CiReleaseBaseline): string {
-	const target = CI_RELEASE_TARGETS.find((entry) => entry.platform === baseline.platform);
+	const target = ciReleaseTargets(plan).find((entry) => entry.platform === baseline.platform);
 	if (!target) throw new Error("Invalid baseline platform");
 	return `narrafork-${plan.version}-${target.suffix}.from-${baseline.version}.zstd-patch`;
 }
@@ -317,7 +321,12 @@ async function verifyBundle(
 ): Promise<CiReleaseManifest> {
 	return timeReleasePhase(
 		"bundle.verify",
-		{ version: expectedPlan?.version, targetCount: CI_RELEASE_TARGETS.length },
+		{
+			version: expectedPlan?.version,
+			...(expectedPlan
+				? { targetCount: ciReleaseTargets(validateCiReleasePlan(expectedPlan)).length }
+				: {}),
+		},
 		() => verifyBundleContents(bundleDir, expectedPlan, signal),
 		signal,
 	);
@@ -338,9 +347,12 @@ async function verifyBundleContents(
 		JSON.parse(await readReleaseText(join(bundleDir, "manifest.json"))),
 	);
 	const plan = validateCiReleasePlan(parsed.plan);
+	const targets = ciReleaseTargets(plan);
 	validateBaselines(plan);
 	if (expectedPlan) {
 		const expected = validateCiReleasePlan(expectedPlan);
+		if ((plan.platformScope ?? "all") !== (expected.platformScope ?? "all"))
+			throw new Error("Bundle expected target identity mismatch: platformScope");
 		for (const key of [
 			"repository",
 			"tag",
@@ -395,14 +407,14 @@ async function verifyBundleContents(
 	const smoke: CiReleaseSmokeResult[] = [];
 	assertSameNames(
 		parsed.smoke.map((entry) => entry.target),
-		CI_RELEASE_TARGETS.map((entry) => entry.target),
+		targets.map((entry) => entry.target),
 		"smoke platforms",
 	);
 	await timeReleasePhase(
 		"bundle.verify.platforms.read",
-		{ version: plan.version, targetCount: CI_RELEASE_TARGETS.length },
+		{ version: plan.version, targetCount: targets.length },
 		async () => {
-			for (const target of CI_RELEASE_TARGETS) {
+			for (const target of targets) {
 				const details = { platform: target.platform, version: plan.version };
 				const binary = await timeReleasePhase(
 					"bundle.verify.platform.read",
@@ -509,9 +521,7 @@ async function verifyBundleContents(
 				repository: plan.repository,
 				commit: plan.commit,
 				remoteFrontend: plan.remoteFrontend,
-				platformSuffixes: new Map(
-					CI_RELEASE_TARGETS.map((entry) => [entry.platform, entry.suffix]),
-				),
+				platformSuffixes: new Map(targets.map((entry) => [entry.platform, entry.suffix])),
 				dryRun: true,
 			}),
 		signal,
@@ -700,7 +710,7 @@ async function addPatch(
 	}
 }
 
-/** Produces an all-eight-platform bundle atomically; never reuses an existing output. */
+/** Produces the plan's complete platform bundle atomically; never reuses an existing output. */
 export async function assembleReleaseBundle(
 	options: AssembleReleaseBundleOptions,
 ): Promise<CiReleaseManifest> {
@@ -708,7 +718,7 @@ export async function assembleReleaseBundle(
 		"bundle.assemble",
 		{
 			version: options.plan?.version,
-			targetCount: CI_RELEASE_TARGETS.length,
+			targetCount: ciReleaseTargets(options.plan).length,
 			baselineCount: options.plan?.baselines?.length,
 		},
 		() => assembleBundle(options),
@@ -718,6 +728,7 @@ export async function assembleReleaseBundle(
 
 async function assembleBundle(options: AssembleReleaseBundleOptions): Promise<CiReleaseManifest> {
 	const plan = validateCiReleasePlan(options.plan);
+	const targets = ciReleaseTargets(plan);
 	validateBaselines(plan);
 	const signal = AbortSignal.any([
 		AbortSignal.timeout(120 * 60 * 1000),
@@ -735,17 +746,17 @@ async function assembleBundle(options: AssembleReleaseBundleOptions): Promise<Ci
 	}
 	assertSameNames(
 		await directoryEntries(options.platformsDir, 9),
-		CI_RELEASE_TARGETS.map((entry) => entry.target),
+		targets.map((entry) => entry.target),
 		"build platforms",
 	);
 	assertSameNames(
 		await directoryEntries(options.smokeDir, 9),
-		CI_RELEASE_TARGETS.map((entry) => entry.target),
+		targets.map((entry) => entry.target),
 		"smoke platforms",
 	);
 	const binaries: BinaryMetadata[] = [];
 	const smoke: CiReleaseSmokeResult[] = [];
-	for (const target of CI_RELEASE_TARGETS) {
+	for (const target of targets) {
 		signal.throwIfAborted();
 		const details = { platform: target.platform, version: plan.version };
 		await timeReleasePhase(
@@ -823,7 +834,7 @@ async function assembleBundle(options: AssembleReleaseBundleOptions): Promise<Ci
 	try {
 		const dist = join(staging, "dist");
 		await mkdir(dist);
-		for (const target of CI_RELEASE_TARGETS) {
+		for (const target of targets) {
 			const binary = binaries.find((entry) => entry.platform === target.platform);
 			if (!binary) throw new Error("Missing platform binary");
 			const details = { platform: target.platform, version: plan.version };

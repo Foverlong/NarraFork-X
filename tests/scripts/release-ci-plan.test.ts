@@ -12,7 +12,10 @@ import {
 import {
 	CI_RELEASE_BUN,
 	CI_RELEASE_REPOSITORY,
+	CI_RELEASE_TARGETS,
 	CI_RELEASE_WORKFLOW,
+	type CiReleasePlatformScope,
+	ciReleaseTargets,
 } from "../../scripts/lib/ci-release-types";
 import { createHelperDistributionDependencies } from "../../shared/helper-distribution";
 import { MAX_RELEASE_BINARY_BYTES } from "../../shared/release-patch";
@@ -167,6 +170,101 @@ const componentEvidence = {
 		buildInputsSha256: "f".repeat(64),
 	},
 };
+
+describe("frozen publication platform scope", () => {
+	test("default and explicit all keep the historical eight-target plan identity", async () => {
+		const state = fixture();
+		const legacy = await createCiReleasePlan(options(state));
+		const explicit = await createCiReleasePlan({ ...options(state), platformScope: "all" });
+		expect(ciReleaseTargets(legacy)).toHaveLength(8);
+		expect(ciReleaseTargets(legacy)).toEqual(CI_RELEASE_TARGETS);
+		expect(Object.hasOwn(legacy, "platformScope")).toBe(false);
+		expect(JSON.stringify(explicit)).toBe(JSON.stringify(legacy));
+		expect(JSON.stringify(validateCiReleasePlan(legacy))).toBe(JSON.stringify(legacy));
+		const sealedAll = validateCiReleasePlan({ ...legacy, platformScope: "all" });
+		expect(sealedAll.platformScope).toBe("all");
+		expect(ciReleaseTargets(sealedAll)).toEqual(CI_RELEASE_TARGETS);
+	});
+
+	test("Windows plans freeze exactly the three Windows targets", async () => {
+		const plan = await createCiReleasePlan({ ...options(fixture()), platformScope: "windows" });
+		expect(plan.platformScope).toBe("windows");
+		expect(ciReleaseTargets(plan).map(({ target }) => target)).toEqual([
+			"windows-x64",
+			"windows-x64-baseline",
+			"windows-arm64",
+		]);
+		expect(validateCiReleasePlan(JSON.parse(JSON.stringify(plan)))).toEqual(plan);
+	});
+
+	test("invalid scopes fail creation and revalidation before any API call", async () => {
+		const legacy = await createCiReleasePlan(options(fixture()));
+		for (const invalid of ["", "linux", "Windows", null, false, [], {}]) {
+			const state = fixture();
+			const platformScope = invalid as CiReleasePlatformScope;
+			await expect(createCiReleasePlan({ ...options(state), platformScope })).rejects.toThrow();
+			expect(() => validateCiReleasePlan({ ...legacy, platformScope })).toThrow();
+			await expect(
+				revalidateCiReleasePlan({ ...legacy, platformScope }, options(state)),
+			).rejects.toThrow();
+			expect(state.calls).toHaveLength(0);
+		}
+	});
+
+	test("revalidation preserves absent and explicit sealed scopes across environment changes", async () => {
+		const state = fixture();
+		const legacy = await createCiReleasePlan(options(state));
+		for (const platformScope of [undefined, "all", "windows"] as const) {
+			const original = platformScope === undefined ? legacy : { ...legacy, platformScope };
+			const raw = JSON.stringify(original);
+			const revalidated = await revalidateCiReleasePlan(original, {
+				...options(state),
+				env: {
+					...env,
+					NF_RELEASE_PLATFORM_SCOPE: platformScope === "windows" ? "all" : "windows",
+				},
+			});
+			expect(revalidated.platformScope).toBe(platformScope);
+			expect(JSON.stringify(original)).toBe(raw);
+			expect(JSON.stringify(revalidated)).toBe(JSON.stringify(validateCiReleasePlan(original)));
+			expect(Object.hasOwn(revalidated, "platformScope")).toBe(platformScope !== undefined);
+		}
+	});
+
+	test("Windows plans accept Windows baselines and reject every other platform", async () => {
+		const legacy = await createCiReleasePlan(options(fixture()));
+		for (const target of CI_RELEASE_TARGETS) {
+			const name = `narrafork-1.1.0-${target.suffix}`;
+			const baseline = {
+				releaseId: 100,
+				version: "1.1.0",
+				platform: target.platform,
+				binaryAsset: { id: 101, name, size: 128 },
+				metadataAsset: { id: 102, name: `${name}.metadata.json`, size: 512 },
+				metadataSha256: "d".repeat(64),
+				metadata: {
+					name,
+					platform: target.platform,
+					target: `bun-${target.target}`,
+					version: "1.1.0",
+					commit,
+					buildDate: "2026-10-01T00:00:00.000Z",
+					size: 128,
+					sha256: "e".repeat(64),
+					sha512: Buffer.alloc(64, 1).toString("base64"),
+				},
+			};
+			const input = { ...legacy, baselines: [baseline] };
+			expect(() => validateCiReleasePlan(input)).not.toThrow();
+			const validateWindows = () => validateCiReleasePlan({ ...input, platformScope: "windows" });
+			if (target.target.startsWith("windows-")) {
+				expect(validateWindows().baselines).toEqual([baseline]);
+			} else {
+				expect(validateWindows).toThrow("Invalid release baseline identity");
+			}
+		}
+	});
+});
 
 describe("frozen remote frontend declaration", () => {
 	test("reads target commit rather than control commit and preserves historical absence", async () => {
@@ -874,6 +972,27 @@ describe("original build provenance plan contract", () => {
 			workflowCommit,
 			buildSource: source,
 		});
+		const fullPlatforms = CI_RELEASE_TARGETS.map(({ target }, index) => ({
+			target,
+			artifact: { ...source.platforms[0].artifact, id: 901 + index },
+		}));
+		for (const platformScope of [undefined, "all"] as const)
+			for (const platforms of [source.platforms, fullPlatforms])
+				expect(() =>
+					validateCiReleasePlan({ ...base, platformScope, buildSource: { ...source, platforms } }),
+				).not.toThrow();
+		for (const platforms of [
+			source.platforms,
+			fullPlatforms,
+			fullPlatforms.filter(({ target }) => target.startsWith("windows-")),
+		])
+			expect(() =>
+				validateCiReleasePlan({
+					...base,
+					platformScope: "windows",
+					buildSource: { ...source, platforms },
+				}),
+			).toThrow("Windows publication scope does not support original build provenance");
 		for (const size of [1024 ** 3 + 1, MAX_RELEASE_BINARY_BYTES, CI_PLATFORM_ARTIFACT_LIMIT])
 			expect(() =>
 				validateCiReleasePlan({

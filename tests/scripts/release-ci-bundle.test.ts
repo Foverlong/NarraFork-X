@@ -24,6 +24,7 @@ import {
 	type CiReleaseManifest,
 	type CiReleasePlan,
 	type CiReleaseSmokeResult,
+	ciReleaseTargets,
 } from "../../scripts/lib/ci-release-types";
 import { createHelperDistributionDependencies } from "../../shared/helper-distribution";
 
@@ -135,11 +136,12 @@ function expectPairedPhases(records: PhaseRecord[]) {
 	}
 }
 
-async function fixture(declareHelpers = false) {
+async function fixture(declareHelpers = false, platformScope?: CiReleasePlan["platformScope"]) {
 	const root = await mkdtemp(join(tmpdir(), "nf-ci-bundle-test-"));
 	roots.push(root);
 	const plan: CiReleasePlan = {
 		schemaVersion: 1,
+		...(platformScope === undefined ? {} : { platformScope }),
 		repository: "NarraFork/NarraFork",
 		tag: "v2.0.0",
 		version: "2.0.0",
@@ -155,7 +157,7 @@ async function fixture(declareHelpers = false) {
 	const platformsDir = join(root, "platforms");
 	const smokeDir = join(root, "smoke");
 	const bundleDir = join(root, "bundle");
-	for (const target of CI_RELEASE_TARGETS) {
+	for (const target of ciReleaseTargets(plan)) {
 		const directory = join(platformsDir, target.target);
 		const smokeDirectory = join(smokeDir, target.target);
 		await mkdir(directory, { recursive: true });
@@ -202,12 +204,17 @@ async function fixture(declareHelpers = false) {
 			? { targetHelperDistribution: createHelperDistributionDependencies("0.9.1") }
 			: {}),
 	};
-	return { root, options, plan, name: `narrafork-${plan.version}-linux-x64` };
+	return {
+		root,
+		options,
+		plan,
+		name: `narrafork-${plan.version}-${ciReleaseTargets(plan)[0].suffix}`,
+	};
 }
 
 async function fixtureSnapshot(f: Awaited<ReturnType<typeof fixture>>) {
 	return Promise.all(
-		CI_RELEASE_TARGETS.map(async (target) => {
+		ciReleaseTargets(f.plan).map(async (target) => {
 			const name = `narrafork-${f.plan.version}-${target.suffix}`;
 			const directory = join(f.options.platformsDir, target.target);
 			return {
@@ -219,13 +226,16 @@ async function fixtureSnapshot(f: Awaited<ReturnType<typeof fixture>>) {
 	);
 }
 
-async function baseline(f: Awaited<ReturnType<typeof fixture>>) {
-	const bytes = Buffer.from("old-linux-x64-binary-content\n".repeat(1024));
-	const name = "narrafork-1.0.0-linux-x64";
+async function baseline(
+	f: Awaited<ReturnType<typeof fixture>>,
+	target: (typeof CI_RELEASE_TARGETS)[number] = CI_RELEASE_TARGETS[0],
+) {
+	const bytes = Buffer.from(`old-${target.platform}-binary-content\n`.repeat(1024));
+	const name = `narrafork-1.0.0-${target.suffix}`;
 	const metadata = computeBinaryMetadataFromBuffer(name, bytes, {
 		version: "1.0.0",
-		platformId: "linux-x64",
-		target: "bun-linux-x64",
+		platformId: target.platform,
+		target: `bun-${target.target}`,
 		commit: "c".repeat(40),
 		buildDate: "2026-10-01T00:00:00.000Z",
 	});
@@ -233,7 +243,7 @@ async function baseline(f: Awaited<ReturnType<typeof fixture>>) {
 	const base: CiReleaseBaseline = {
 		releaseId: 1,
 		version: "1.0.0",
-		platform: "linux-x64",
+		platform: target.platform,
 		binaryAsset: { id: 2, name, size: bytes.length },
 		metadataAsset: { id: 3, name: `${name}.metadata.json`, size: Buffer.byteLength(sidecar) },
 		metadataSha256: createHash("sha256").update(sidecar).digest("hex"),
@@ -401,6 +411,149 @@ describe("remote frontend bundle contract", () => {
 		await writeFile(join(f.options.bundleDir, "dist", remote.names.archive), "broken");
 		await refreshFileRecord(f, remote.names.archive);
 		await expect(verifyReleaseBundle(f.options.bundleDir, f.plan)).rejects.toThrow();
+	});
+});
+
+describe("immutable Windows CI bundle", () => {
+	test("seals exactly three Windows binaries and preserves metadata and helper declarations", async () => {
+		const f = await fixture(true, "windows");
+		const before = await fixtureSnapshot(f);
+		const manifest = await assembleReleaseBundle(f.options);
+		expect(manifest.files).toHaveLength(8);
+		expect(manifest.smoke.map(({ target }) => target)).toEqual([
+			"windows-x64",
+			"windows-x64-baseline",
+			"windows-arm64",
+		]);
+		expect(manifest.plan.platformScope).toBe("windows");
+		expect(manifest.helperDistribution).toEqual(createHelperDistributionDependencies("0.9.1"));
+		expect(await fixtureSnapshot(f)).toEqual(before);
+		for (const { target, suffix } of ciReleaseTargets(f.plan)) {
+			const name = `narrafork-${f.plan.version}-${suffix}`;
+			for (const file of [name, `${name}.metadata.json`])
+				expect(await readFile(join(f.options.bundleDir, "dist", file))).toEqual(
+					await readFile(join(f.options.platformsDir, target, file)),
+				);
+		}
+		const sealed = await readFile(join(f.options.bundleDir, "manifest.json"));
+		expect(await verifyReleaseBundle(f.options.bundleDir, f.plan)).toEqual(manifest);
+		expect(await verifyReleaseBundle(f.options.bundleDir)).toEqual(manifest);
+		expect(await readFile(join(f.options.bundleDir, "manifest.json"))).toEqual(sealed);
+		expect(
+			phaseRecords()
+				.filter((record) => record.targetCount !== undefined)
+				.every((record) => record.targetCount === 3),
+		).toBe(true);
+	});
+
+	test("Windows main binaries retain the declared remote frontend pair", async () => {
+		const f = await fixture(false, "windows");
+		f.plan.remoteFrontend = REMOTE_FRONTEND_CAPABILITY;
+		const remote = await remoteReleaseFixture(f.root, f.plan);
+		const manifest = await assembleReleaseBundle({
+			...f.options,
+			remoteFrontendDir: remote.directory,
+		});
+		expect(manifest.files).toHaveLength(10);
+		expect(manifest.smoke).toHaveLength(3);
+		expect(manifest.plan.remoteFrontend).toEqual(REMOTE_FRONTEND_CAPABILITY);
+		for (const name of Object.values(remote.names))
+			expect(await readFile(join(f.options.bundleDir, "dist", name))).toEqual(
+				await readFile(join(remote.directory, name)),
+			);
+	});
+
+	for (const directory of ["platformsDir", "smokeDir"] as const)
+		test(`rejects missing Windows inputs in ${directory}`, async () => {
+			const f = await fixture(false, "windows");
+			await rm(join(f.options[directory], "windows-arm64"), { recursive: true });
+			await expect(assembleReleaseBundle(f.options)).rejects.toThrow(
+				directory === "platformsDir" ? "build platforms" : "smoke platforms",
+			);
+		});
+
+	test("rejects extra Linux build inputs and out-of-scope patch baselines", async () => {
+		const extra = await fixture(false, "windows");
+		await mkdir(join(extra.options.platformsDir, "linux-x64"));
+		await expect(assembleReleaseBundle(extra.options)).rejects.toThrow("build platforms");
+		const outOfScope = await fixture(false, "windows");
+		const base = await baseline(outOfScope);
+		await expect(assembleReleaseBundle(outOfScope.options)).rejects.toThrow(/baseline/i);
+		expect(base.downloaded).toEqual([]);
+	});
+
+	test("generates and verifies a patch only for an in-scope Windows baseline", async () => {
+		const f = await fixture(false, "windows");
+		const base = await baseline(f, ciReleaseTargets(f.plan)[0]);
+		const manifest = await assembleReleaseBundle(f.options);
+		expect(base.downloaded).toEqual([3, 2]);
+		expect(manifest.files).toHaveLength(10);
+		expect(manifest.files.filter(({ name }) => name.includes(".from-"))).toHaveLength(2);
+		expect(await verifyReleaseBundle(f.options.bundleDir, f.plan)).toEqual(manifest);
+	});
+
+	for (const mode of ["missing smoke", "duplicate smoke", "duplicate file", "Linux file"] as const)
+		test(`rejects ${mode} in an otherwise sealed Windows bundle`, async () => {
+			const f = await fixture(false, "windows");
+			await assembleReleaseBundle(f.options);
+			const extraName = `narrafork-${f.plan.version}-linux-x64`;
+			if (mode === "Linux file")
+				await writeFile(join(f.options.bundleDir, "dist", extraName), "extra Linux binary");
+			const extraIdentity =
+				mode === "Linux file"
+					? await hashReleaseFile(join(f.options.bundleDir, "dist", extraName))
+					: undefined;
+			await changeManifest(f, (manifest) => {
+				if (mode === "missing smoke") manifest.smoke.pop();
+				if (mode === "duplicate smoke") manifest.smoke[1] = manifest.smoke[0];
+				if (mode === "duplicate file") manifest.files.push(manifest.files[0]);
+				if (extraIdentity) manifest.files.push({ name: extraName, ...extraIdentity });
+			});
+			await expect(verifyReleaseBundle(f.options.bundleDir, f.plan)).rejects.toThrow(
+				mode === "Linux file"
+					? "allowed release assets"
+					: mode === "duplicate file"
+						? "Duplicate manifest"
+						: mode === "duplicate smoke"
+							? "smoke platforms"
+							: "smoke",
+			);
+		});
+
+	test("binds the expected scope and rejects scope edits even without an expected plan", async () => {
+		const f = await fixture(false, "windows");
+		await assembleReleaseBundle(f.options);
+		for (const platformScope of [undefined, "all"] as const)
+			await expect(
+				verifyReleaseBundle(f.options.bundleDir, { ...f.plan, platformScope }),
+			).rejects.toThrow("platformScope");
+		for (const platformScope of [undefined, "all", "linux"] as const) {
+			await changeManifest(f, (manifest) => Object.assign(manifest.plan, { platformScope }));
+			await expect(verifyReleaseBundle(f.options.bundleDir)).rejects.toThrow(
+				platformScope === "linux" ? "platformScope" : "smoke platforms",
+			);
+		}
+		const legacy = await fixture();
+		await assembleReleaseBundle(legacy.options);
+		await changeManifest(legacy, (manifest) => {
+			manifest.plan.platformScope = "windows";
+		});
+		await expect(verifyReleaseBundle(legacy.options.bundleDir, legacy.plan)).rejects.toThrow(
+			"platformScope",
+		);
+		await expect(verifyReleaseBundle(legacy.options.bundleDir)).rejects.toThrow("smoke platforms");
+	});
+
+	test("omitted and explicit all scopes retain the legacy eight-platform contract", async () => {
+		const f = await fixture();
+		await assembleReleaseBundle(f.options);
+		expect(
+			(await verifyReleaseBundle(f.options.bundleDir, { ...f.plan, platformScope: "all" })).smoke,
+		).toHaveLength(8);
+		await changeManifest(f, (manifest) => {
+			manifest.plan.platformScope = "all";
+		});
+		expect((await verifyReleaseBundle(f.options.bundleDir, f.plan)).files).toHaveLength(18);
 	});
 });
 
@@ -887,6 +1040,17 @@ describe("re-verified release bundle provenance", () => {
 			})),
 		};
 	}
+	for (const allPlatforms of [true, false])
+		test(`rejects Windows buildSource with ${allPlatforms ? "eight" : "three"} original platforms`, async () => {
+			const f = await fixture(false, "windows");
+			const source = buildSource();
+			if (!allPlatforms)
+				source.platforms = source.platforms.filter(({ target }) => target.startsWith("windows-"));
+			f.plan.buildSource = source;
+			await expect(assembleReleaseBundle(f.options)).rejects.toThrow(/Windows.*scope/);
+			await expect(readdir(f.options.bundleDir)).rejects.toThrow();
+		});
+
 	test("refuses to assemble a single-platform diagnostic even when eight old result files exist", async () => {
 		const f = await fixture();
 		f.plan.buildSource = buildSource(true);

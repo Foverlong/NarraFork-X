@@ -22,6 +22,8 @@ import {
 	CI_RELEASE_TARGETS,
 	CI_RELEASE_WORKFLOW,
 	type CiReleasePlan,
+	type CiReleasePlatformScope,
+	ciReleaseTargets,
 } from "./ci-release-types";
 import {
 	collectComponentReleaseEvidence,
@@ -43,6 +45,7 @@ const sha = z
 	.regex(/^[a-f0-9]{40}$/);
 const id = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const version = z.string().refine(isValidReleaseVersion);
+const platformScopeSchema = z.enum(["all", "windows"]);
 const filename = z
 	.string()
 	.max(200)
@@ -118,6 +121,7 @@ const componentEvidenceSchema = z
 const planSchema = z
 	.object({
 		schemaVersion: z.literal(1),
+		platformScope: platformScopeSchema.optional(),
 		repository: z.string().refine(isValidGitHubRepository),
 		defaultBranch: z.string().refine(isValidDefaultBranch).optional(),
 		tag: z.string(),
@@ -283,6 +287,8 @@ export function validateCiReleasePlan(value: unknown): CiReleasePlan {
 			throw new Error("Invalid component evidence version/tag identity");
 	}
 	if (plan.buildSource) {
+		if (plan.platformScope === "windows")
+			throw new Error("Windows publication scope does not support original build provenance");
 		const source = plan.buildSource;
 		const targets = new Set(source.platforms.map(({ target }) => target));
 		const artifactIds = new Set(source.platforms.map(({ artifact }) => artifact.id));
@@ -304,12 +310,13 @@ export function validateCiReleasePlan(value: unknown): CiReleasePlan {
 		)
 			throw new Error("Invalid original build provenance or target set");
 	}
+	const selectedTargets = ciReleaseTargets(plan);
 	const seen = new Set<string>();
 	const count = new Map<string, number>();
 	for (const base of plan.baselines) {
 		if (base.metadata.helperDistribution !== undefined)
 			parseHelperDistributionDependencies(base.metadata.helperDistribution);
-		const target = CI_RELEASE_TARGETS.find((item) => item.platform === base.platform);
+		const target = selectedTargets.find((item) => item.platform === base.platform);
 		const key = `${base.platform}/${base.version}`;
 		if (
 			!target ||
@@ -601,6 +608,7 @@ export interface CreateCiReleasePlanOptions {
 	root: string;
 	tag: string;
 	publish: boolean;
+	platformScope?: CiReleasePlatformScope;
 	/** Read-only preparation or repair of the index for an already published release. */
 	indexOnly?: boolean;
 	signal?: AbortSignal;
@@ -615,6 +623,7 @@ export async function createCiReleasePlan(
 	options: CreateCiReleasePlanOptions,
 ): Promise<CiReleasePlan> {
 	const releaseVersion = validateCiReleaseTag(options.tag);
+	const platformScope = platformScopeSchema.optional().parse(options.platformScope);
 	const env = options.env ?? process.env;
 	const run = options.run ?? ciGhRunner(env);
 	const dispatch = await resolveCiDispatch(run, env);
@@ -666,6 +675,7 @@ export async function createCiReleasePlan(
 	}
 	const plan = validateCiReleasePlan({
 		schemaVersion: 1,
+		...(platformScope === "windows" ? { platformScope } : {}),
 		tag: options.tag,
 		version: releaseVersion,
 		commit,

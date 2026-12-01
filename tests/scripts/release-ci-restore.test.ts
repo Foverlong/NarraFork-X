@@ -21,6 +21,7 @@ import {
 import {
 	REQUIRED_RELEASE_REVERIFY_JOBS,
 	REQUIRED_RELEASE_SOURCE_JOBS,
+	requiredReleaseSourceJobs,
 	restoreCiReleaseBundle,
 } from "../../scripts/lib/ci-release-restore";
 import {
@@ -30,6 +31,7 @@ import {
 	CI_RELEASE_WORKFLOW,
 	type CiReleaseManifest,
 	type CiReleasePlan,
+	ciReleaseTargets,
 } from "../../scripts/lib/ci-release-types";
 
 import { createHelperDistributionDependencies } from "../../shared/helper-distribution";
@@ -87,7 +89,7 @@ function fixture(releasePlan: CiReleasePlan = plan, declareHelpers = false) {
 	mkdirSync(join(bundle, "dist"));
 	const entries = new Map<string, Buffer>();
 	const smoke: CiReleaseManifest["smoke"] = [];
-	const metadata = CI_RELEASE_TARGETS.map((target) => {
+	const metadata = ciReleaseTargets(releasePlan).map((target) => {
 		const name = `narrafork-${releasePlan.version}-${target.suffix}`;
 		const bytes = Buffer.from(`binary:${target.target}`);
 		const meta = computeBinaryMetadataFromBuffer(name, bytes, {
@@ -173,7 +175,7 @@ function fixture(releasePlan: CiReleasePlan = plan, declareHelpers = false) {
 			repository: { ...repository },
 			head_repository: { ...repository },
 		},
-		jobs: REQUIRED_RELEASE_SOURCE_JOBS.map((name, index) => ({
+		jobs: requiredReleaseSourceJobs(releasePlan).map((name, index) => ({
 			id: index + 1,
 			run_id: 101,
 			run_attempt: 2,
@@ -306,8 +308,11 @@ function options(state: ReturnType<typeof fixture>) {
 }
 
 describe("remote pair retained in source_run_id bundle", () => {
-	test("restores both remote assets verbatim with the original full bundle and unchanged binary sums", async () => {
-		const declared = { ...plan, remoteFrontend: REMOTE_FRONTEND_CAPABILITY };
+	test.each([
+		undefined,
+		"windows",
+	] as const)("restores both remote assets verbatim with unchanged binary sums (scope=%s)", async (platformScope) => {
+		const declared = { ...plan, platformScope, remoteFrontend: REMOTE_FRONTEND_CAPABILITY };
 		const state = fixture(declared);
 		const sums = readFileSync(join(state.bundle, "dist", `narrafork-${plan.version}-SHA256SUMS`));
 		const remote = await remoteReleaseFixture(state.root, declared, join(state.bundle, "dist"));
@@ -331,6 +336,184 @@ describe("remote pair retained in source_run_id bundle", () => {
 			readFileSync(join(restored.destination, "dist", `narrafork-${plan.version}-SHA256SUMS`)),
 		).toEqual(sums);
 	});
+});
+
+describe("Windows release bundle restoration", () => {
+	const windowsPlan: CiReleasePlan = { ...plan, platformScope: "windows" };
+	const windowsJobs = [
+		"Verify release source / Static checks",
+		"Verify release source / Build and typecheck",
+		"Verify release source / Tests (1/4)",
+		"Verify release source / Tests (2/4)",
+		"Verify release source / Tests (3/4)",
+		"Verify release source / Tests (4/4)",
+		"Verify release source / CI Gate",
+		"Build (windows-x64)",
+		"Build (windows-x64-baseline)",
+		"Build (windows-arm64)",
+		"Smoke (windows-x64)",
+		"Smoke (windows-x64-baseline)",
+		"Smoke (windows-arm64)",
+		"Assemble release bundle",
+	];
+
+	test("source job requirements bind scope and retain every source CI gate", () => {
+		expect(requiredReleaseSourceJobs(windowsPlan)).toEqual(windowsJobs);
+		expect(requiredReleaseSourceJobs(plan)).toEqual(REQUIRED_RELEASE_SOURCE_JOBS);
+		expect(requiredReleaseSourceJobs({ platformScope: "all" })).toEqual(
+			REQUIRED_RELEASE_SOURCE_JOBS,
+		);
+		expect(REQUIRED_RELEASE_SOURCE_JOBS).toHaveLength(24);
+	});
+
+	test("restores all three Windows binaries byte-for-byte using only the historical plan", async () => {
+		const state = fixture(windowsPlan, true);
+		const originalManifest = readFileSync(join(state.bundle, "manifest.json"));
+		const restored = await restoreCiReleaseBundle(options(state));
+		expect(restored.plan).toEqual(windowsPlan);
+		expect(state.jobs.map(({ name }) => name)).toEqual(windowsJobs);
+		expect(state.manifest.files).toHaveLength(8);
+		expect(state.manifest.smoke).toHaveLength(3);
+		expect(readFileSync(join(restored.destination, "manifest.json"))).toEqual(originalManifest);
+		for (const { name } of state.manifest.files)
+			expect(readFileSync(join(restored.destination, "dist", name))).toEqual(
+				readFileSync(join(state.bundle, "dist", name)),
+			);
+	});
+
+	for (const name of windowsJobs)
+		for (const mode of ["missing", "failure"] as const)
+			test(`rejects Windows ${mode} source job: ${name}`, async () => {
+				const state = fixture(windowsPlan);
+				const job = state.jobs.find((job) => job.name === name);
+				if (!job) throw new Error("Missing fixture job");
+				if (mode === "missing") state.jobs = state.jobs.filter((job) => job.name !== name);
+				else job.conclusion = "failure";
+				await expect(restoreCiReleaseBundle(options(state))).rejects.toThrow("Source job");
+				expect(state.downloads).toBe(1);
+				expect(existsSync(options(state).destination)).toBe(false);
+				expect(readdirSync(state.root).filter((name) => name.includes("restore-"))).toEqual([]);
+			});
+
+	for (const mode of ["duplicate", "attempt", "prefix", "running"] as const)
+		test(`rejects Windows ${mode} source job evidence`, async () => {
+			const state = fixture(windowsPlan);
+			const job = state.jobs.find((job) => job.name === "Smoke (windows-arm64)");
+			if (!job) throw new Error("Missing fixture job");
+			if (mode === "duplicate") state.jobs.push({ ...job, id: 100 });
+			if (mode === "attempt") job.run_attempt = 1;
+			if (mode === "prefix") job.name = `Untrusted / ${job.name}`;
+			if (mode === "running") job.status = "in_progress";
+			await expect(restoreCiReleaseBundle(options(state))).rejects.toThrow("Source job");
+			expect(state.downloads).toBe(mode === "attempt" ? 0 : 1);
+		});
+
+	for (const mode of [
+		"artifact attempt",
+		"artifact run",
+		"artifact digest",
+		"manifest attempt",
+		"manifest run",
+		"manifest control",
+		"manifest tag",
+	] as const)
+		test(`rejects Windows ${mode} mismatch`, async () => {
+			const state = fixture(windowsPlan);
+			if (mode === "artifact attempt") state.artifact.name = "release-bundle-101-1";
+			if (mode === "artifact run") state.artifact.workflow_run.id = 999;
+			if (mode === "artifact digest") state.artifact.digest = `sha256:${"f".repeat(64)}`;
+			if (mode.startsWith("manifest")) {
+				if (mode === "manifest attempt") state.manifest.plan.runAttempt = 1;
+				if (mode === "manifest run") state.manifest.plan.runId = 999;
+				if (mode === "manifest control") state.manifest.plan.workflowCommit = commit;
+				if (mode === "manifest tag")
+					Object.assign(state.manifest.plan, {
+						tag: "v1.3.0",
+						version: "1.3.0",
+						changelog: { ...plan.changelog, version: "1.3.0" },
+					});
+				state.repack();
+			}
+			await expect(restoreCiReleaseBundle(options(state))).rejects.toThrow(
+				mode.startsWith("manifest")
+					? "source run provenance"
+					: mode === "artifact digest"
+						? "digest"
+						: mode === "artifact attempt"
+							? "Exact source bundle artifact"
+							: "Artifact API provenance",
+			);
+			expect(existsSync(options(state).destination)).toBe(false);
+		});
+
+	for (const mode of ["missing smoke", "duplicate smoke", "duplicate file", "Linux file"] as const)
+		test(`rejects Windows ${mode} despite valid ZIP digest and successful jobs`, async () => {
+			const state = fixture(windowsPlan);
+			if (mode === "missing smoke") state.manifest.smoke.pop();
+			if (mode === "duplicate smoke") state.manifest.smoke[1] = state.manifest.smoke[0];
+			if (mode === "duplicate file") state.manifest.files.push(state.manifest.files[0]);
+			if (mode === "Linux file") {
+				const name = `narrafork-${plan.version}-linux-x64`;
+				const bytes = Buffer.from("unexpected Linux binary");
+				writeFileSync(join(state.bundle, "dist", name), bytes);
+				state.manifest.files.push({
+					name,
+					size: bytes.length,
+					sha256: createHash("sha256").update(bytes).digest("hex"),
+					sha512: createHash("sha512").update(bytes).digest("base64"),
+				});
+			}
+			state.repack();
+			await expect(restoreCiReleaseBundle(options(state))).rejects.toThrow(
+				mode === "Linux file"
+					? /allowed release assets/
+					: mode === "duplicate file"
+						? /Duplicate manifest/
+						: /smoke/,
+			);
+			expect(existsSync(options(state).destination)).toBe(false);
+		});
+
+	test("rejects changed or missing scope instead of deriving a smaller scope from available jobs", async () => {
+		for (const platformScope of [undefined, "all", "linux"] as const) {
+			const state = fixture(windowsPlan);
+			Object.assign(state.manifest.plan, { platformScope });
+			state.repack();
+			await expect(restoreCiReleaseBundle(options(state))).rejects.toThrow(
+				platformScope === "linux" ? "platformScope" : "Source job",
+			);
+		}
+		const legacy = fixture();
+		legacy.manifest.plan.platformScope = "windows";
+		legacy.repack();
+		await expect(restoreCiReleaseBundle(options(legacy))).rejects.toThrow("smoke platforms");
+	});
+
+	test("explicit all preserves the historical eight-platform restore contract", async () => {
+		const state = fixture({ ...plan, platformScope: "all" });
+		const restored = await restoreCiReleaseBundle(options(state));
+		expect(restored.plan.platformScope).toBe("all");
+		expect(state.manifest.files).toHaveLength(18);
+		expect(state.manifest.smoke).toHaveLength(8);
+	});
+
+	for (const scope of ["all", "windows"] as const)
+		test(`rejects Windows buildSource with ${scope} original platforms`, async () => {
+			const state = fixture(windowsPlan);
+			state.manifest.plan.buildSource = {
+				runId: 51,
+				runAttempt: 3,
+				workflowCommit: "c".repeat(40),
+				controlArtifact: { id: 800, size: 256, digest: `sha256:${"d".repeat(64)}` },
+				platforms: ciReleaseTargets({ platformScope: scope }).map(({ target }, index) => ({
+					target,
+					artifact: { id: 801 + index, size: 256, digest: `sha256:${"e".repeat(64)}` },
+				})),
+			};
+			state.repack();
+			await expect(restoreCiReleaseBundle(options(state))).rejects.toThrow(/Windows.*scope/);
+			expect(existsSync(options(state).destination)).toBe(false);
+		});
 });
 
 describe("CI immutable release bundle restoration", () => {
@@ -479,7 +662,8 @@ describe("CI immutable release bundle restoration", () => {
 			if (!job) throw new Error("bad fixture");
 			job.conclusion = "skipped";
 			await expect(restoreCiReleaseBundle(options(state))).rejects.toThrow("Source job");
-			expect(state.downloads).toBe(0);
+			expect(state.downloads).toBe(1);
+			expect(existsSync(options(state).destination)).toBe(false);
 		});
 	}
 	test("rejects missing, duplicated, wrong-attempt and forged-prefix jobs", async () => {
@@ -751,7 +935,8 @@ describe("publication proof for re-verified original builds", () => {
 			if (!job) throw new Error("Missing fixture job");
 			job.conclusion = "skipped";
 			await expect(restoreCiReleaseBundle(f.options)).rejects.toThrow("Source job");
-			expect(f.state.downloads).toBe(0);
+			expect(f.state.downloads).toBe(1);
+			expect(existsSync(f.options.destination)).toBe(false);
 		});
 
 	test("requires original successful source tests even though every re-verification job succeeded", async () => {

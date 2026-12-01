@@ -8,7 +8,12 @@ import { MAX_RELEASE_BINARY_BYTES, RELEASE_SHA512_RE } from "../../shared/releas
 import { compareReleaseVersions, isValidReleaseVersion } from "../../shared/release-version";
 import type { BinaryMetadata } from "./binary-metadata";
 import { CI_METADATA_LIMIT, CI_TEXT_LIMIT, runCiGh } from "./ci-release-io";
-import { CI_RELEASE_TARGETS, type CiReleaseBaseline, type CiReleasePlan } from "./ci-release-types";
+import {
+	CI_RELEASE_TARGETS,
+	type CiReleaseBaseline,
+	type CiReleasePlan,
+	ciReleaseTargets,
+} from "./ci-release-types";
 import { type GhRunner, releaseChannel } from "./github-release";
 import { type GitHubReleaseSummary, listGitHubReleaseSummaries } from "./github-release-summary";
 
@@ -97,6 +102,7 @@ export async function selectGitHubBaselines(
 		plan.channel !== releaseChannel(plan.version)
 	)
 		throw new Error("Invalid baseline release plan");
+	const selectedTargets = ciReleaseTargets(plan);
 	const run = options.run ?? runCiGh;
 	options.signal?.throwIfAborted();
 	const releases = await listGitHubReleaseSummaries(async (args) => {
@@ -135,7 +141,7 @@ export async function selectGitHubBaselines(
 		options.signal?.throwIfAborted();
 		const version = release.tagName.slice(1);
 		const isStable = releaseChannel(version) === "stable" && !release.prerelease;
-		const needed = CI_RELEASE_TARGETS.filter(
+		const needed = selectedTargets.filter(
 			({ platform }) =>
 				!nearest.has(platform) || (plan.channel === "stable" && isStable && !stable.has(platform)),
 		);
@@ -201,8 +207,8 @@ export async function selectGitHubBaselines(
 			if (isStable) stable.add(target.platform);
 		}
 		if (
-			nearest.size === CI_RELEASE_TARGETS.length &&
-			(plan.channel !== "stable" || stable.size === CI_RELEASE_TARGETS.length)
+			nearest.size === selectedTargets.length &&
+			(plan.channel !== "stable" || stable.size === selectedTargets.length)
 		)
 			break;
 	}

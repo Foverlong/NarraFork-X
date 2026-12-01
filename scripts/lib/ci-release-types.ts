@@ -65,6 +65,16 @@ export const CI_RELEASE_TARGETS = [
 	},
 ] as const;
 export type CiReleaseTarget = (typeof CI_RELEASE_TARGETS)[number]["target"];
+export type CiReleasePlatformScope = "all" | "windows";
+
+/** A missing scope is the historical complete eight-platform publication contract. */
+export function ciReleaseTargets(plan: { platformScope?: CiReleasePlatformScope }) {
+	if (plan.platformScope !== undefined && !["all", "windows"].includes(plan.platformScope))
+		throw new Error("Invalid release platform scope");
+	return plan.platformScope === "windows"
+		? CI_RELEASE_TARGETS.filter(({ target }) => target.startsWith("windows-"))
+		: CI_RELEASE_TARGETS;
+}
 
 export interface CiReleaseChangelog {
 	version: string;
@@ -108,6 +118,8 @@ export interface CiReleaseComponentEvidence {
 }
 export interface CiReleasePlan {
 	schemaVersion: 1;
+	/** Explicit publication scope; absent means all historical targets. */
+	platformScope?: CiReleasePlatformScope;
 	repository: string;
 	/** Absent only in legacy main-branch bundles. */
 	defaultBranch?: string;

@@ -8,6 +8,8 @@ import {
 	CI_RELEASE_BUN,
 	CI_RELEASE_TARGETS,
 	type CiReleasePlan,
+	type CiReleasePlatformScope,
+	ciReleaseTargets,
 } from "../../scripts/lib/ci-release-types";
 import type { GhRunner } from "../../scripts/lib/github-release";
 import {
@@ -195,6 +197,91 @@ describe("CI GitHub baseline selection", () => {
 		expect(await selectGitHubBaselines(plan("1.9.1"), { run: f.run })).toHaveLength(8);
 		expect(await selectGitHubBaselines(plan(), { run: f.run })).toHaveLength(8);
 	});
+	test("explicit all retains the default eight-platform baseline selection", async () => {
+		const f = fixture();
+		f.release("1.9.0");
+		const selected = await selectGitHubBaselines(plan(), { run: f.run });
+		expect(selected).toHaveLength(8);
+		expect(
+			await selectGitHubBaselines({ ...plan(), platformScope: "all" }, { run: f.run }),
+		).toEqual(selected);
+	});
+
+	test("Windows selection downloads only Windows metadata and stops once all three are covered", async () => {
+		const f = fixture();
+		f.release("1.8.0");
+		const latest = f.release("1.9.0");
+		for (const asset of f.assets.get(latest) ?? [])
+			if (asset.name.endsWith(".metadata.json") && !asset.name.includes("-windows-"))
+				f.contents.set(asset.id, "corrupt unselected metadata");
+		const selected = await selectGitHubBaselines(
+			{ ...plan(), platformScope: "windows" },
+			{ run: f.run },
+		);
+		expect(selected.map(({ platform }) => platform)).toEqual([
+			"win-x64",
+			"win-x64-baseline",
+			"win-arm64",
+		]);
+		expect(selected.every(({ releaseId }) => releaseId === latest)).toBe(true);
+		expect(f.calls.filter((args) => /\/releases\/\d+\/assets\?/.test(args[1]))).toEqual([
+			["api", `repos/NarraFork/NarraFork/releases/${latest}/assets?per_page=100&page=1`],
+		]);
+		expect(
+			f.calls.filter((args) => args[1].includes("/releases/assets/")).map((args) => args[1]),
+		).toEqual(
+			selected.map(
+				({ metadataAsset }) => `repos/NarraFork/NarraFork/releases/assets/${metadataAsset.id}`,
+			),
+		);
+		expect(f.calls).toHaveLength(5);
+	});
+
+	test("Windows stable selection retains only nearest and stable baselines per platform", async () => {
+		const f = fixture();
+		f.release("1.8.0");
+		f.release("1.9.0");
+		f.release("1.10.2");
+		const scoped = { ...plan(), platformScope: "windows" as const };
+		const selected = await selectGitHubBaselines(scoped, { run: f.run });
+		expect(selected).toHaveLength(6);
+		for (const { platform } of ciReleaseTargets(scoped))
+			expect(
+				selected.filter((base) => base.platform === platform).map((base) => base.version),
+			).toEqual(["1.10.2", "1.9.0"]);
+		expect(f.calls.filter((args) => args[1].includes("/releases/assets/"))).toHaveLength(6);
+		expect(f.calls.filter((args) => /\/releases\/\d+\/assets\?/.test(args[1]))).toHaveLength(2);
+	});
+
+	test("Windows beta selection finds missing architectures in older releases without unrelated baselines", async () => {
+		const f = fixture();
+		const scoped = { ...plan("1.9.3"), platformScope: "windows" as const };
+		const windows = ciReleaseTargets(scoped);
+		f.release("1.7.0");
+		f.release("1.8.0", windows);
+		f.release("1.9.2", [CI_RELEASE_TARGETS[0], windows[0]]);
+		const selected = await selectGitHubBaselines(scoped, { run: f.run });
+		expect(selected.map(({ platform, version }) => ({ platform, version }))).toEqual([
+			{ platform: "win-x64", version: "1.9.2" },
+			{ platform: "win-x64-baseline", version: "1.8.0" },
+			{ platform: "win-arm64", version: "1.8.0" },
+		]);
+		expect(f.calls.filter((args) => args[1].includes("/releases/assets/"))).toHaveLength(3);
+		expect(f.calls.filter((args) => /\/releases\/\d+\/assets\?/.test(args[1]))).toHaveLength(2);
+	});
+
+	test("invalid platform scopes fail before baseline history or asset requests", async () => {
+		const f = fixture();
+		for (const invalid of ["", "linux", "Windows", null, false, [], {}])
+			await expect(
+				selectGitHubBaselines(
+					{ ...plan(), platformScope: invalid as CiReleasePlatformScope },
+					{ run: f.run },
+				),
+			).rejects.toThrow("Invalid release platform scope");
+		expect(f.calls).toHaveLength(0);
+	});
+
 	test("finds an older matching platform when the latest genuinely lacks it", async () => {
 		const f = fixture();
 		f.release("1.9.2", [CI_RELEASE_TARGETS[0]]);

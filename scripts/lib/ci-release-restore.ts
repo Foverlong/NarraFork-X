@@ -18,7 +18,12 @@ import {
 	validateCiReleasePlan,
 	validateCiReleaseTag,
 } from "./ci-release-plan";
-import { CI_RELEASE_TARGETS, CI_RELEASE_WORKFLOW } from "./ci-release-types";
+import {
+	CI_RELEASE_TARGETS,
+	CI_RELEASE_WORKFLOW,
+	type CiReleasePlan,
+	ciReleaseTargets,
+} from "./ci-release-types";
 import type { GhRunner } from "./github-release";
 
 export const MAX_RELEASE_BUNDLE_BYTES = CI_BUNDLE_LIMIT;
@@ -57,15 +62,25 @@ const artifactSchema = z.object({
 	}),
 });
 
-export const REQUIRED_RELEASE_SOURCE_JOBS = [
+const REQUIRED_RELEASE_SOURCE_CI_JOBS = [
 	"Verify release source / Static checks",
 	"Verify release source / Build and typecheck",
 	...Array.from({ length: 4 }, (_, index) => `Verify release source / Tests (${index + 1}/4)`),
 	"Verify release source / CI Gate",
-	...CI_RELEASE_TARGETS.map(({ target }) => `Build (${target})`),
-	...CI_RELEASE_TARGETS.map(({ target }) => `Smoke (${target})`),
-	"Assemble release bundle",
 ];
+
+export function requiredReleaseSourceJobs(plan: Pick<CiReleasePlan, "platformScope">): string[] {
+	const targets = ciReleaseTargets(plan);
+	return [
+		...REQUIRED_RELEASE_SOURCE_CI_JOBS,
+		...targets.map(({ target }) => `Build (${target})`),
+		...targets.map(({ target }) => `Smoke (${target})`),
+		"Assemble release bundle",
+	];
+}
+
+/** Legacy callers still require the complete eight-platform source evidence. */
+export const REQUIRED_RELEASE_SOURCE_JOBS = requiredReleaseSourceJobs({});
 export const REQUIRED_RELEASE_REVERIFY_JOBS = [
 	"Release preflight",
 	...CI_RELEASE_TARGETS.map(({ target }) => `Restore original platform (${target})`),
@@ -301,10 +316,6 @@ export async function restoreCiReleaseBundle(options: RestoreCiReleaseBundleOpti
 		}
 		jobIds.add(job.id);
 	}
-	const originalBuildJobs = successfulSourceJobs(jobs, REQUIRED_RELEASE_SOURCE_JOBS);
-	const reverifyJobs = successfulSourceJobs(jobs, REQUIRED_RELEASE_REVERIFY_JOBS);
-	if (!originalBuildJobs && !reverifyJobs)
-		throw new Error("Source job missing, duplicate or unsuccessful; no complete release proof");
 	const name = `release-bundle-${sourceRunId}-${source.run_attempt}`;
 	const artifacts = await ciApiList(
 		run,
@@ -396,6 +407,13 @@ export async function restoreCiReleaseBundle(options: RestoreCiReleaseBundleOpti
 		) {
 			throw new Error("Bundle manifest does not match source run provenance");
 		}
+		if (plan.platformScope === "windows" && plan.buildSource)
+			throw new Error("Windows release scope does not support buildSource");
+		// Scope comes only from the digest-verified artifact bound to this exact source attempt.
+		const originalBuildJobs = successfulSourceJobs(jobs, requiredReleaseSourceJobs(plan));
+		const reverifyJobs = successfulSourceJobs(jobs, REQUIRED_RELEASE_REVERIFY_JOBS);
+		if (!originalBuildJobs && !reverifyJobs)
+			throw new Error("Source job missing, duplicate or unsuccessful; no complete release proof");
 		if (
 			plan.remoteFrontend &&
 			plan.buildSource &&

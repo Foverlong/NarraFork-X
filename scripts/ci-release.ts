@@ -31,7 +31,12 @@ import {
 	validateCiReleasePlan,
 } from "./lib/ci-release-plan";
 import { restoreCiReleaseBundle } from "./lib/ci-release-restore";
-import { CI_RELEASE_TARGETS, type CiReleasePlan } from "./lib/ci-release-types";
+import {
+	CI_RELEASE_TARGETS,
+	type CiReleasePlan,
+	type CiReleasePlatformScope,
+	ciReleaseTargets,
+} from "./lib/ci-release-types";
 import { readTargetComponentDependencies } from "./lib/component-release-inputs";
 import { type GhRunner, publishGitHubRelease, runGh } from "./lib/github-release";
 import { selectGitHubBaselines } from "./lib/github-release-baseline";
@@ -53,6 +58,7 @@ const FLAGS: Record<string, readonly string[]> = {
 		"build-run-id",
 		"build-run-attempt",
 		"smoke-target",
+		"platform-scope",
 	],
 	"restore-platform": ["plan", "target", "platform-dir"],
 	"restore-remote-frontend": ["plan", "output"],
@@ -108,15 +114,47 @@ function positiveId(value: string): number {
 export function releaseMatrix(plan: CiReleasePlan) {
 	const selected = plan.buildSource?.platforms.map(({ target }) => target);
 	return {
-		include: CI_RELEASE_TARGETS.filter((entry) => !selected || selected.includes(entry.target)).map(
-			(entry) => ({ ...entry, binary: `narrafork-${plan.version}-${entry.suffix}` }),
-		),
+		include: ciReleaseTargets(plan)
+			.filter((entry) => !selected || selected.includes(entry.target))
+			.map((entry) => ({ ...entry, binary: `narrafork-${plan.version}-${entry.suffix}` })),
 	};
+}
+
+export function releasePlatformScope(value: string | undefined): CiReleasePlatformScope {
+	if (value !== undefined && value !== "all" && value !== "windows")
+		throw new Error("platform-scope must be all or windows");
+	return value ?? "all";
+}
+
+export function assertRestoredPlatformScope(plan: CiReleasePlan, scope: CiReleasePlatformScope) {
+	if ((plan.platformScope ?? "all") !== scope)
+		throw new Error("Requested platform scope differs from the original sealed bundle");
+}
+
+export function assertPublishedPlatformScope(
+	plan: CiReleasePlan,
+	release: Pick<UpdateIndexRelease, "files">,
+) {
+	// Legacy index repairs can describe historical partial publications. An explicit
+	// Windows request, however, must never silently index an eight-platform release.
+	if (plan.platformScope !== "windows") return;
+	const expected = ciReleaseTargets(plan)
+		.map(({ platform }) => platform)
+		.sort();
+	const actual = release.files.map(({ platform }) => platform).sort();
+	if (JSON.stringify(actual) !== JSON.stringify(expected))
+		throw new Error("Published release platforms differ from the requested Windows scope");
 }
 
 /** Validate recovery combinations before performing any network or filesystem operation. */
 export function validateBuildRecoveryArgs(values: Record<string, string>) {
+	const platformScope = releasePlatformScope(values["platform-scope"]);
 	const buildRun = values["build-run-id"];
+	if (
+		platformScope === "windows" &&
+		(buildRun || values["build-run-attempt"] || values["smoke-target"])
+	)
+		throw new Error("Windows scope requires a new build or a sealed Windows source_run_id bundle");
 	const buildAttempt = values["build-run-attempt"];
 	const smokeTarget = values["smoke-target"] || undefined;
 	if (Boolean(buildRun) !== Boolean(buildAttempt))
@@ -220,7 +258,7 @@ async function summary(message: string) {
 		await appendFile(process.env.GITHUB_STEP_SUMMARY, `${message}\n`);
 }
 
-/** Only the exact eight artifacts of this run/attempt may feed an assembled bundle. */
+/** Only the plan's exact platform artifacts of this run/attempt may feed its bundle. */
 export async function normalizeMatrixArtifacts(
 	directory: string,
 	kind: "platform" | "smoke",
@@ -228,7 +266,7 @@ export async function normalizeMatrixArtifacts(
 ) {
 	const entries = await readdir(directory, { withFileTypes: true });
 	const expected = new Map(
-		CI_RELEASE_TARGETS.map(({ target }) => [
+		ciReleaseTargets(plan).map(({ target }) => [
 			`release-${kind}-${target}-${plan.runId}-${plan.runAttempt}`,
 			target,
 		]),
@@ -270,7 +308,9 @@ function githubOptions(plan: CiReleasePlan, distDir: string) {
 		requireBuildRepository: true,
 		componentEvidence: plan.componentEvidence,
 		remoteFrontend: plan.remoteFrontend,
-		platformSuffixes: new Map(CI_RELEASE_TARGETS.map((entry) => [entry.platform, entry.suffix])),
+		platformSuffixes: new Map(
+			ciReleaseTargets(plan).map((entry) => [entry.platform, entry.suffix]),
+		),
 	};
 }
 
@@ -350,6 +390,7 @@ export async function runCiRelease(argv: string[]) {
 					if (!["true", "false"].includes(publish) || !["true", "false"].includes(indexOnly))
 						throw new Error("publish/index-only must be true or false");
 					const recovery = validateBuildRecoveryArgs(values);
+					const platformScope = releasePlatformScope(values["platform-scope"]);
 					const sourceRunId = values["source-run-id"]
 						? positiveId(values["source-run-id"])
 						: undefined;
@@ -375,6 +416,7 @@ export async function runCiRelease(argv: string[]) {
 										signal,
 										run,
 									});
+									assertRestoredPlatformScope(original.plan, platformScope);
 									return {
 										...original.plan,
 										remotePeer: restoreRemotePeerReleasePlan(
@@ -387,6 +429,7 @@ export async function runCiRelease(argv: string[]) {
 									root,
 									tag,
 									publish: publish === "true",
+									platformScope,
 									sourceRunId,
 									indexOnly: indexOnly === "true",
 									signal,
@@ -414,6 +457,7 @@ export async function runCiRelease(argv: string[]) {
 						repository: plan.repository,
 						"default-branch": plan.defaultBranch ?? "main",
 						matrix: JSON.stringify(releaseMatrix(plan)),
+						"platform-scope": plan.platformScope ?? "all",
 						"peer-action":
 							indexOnly === "true" || recovery.smokeTarget
 								? "absent"
@@ -492,7 +536,10 @@ export async function runCiRelease(argv: string[]) {
 				}
 				if (command === "assemble") {
 					const plan = await readPlan(required(values, "plan"));
-					if (plan.buildSource && plan.buildSource.platforms.length !== CI_RELEASE_TARGETS.length)
+					if (
+						plan.buildSource &&
+						plan.buildSource.platforms.length !== ciReleaseTargets(plan).length
+					)
 						throw new Error("Single-platform diagnostics cannot assemble a release bundle");
 					const platformsDir = resolve(required(values, "platforms-dir"));
 					const smokeDir = resolve(required(values, "smoke-dir"));
@@ -531,7 +578,7 @@ export async function runCiRelease(argv: string[]) {
 						plan.repository,
 					);
 					await summary(
-						`Sealed ${manifest.files.length} assets for ${plan.tag}; eight native smoke results and bounded update-index preview verified. No remote writes.`,
+						`Sealed ${manifest.files.length} assets for ${plan.tag}; ${ciReleaseTargets(plan).length} native smoke results (${plan.platformScope ?? "all"}) and bounded update-index preview verified. No remote writes.`,
 					);
 					return;
 				}
@@ -569,6 +616,7 @@ export async function runCiRelease(argv: string[]) {
 							manifest.plan.commit !== plan.commit
 						)
 							throw new Error("Repair bundle target mismatch");
+						assertRestoredPlatformScope(manifest.plan, plan.platformScope ?? "all");
 						const options = githubOptions(manifest.plan, join(destination, "dist"));
 						await publishGitHubRelease({ ...options, requireAlreadyPublished: true, run, signal });
 						buildSource = {
@@ -589,6 +637,7 @@ export async function runCiRelease(argv: string[]) {
 						run,
 						signal: signal,
 					});
+					assertPublishedPlatformScope(plan, prepared.release);
 					if (shouldPublish === "false") {
 						await writeIndexPreview(
 							resolve(values["preview-dir"] ?? ".ci-release/index-preview"),

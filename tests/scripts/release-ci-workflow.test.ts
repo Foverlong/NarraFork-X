@@ -6,11 +6,14 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { runInNewContext } from "node:vm";
 import {
+	assertPublishedPlatformScope,
 	assertReleaseGate,
+	assertRestoredPlatformScope,
 	createCiReleaseGhRunner,
 	normalizeMatrixArtifacts,
 	parseCiReleaseArgs,
 	releaseMatrix,
+	releasePlatformScope,
 	runCiRelease,
 	validateBuildRecoveryArgs,
 } from "../../scripts/ci-release";
@@ -604,6 +607,74 @@ test("matrix normalization refuses missing, foreign-attempt and symlink director
 	}
 });
 
+describe("Windows publication scope", () => {
+	const windows = { ...plan, platformScope: "windows" as const };
+	const targets = ["windows-x64", "windows-x64-baseline", "windows-arm64"];
+	test("the explicit Windows choice builds and natively checks exactly three targets", () => {
+		expect(releaseMatrix(windows).include.map(({ target }) => target)).toEqual(targets);
+		expect(releaseMatrix(plan).include).toHaveLength(8);
+		expect(release.on.workflow_dispatch.inputs?.platform_scope).toMatchObject({
+			type: "choice",
+			default: "all",
+		});
+		const step = release.jobs.preflight.steps?.find(
+			(item) => item.name === "Resolve immutable release plan",
+		);
+		expect(step?.env?.PLATFORM_SCOPE).toBe(expression("inputs.platform_scope"));
+		expect(step?.run).toContain('--platform-scope="$PLATFORM_SCOPE"');
+		expect(releasePlatformScope(undefined)).toBe("all");
+		expect(releasePlatformScope("windows")).toBe("windows");
+		expect(() => releasePlatformScope("linux")).toThrow("platform-scope");
+	});
+	test("Windows cannot relabel original-build diagnostics or override a sealed scope", () => {
+		expect(() =>
+			validateBuildRecoveryArgs({
+				"platform-scope": "windows",
+				"build-run-id": "12",
+				"build-run-attempt": "1",
+			}),
+		).toThrow("Windows scope");
+		expect(() => assertRestoredPlatformScope(plan, "windows")).toThrow("scope");
+		expect(() => assertRestoredPlatformScope(windows, "all")).toThrow("scope");
+		expect(() => assertRestoredPlatformScope(windows, "windows")).not.toThrow();
+		expect(() =>
+			assertRestoredPlatformScope({ ...plan, platformScope: "all" }, "all"),
+		).not.toThrow();
+	});
+	test("Windows index repair cannot silently index another platform set", () => {
+		const files = releaseMatrix(windows).include.map(({ platform }) => ({ platform }));
+		const published = { files } as Parameters<typeof assertPublishedPlatformScope>[1];
+		expect(() => assertPublishedPlatformScope(windows, published)).not.toThrow();
+		for (const invalid of [
+			files.slice(1),
+			[...files, { platform: "linux-x64" }],
+			[files[0], files[0], files[2]],
+		]) {
+			expect(() =>
+				assertPublishedPlatformScope(windows, { files: invalid } as Parameters<
+					typeof assertPublishedPlatformScope
+				>[1]),
+			).toThrow("Windows scope");
+		}
+	});
+	test("Windows artifact normalization requires the exact run and all three platforms", async () => {
+		for (const scenario of ["complete", "missing", "extra", "wrong-attempt"] as const) {
+			const dir = await mkdtemp(join(tmpdir(), "ci-windows-matrix-"));
+			temporary.push(dir);
+			for (const [index, target] of targets.entries()) {
+				if (scenario === "missing" && index === 0) continue;
+				await mkdir(
+					join(dir, `release-platform-${target}-45-${scenario === "wrong-attempt" ? 1 : 2}`),
+				);
+			}
+			if (scenario === "extra") await mkdir(join(dir, "release-platform-linux-x64-45-2"));
+			if (scenario === "complete") {
+				await normalizeMatrixArtifacts(dir, "platform", windows);
+				expect((await readdir(dir)).sort()).toEqual([...targets].sort());
+			} else await expect(normalizeMatrixArtifacts(dir, "platform", windows)).rejects.toThrow();
+		}
+	});
+});
 function originalBuildPlan(single = false): CiReleasePlan {
 	return {
 		...plan,
