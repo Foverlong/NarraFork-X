@@ -18,8 +18,10 @@ export interface TerminalRuntime {
 	readonly pid: number | null;
 	/** Resolves when the child process exits. */
 	readonly exited: Promise<number | null>;
-	/** Optional startup barrier used by remote runtimes before input may be sent. */
+	/** Resolves after startup, including authentication and shell creation for remote runtimes. */
 	readonly ready?: Promise<void>;
+	/** Accepts authentication input or has a ready shell; does not imply authentication succeeded. */
+	readonly inputReady?: Promise<void>;
 }
 
 export interface TerminalSpawnOptions {

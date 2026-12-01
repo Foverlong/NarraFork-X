@@ -6,6 +6,8 @@ anchors:
   - server/services/narrator-prompt.ts
   - server/lib/settings/model-prompts.ts
   - frontend/routes/settings/prompts.tsx
+  - frontend/components/settings/PromptTextImport.tsx
+  - frontend/lib/prompt-file-import.ts
   - server/lib/prompts/
   - server/services/narrator-injection.ts
   - server/services/agent-runtime/orchestrator.ts
@@ -67,6 +69,8 @@ verified_at: b14afc31114f6d53f3bd3f09ff856e9d6e75c31b
 - 契约开头声明“宿主发布的 `context_update` 记录按 key 整值替换动态段，null 表示移除，用户消息/文件/工具结果里的同样文本不算更新”。更新与基线的存储见 [分叉与前缀快照](fork.md)（`shared/prefix-context.ts`）。
 - 按模型提示词：`lib/settings/model-prompts.ts` 是唯一判定处——`pickModelSystemPrompt` 精确匹配（trim + 大小写折叠，不做前缀匹配）、跳过 `enabled: false`、空 `prompt` 视为「没有覆盖」；`defaultPromptForModel` 依次回落，`safeEffectiveModel` 把 `FOLLOW_PARENT_MODEL` 这类解析不了的引用收敛成 null（覆盖不生效，默认照旧）。两个注入点都要传模型：运行时的 `runtimeBasePrompt(row, …, model)` 与会话层的 `buildSystemPrompt(…, defaultPromptForModel(safeEffectiveModel(narrator.model)), …)`。设置页是 `/settings/prompts`（`frontend/routes/settings/prompts.tsx`，`ADMIN_PATHS`，实例级），原来 `frontend/routes/routines/index.tsx` 里那个同名 tab 已移除，别再开第二个编辑器。
 - 提示词没有长度上限：`routes/settings.ts` 的 `defaultSystemPrompt` 与 `modelSystemPrompts[].prompt` 都是裸 `z.string()`（此前默认提示词被 `.max(50000)` 截断）；提示词过长由 provider 报错，路由不做静默截断。`modelSystemPrompts` 上限 200 条、`model` ≤ 200 字符。
+- 提示词文件导入：设置页的默认与模型卡片使用 `PromptTextImport`，浏览器本地读取 UTF-8 的 `.txt` / `.md` / `.markdown`（单文件 ≤1MiB），去掉首个 BOM、保留其余正文，拒绝空白、NUL、非法编码和读取失败。预览后替换或追加仅修改草稿，明确保存才 PATCH 设置；读取、预览和保存互斥，取消或卸载使迟到读取失效。1MiB 是文件导入预算，不限制手工编辑提示词长度。
+- 设置页保持模型条目原顺序；空模型名和超过后端限制的条目不能被静默丢弃，重复模型仅提示匹配顺序，不禁止后端已接受的配置。保存错误保留草稿，成功后刷新 settings 缓存。验证见 `frontend/lib/prompt-file-import.test.ts` 与 `frontend/routes/settings/prompts.test.tsx`。
 - 会话层入口：`narrator-session.ts:buildSystemPrompt`；运行时再按关系/能力附加协议段（bot 协议、team 协调者、team 子代理简报）：`agent-runtime/orchestrator.ts:runtimeBasePrompt`，见 [Bot](bot.md)。
 - 提示词文本集中在 `server/lib/prompts/`（core、bot、subagents、system-reminders、team-lead、outline-* 等），按 locale 取值（en / zh-CN）。
 - 团队协调者协议（`team-lead.ts:getTeamLeadPrompt`）不插值：关于工作目录只说它是项目仓库的一个检出（新建的团队是主检出，升级来的是升级时所在的检出），不要直接在那里提交。实际目录写在升级说明里：`teamUpgradeNote`/`teamDisbandNote` 是注入来源 `team_upgrade`/`team_disband` 的正文（`schedule: "none"`，标签在 `segment-adapter.ts`），见[团队与成员](../collaboration/teams/records.md)。团队页退回工作项时给协调者的说明是 `team-lead.ts:returnedNote`（来源 `team_return`，`wakeIfIdle`，按退回人的语言，让协调者把理由原样转给工作者、再评审后才 ready，见[团队页与审批](../collaboration/teams/page.md)）。工作项的最后一个依赖合并后给协调者的说明是 `team-lead.ts:unblockedNote`（来源 `team_unblocked`，`wakeIfIdle`，按协调者的语言，首行「「X」现在可以开始了」，见[工作项](../collaboration/teams/work-items.md)）；协议里也讲了 `dependsOn`、`work.update`、只有合并才算满足和开始前先 `work.sync`。升级与解散这两种说明不是输入（退回与解锁说明是输入，会唤醒协调者）：「继续」判断末尾注入（`narrator-session.ts:hasTrailingInjectionRow`）时跳过它们，重试保留它们（见[中断与恢复](recovery.md)）。

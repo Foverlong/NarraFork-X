@@ -13,6 +13,10 @@ anchors:
   - server/services/__tests__/ssh-host-service.test.ts
   - server/services/__tests__/ssh-server-fixture.ts
   - server/lib/__tests__/ssh-known-hosts.test.ts
+  - server/lib/__tests__/ssh-transport.test.ts
+  - server/services/__tests__/terminal-ssh-lifecycle.test.ts
+  - server/terminal/runtime.ts
+  - frontend/components/terminal/NarratorTerminal.tsx
   - shared/ssh-tunnels.ts
   - server/services/ssh-tunnel-service.ts
   - server/terminal/runtime-ssh.ts
@@ -72,6 +76,8 @@ verified_at: 0d017e042d6121f078378dba7eaa7d52d685b41f
 - 未知主机一律拒绝；`scan` 只观察不落盘，`trust` 才写，`reset` 删除。扫描/信任用**去掉凭据**的 profile 握手：握手在认证之前拿到主机钥匙，密码错或缺 passphrase 不该妨碍看清服务端提供哪把钥匙。
 - 探测两步：先 TCP 握手（`Bun.connect`）判断端口通不通（不通则毫秒级返回、不递凭据），再连一次、认证、开一次 `exec` 通道。失败按 `SshFailure.kind` 映射成 `auth-failed` / `passphrase-required` / `host-key-untrusted` / `interactive-required` / `unreachable` / `timeout`，不解析 stderr 文本。密码可以走 `password`，也可以走服务端降级的 keyboard-interactive；`keyboardInteractive` profile 没有存储秘密，探测报 `interactive-required`（探测没有终端可问）。
 - 认证提示属于**会话**（`OpenSshSessionOptions.onKeyboardPrompt`）而不是 shell：挑战在握手期间到达，那时还没有通道。终端把它转接进界面（提示打进终端、键入回到挑战、`^C` 取消），探测则直接报 `interactive-required`。
+- SSH `TerminalRuntime.inputReady` 在首个非空认证提示或 shell 就绪时完成；`ready` 仍表示已认证并打开 shell。`terminal-service.ts:createTerminal` 只对 SSH 使用 inputReady，数据库插入成功后才注册 active 与退出监听，认证输入经原有 ACL 校验的 WS 通道进入。后续 ready 拒绝先输出错误，monitor 等错误落入缓冲后以255记录启动失败（保留实际远端退出码），dispose 后再核对 active 身份，不覆盖期间的手动 kill 状态。
+- 连接释放与退出通知分开：`runtime-ssh.ts:stop` 幂等关闭 shell/session，并用每会话独立 AbortController 取消握手或 shell 创建；`openSshSession` 在失败/取消/关闭时销毁 client、移除 abort 监听，迟到通道也销毁。认证答案有64KiB UTF-8预算且只进入当前挑战，挑战后的输入不回放到shell；空挑战立即回答、`^C` 取消连接。`terminal-ssh-lifecycle.test.ts` 使用真实路由、WS处理器和loopback SSH握手覆盖输入可达性、权限、失败、取消及插入失败。
 - 只有「带不起凭据的 keyboard-interactive 配置」才算非交互不可用：`authType === "keyboardInteractive"` 且没存密码时 `openSshSession` 立刻抛 `interactive-required`，界面据此显示隧道提示（`needsTerminal`）。存了密码的 KBI 配置和密码型一样能建隧道、列目录。
 - 项目关联的键一律经 `normalizeSshProjectPathKey`：分隔符归一、去重复与尾部斜杠、盘符路径小写（POSIX 大小写敏感，保留）。删除主机时自动从所有关联里摘掉；写入时丢弃未知主机 id。
 - 整组路由 `assertAdmin`，读也要求管理员：配置里是"这台实例能进哪些机器"的清单，属基础设施信息，与 `/api/devices` 同一把尺。

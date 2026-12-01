@@ -148,7 +148,7 @@ function NarratorTerminalContent({ narratorId, onSendToChat, onExit }: NarratorT
 		);
 	}, [terminalSupported, runningTerminals.length, createTerminal, viewState]);
 
-	/** Open a saved SSH host here; the terminal runs `ssh` in a local PTY. */
+	/** Open a saved host through the server's SSH transport; authentication uses this terminal. */
 	const handleCreateSsh = useCallback(
 		(host: SshHostSummary) => {
 			if (!terminalSupported) return;

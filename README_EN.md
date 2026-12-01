@@ -12,7 +12,7 @@ NarraFork-X is a maintained fork of [NarraFork](https://github.com/NarraFork/Nar
 
 ## This Fork at a Glance
 
-This guide uses **v0.9.18** as its reference version. It is published in this repository as a **Beta / Pre-release**; open the specific Release and expand Assets to download it. Executables retain the `narrafork-*` names, and the default data directory remains `~/.narrafork/`.
+This guide uses **v0.9.19** as its reference version. It is published in this repository as a **Beta / Pre-release**; open the specific Release and expand Assets to download it. Executables retain the `narrafork-*` names, and the default data directory remains `~/.narrafork/`.
 
 | Focus | Available functionality |
 | --- | --- |
@@ -21,7 +21,7 @@ This guide uses **v0.9.18** as its reference version. It is published in this re
 | Prompt settings | A dedicated settings page with an instance default, per-model overrides, and controls to enable, disable or remove overrides |
 | Reusable instructions | A prompt library, project prompt editor, and separately managed project and global instruction files |
 | Independent distribution | Eight application targets, pinned auxiliary components, checksums, and this repository's own update index |
-| Component alignment | v0.9.18 pins executor 0.9.9, including the session-management implementation required by the application |
+| Component alignment | v0.9.19 pins executor 0.9.9, including the session-management implementation required by the application |
 
 ### Workspace Capabilities
 
@@ -46,37 +46,37 @@ This guide uses **v0.9.18** as its reference version. It is published in this re
 
 Open [Foverlong/NarraFork-X Releases](https://github.com/Foverlong/NarraFork-X/releases). Prebuilt executables do not require Bun. Git is required for project and version operations, and model calls require your own provider account or API credentials.
 
-The [v0.9.18 Release](https://github.com/Foverlong/NarraFork-X/releases/tag/v0.9.18) includes these executables:
+The [v0.9.19 Release](https://github.com/Foverlong/NarraFork-X/releases/tag/v0.9.19) includes these executables:
 
 | Operating system and architecture | File |
 | --- | --- |
-| Windows x64 | `narrafork-0.9.18-windows-x64.exe` |
-| Windows x64 baseline | `narrafork-0.9.18-windows-x64-baseline.exe` |
-| Windows ARM64 | `narrafork-0.9.18-windows-arm64.exe` |
-| Linux x64 | `narrafork-0.9.18-linux-x64` |
-| Linux x64 baseline | `narrafork-0.9.18-linux-x64-baseline` |
-| Linux ARM64 | `narrafork-0.9.18-linux-arm64` |
-| macOS Intel | `narrafork-0.9.18-macos-x64` |
-| macOS Apple Silicon | `narrafork-0.9.18-macos-arm64` |
+| Windows x64 | `narrafork-0.9.19-windows-x64.exe` |
+| Windows x64 baseline | `narrafork-0.9.19-windows-x64-baseline.exe` |
+| Windows ARM64 | `narrafork-0.9.19-windows-arm64.exe` |
+| Linux x64 | `narrafork-0.9.19-linux-x64` |
+| Linux x64 baseline | `narrafork-0.9.19-linux-x64-baseline` |
+| Linux ARM64 | `narrafork-0.9.19-linux-arm64` |
+| macOS Intel | `narrafork-0.9.19-macos-x64` |
+| macOS Apple Silicon | `narrafork-0.9.19-macos-arm64` |
 
 `baseline` is a separately provided x64 build target. Passing tests on a modern runner does not establish compatibility with every older CPU. See [Build Guide](docs/BUILD.md) and [Release Guide](docs/RELEASE.md) for platform and signing details.
 
 On Windows, run the downloaded `.exe` directly or use PowerShell:
 
 ```powershell
-.\narrafork-0.9.18-windows-x64.exe
+.\narrafork-0.9.19-windows-x64.exe
 ```
 
 For Linux x64:
 
 ```sh
-chmod +x ./narrafork-0.9.18-linux-x64
-./narrafork-0.9.18-linux-x64
+chmod +x ./narrafork-0.9.19-linux-x64
+./narrafork-0.9.19-linux-x64
 ```
 
 On macOS, make the corresponding `macos-x64` or `macos-arm64` file executable before running it. Open `http://localhost:7778` after startup; the startup log is authoritative if your address differs.
 
-Each executable has a matching `.metadata.json`. The Release also includes `narrafork-0.9.18-SHA256SUMS` and `narrafork-0.9.18-checksums.txt`. Calculate the downloaded file's digest with PowerShell's `Get-FileHash -Algorithm SHA256`, Linux's `sha256sum`, or macOS's `shasum -a 256`, and compare it with the published value.
+Each executable has a matching `.metadata.json`. The Release also includes `narrafork-0.9.19-SHA256SUMS` and `narrafork-0.9.19-checksums.txt`. Calculate the downloaded file's digest with PowerShell's `Get-FileHash -Algorithm SHA256`, Linux's `sha256sum`, or macOS's `shasum -a 256`, and compare it with the published value.
 
 ### Initial Setup
 
@@ -167,6 +167,8 @@ To configure prompts:
 3. Enable, disable or remove overrides as needed, then save.
 4. For repository-specific instructions, open the project prompt editor from the new-conversation dialog and save the file separately.
 
+The v0.9.19 settings page offers **Import file** on both the default prompt and model cards. Choose a UTF-8 `.txt`, `.md` or `.markdown` file (up to 1 MiB), preview it, then replace or append to the draft before saving. Files are read locally in the browser; cancellation or a read failure leaves the existing draft intact. The page reports unsaved changes, field problems and save failures.
+
 Model identifiers match exactly after trimming whitespace and ignoring case. Similar model names do not inherit each other's overrides. The first enabled matching entry is selected in configuration order. If that entry is blank, or no entry matches, the instance default applies. Disabled entries are skipped, so a later entry for the same model may still apply.
 
 Saved changes apply to the next model request without restarting; a conversation's own prompt continues to take precedence. Only an unset conversation prompt inherits defaults; an explicitly stored empty string also counts as a conversation override.
@@ -226,11 +228,11 @@ remote-peer is an independent, optional component. Remote access is disabled by 
 
 Check the source under **Settings → About (`/settings/about`)**. A fresh installation built from this repository defaults to `Foverlong/NarraFork-X`; a source explicitly saved by an existing installation is preserved.
 
-v0.9.18 belongs to the **Beta** channel. The Stable channel will not offer it as a stable update. Download it from its Release or select Beta. This repository's `narrafork-updates` branch holds its own update index.
+v0.9.19 belongs to the **Beta** channel. The Stable channel will not offer it as a stable update. Download it from its Release or select Beta. This repository's `narrafork-updates` branch holds its own update index.
 
 Application and auxiliary releases are separate:
 
-| Component used by v0.9.18 | Tag | Purpose |
+| Component used by v0.9.19 | Tag | Purpose |
 | --- | --- | --- |
 | helpers | `helpers-v1.0.0` | ripgrep / zstd tools |
 | executor | `executor-v0.9.9` | Remote execution devices |
@@ -304,7 +306,7 @@ The main stack is Bun, TypeScript, React, Mantine, Hono, Drizzle ORM and SQLite.
 | Topic | Guide |
 | --- | --- |
 | Building and running | [Build Guide](docs/BUILD.md) |
-| Releases and upgrades | [Release Guide](docs/RELEASE.md), [v0.9.18 Notes](changelogs/v0.9.18.json) |
+| Releases and upgrades | [Release Guide](docs/RELEASE.md), [v0.9.19 Notes](changelogs/v0.9.19.json) |
 | SSH | [Hosts, Authentication, Terminals and Forwarding](docs/SSH_HOSTS.md) |
 | Prompts | [Prompts, Model Overrides and Instruction Injection](knowledge/narrator/prompts.md) |
 | Team knowledge | [Knowledge Base and Permissions](docs/KNOWLEDGE_BASE.md) |

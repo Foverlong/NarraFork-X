@@ -427,6 +427,7 @@ export async function connectSshHost(
 		timeoutMs?: number;
 		allowInteractiveAuth?: boolean;
 		onKeyboardPrompt?: OpenSshSessionOptions["onKeyboardPrompt"];
+		signal?: AbortSignal;
 	} = {},
 ): Promise<SshSession> {
 	const host = getStoredSshHost(hostId);
@@ -435,6 +436,7 @@ export async function connectSshHost(
 		verifyHostKey: hostKeyPolicy(host),
 		allowInteractiveAuth: options.allowInteractiveAuth,
 		onKeyboardPrompt: options.onKeyboardPrompt,
+		signal: options.signal,
 	});
 }
 

@@ -1,14 +1,9 @@
 /**
  * An SSH session as a terminal runtime.
  *
- * The server never has a local PTY for this: the remote side allocates one, and what lives here
- * is a channel on an in-process SSH connection. That means no `ssh` binary, no child process,
- * and no `narrator.cwd` — the working directory is whatever the remote login shell starts in.
- *
- * Interactive authentication is bridged instead of refused: when the server asks for a password
- * or an OTP, the prompt is printed into the terminal and the keystrokes the operator types go
- * back to the challenge rather than to the shell. A terminal that could not answer an MFA
- * prompt would be useless exactly where SSH matters most.
+ * The server owns a remote shell channel, not a local PTY or an `ssh` subprocess.
+ * Authentication prompts arrive before the shell exists, so inputReady lets the
+ * terminal accept their answers while ready still waits for the authenticated shell.
  */
 import { ValidationError } from "../lib/errors";
 import type { SshSession, SshShellStream } from "../lib/ssh-transport";
@@ -16,7 +11,7 @@ import { connectSshHost } from "../services/ssh-host-service";
 import type { TerminalRuntime } from "./runtime";
 
 const CONNECT_TIMEOUT_MS = 20_000;
-/** Input typed before the shell exists is kept, bounded, instead of being dropped. */
+/** Both queued shell input and a challenge's answers have a hard UTF-8 byte budget. */
 const MAX_QUEUED_INPUT = 64 * 1024;
 const DEFAULT_TERM = "xterm-256color";
 
@@ -31,136 +26,208 @@ interface PendingPrompt {
 	prompts: { prompt: string; echo: boolean }[];
 	answers: string[];
 	current: string;
+	bytes: number;
+	skipLF: boolean;
 	finish: (answers: string[]) => void;
 }
 
 export function spawnSshSession(options: SshRuntimeOptions): TerminalRuntime {
+	const controller = new AbortController();
 	let session: SshSession | null = null;
 	let shell: SshShellStream | null = null;
 	let cols = options.cols;
 	let rows = options.rows;
 	let closed = false;
+	let interactive = false;
 	let queued = "";
+	let queuedBytes = 0;
+	let decoder = new TextDecoder();
 	let pending: PendingPrompt | null = null;
 	let resolveExit: (code: number | null) => void = () => {};
 	const exited = new Promise<number | null>((resolve) => {
 		resolveExit = resolve;
 	});
+	let resolveReady: () => void = () => {};
+	let rejectReady: (error: Error) => void = () => {};
+	const ready = new Promise<void>((resolve, reject) => {
+		resolveReady = resolve;
+		rejectReady = reject;
+	});
+	let resolveInputReady: () => void = () => {};
+	let rejectInputReady: (error: Error) => void = () => {};
+	const inputReady = new Promise<void>((resolve, reject) => {
+		resolveInputReady = resolve;
+		rejectInputReady = reject;
+	});
+	// Observe failures internally while preserving rejection for callers awaiting either barrier.
+	void ready.catch(() => {});
+	void inputReady.catch(() => {});
 
 	const emit = (text: string) => {
-		if (text) options.onData(text);
+		if (!closed && text) options.onData(text);
+	};
+	const release = (resource: SshSession | SshShellStream | null) => {
+		try {
+			resource?.close();
+		} catch {
+			// The resource may already have been closed by the peer.
+		}
+	};
+	const stop = (
+		code: number | null = null,
+		error = new ValidationError("SSH terminal closed before it was ready"),
+	) => {
+		if (!closed) {
+			closed = true;
+			pending = null;
+			queued = "";
+			queuedBytes = 0;
+			decoder = new TextDecoder();
+			rejectReady(error);
+			rejectInputReady(error);
+			resolveExit(code);
+		}
+		// Resource ownership is separate from exit notification. Clear ownership before
+		// closing, since close can synchronously trigger onClose again.
+		const ownedShell = shell;
+		const ownedSession = session;
+		shell = null;
+		session = null;
+		release(ownedShell);
+		release(ownedSession);
+		controller.abort();
 	};
 
-	const submitPromptLine = (line: string) => {
-		if (!pending) return;
-		pending.answers.push(line);
-		pending.current = "";
+	const submitPromptLine = (challenge: PendingPrompt) => {
+		challenge.answers.push(challenge.current);
+		challenge.current = "";
 		emit("\r\n");
-		if (pending.answers.length >= pending.prompts.length) {
-			const { finish, answers } = pending;
+		if (challenge.answers.length >= challenge.prompts.length) {
 			pending = null;
-			finish(answers);
+			decoder = new TextDecoder();
+			challenge.finish(challenge.answers);
 			return;
 		}
-		emit(pending.prompts[pending.answers.length]?.prompt ?? "");
+		emit(challenge.prompts[challenge.answers.length]?.prompt ?? "");
 	};
 
-	const ready = (async () => {
+	void (async () => {
 		try {
-			session = await connectSshHost(options.hostId, {
+			const connected = await connectSshHost(options.hostId, {
 				timeoutMs: CONNECT_TIMEOUT_MS,
+				signal: controller.signal,
 				allowInteractiveAuth: true,
 				onKeyboardPrompt: (prompts, finish) => {
-					pending = { prompts, answers: [], current: "", finish };
+					if (closed) return;
+					interactive = true;
+					queued = "";
+					queuedBytes = 0;
+					decoder = new TextDecoder();
+					pending = null;
+					if (prompts.length === 0) {
+						finish([]);
+						return;
+					}
+					pending = { prompts, answers: [], current: "", bytes: 0, skipLF: false, finish };
 					emit(prompts[0]?.prompt ?? "");
+					resolveInputReady();
 				},
 			});
 			if (closed) {
-				session.close();
+				release(connected);
 				return;
 			}
-			shell = await session.openShell({
+			session = connected;
+			// A successful handshake invalidates any unanswered/stale challenge.
+			pending = null;
+			const opened = await connected.openShell({
 				term: DEFAULT_TERM,
 				cols,
 				rows,
 				onData: emit,
-				onClose: (code) => {
-					if (!closed) {
-						closed = true;
-						resolveExit(code);
-					}
-				},
+				onClose: (code) => stop(code),
 			});
+			if (closed) {
+				release(opened);
+				return;
+			}
+			shell = opened;
 			if (queued) {
 				const data = queued;
 				queued = "";
-				shell.write(data);
+				queuedBytes = 0;
+				opened.write(data);
 			}
+			resolveReady();
+			resolveInputReady();
 		} catch (error) {
-			if (!closed) {
-				closed = true;
-				resolveExit(null);
-			}
-			throw new ValidationError(
-				`SSH terminal failed to start: ${error instanceof Error ? error.message : String(error)}`,
+			stop(
+				null,
+				new ValidationError(
+					`SSH terminal failed to start: ${error instanceof Error ? error.message : String(error)}`,
+				),
 			);
 		}
 	})();
-
-	const close = () => {
-		if (closed) return;
-		closed = true;
-		try {
-			shell?.close();
-		} catch {
-			// The channel is already gone.
-		}
-		try {
-			session?.close();
-		} catch {
-			// The connection is already gone.
-		}
-		resolveExit(null);
-	};
 
 	return {
 		get pid() {
 			return null;
 		},
 		ready,
+		inputReady,
 		exited,
 		write(data) {
 			if (closed) return;
-			const text = typeof data === "string" ? data : new TextDecoder().decode(data);
-			// While a challenge is pending, keystrokes belong to the challenge, not the shell.
-			if (pending) {
-				if (text.includes("\u0003")) {
-					const { finish } = pending;
-					pending = null;
-					emit("^C\r\n");
-					finish([]);
-					return;
-				}
+			const text = typeof data === "string" ? data : decoder.decode(data, { stream: true });
+			if (interactive && !shell && text.includes("\u0003")) {
+				emit("^C\r\n");
+				stop();
+				return;
+			}
+			const challenge = pending;
+			if (challenge) {
 				for (const char of text) {
+					if (pending !== challenge || closed) return;
+					if (char === "\n" && challenge.skipLF) {
+						challenge.skipLF = false;
+						continue;
+					}
+					challenge.skipLF = char === "\r";
 					if (char === "\r" || char === "\n") {
-						submitPromptLine(pending.current);
-						if (!pending) return;
+						submitPromptLine(challenge);
 						continue;
 					}
 					if (char === "\u007f" || char === "\b") {
-						if (pending.current.length > 0) {
-							pending.current = pending.current.slice(0, -1);
-							if (pending.prompts[pending.answers.length]?.echo !== false) emit("\b \b");
+						if (challenge.current.length > 0) {
+							const last = Array.from(challenge.current).at(-1) ?? "";
+							challenge.current = challenge.current.slice(0, -last.length);
+							challenge.bytes -= Buffer.byteLength(last);
+							if (challenge.prompts[challenge.answers.length]?.echo) emit("\b \b");
 						}
 						continue;
 					}
-					pending.current += char;
-					if (pending.prompts[pending.answers.length]?.echo !== false) emit(char);
+					const bytes = Buffer.byteLength(char);
+					if (challenge.bytes + bytes > MAX_QUEUED_INPUT) continue;
+					challenge.current += char;
+					challenge.bytes += bytes;
+					if (challenge.prompts[challenge.answers.length]?.echo) emit(char);
 				}
 				return;
 			}
 			if (!shell) {
-				if (queued.length < MAX_QUEUED_INPUT) queued += text;
+				// Once authentication is interactive, input outside an active challenge can
+				// contain credentials. Never replay it into a future shell.
+				if (interactive) {
+					decoder = new TextDecoder();
+					return;
+				}
+				for (const char of text) {
+					const bytes = Buffer.byteLength(char);
+					if (queuedBytes + bytes > MAX_QUEUED_INPUT) break;
+					queued += char;
+					queuedBytes += bytes;
+				}
 				return;
 			}
 			shell.write(text);
@@ -168,9 +235,9 @@ export function spawnSshSession(options: SshRuntimeOptions): TerminalRuntime {
 		resize(nextCols, nextRows) {
 			cols = nextCols;
 			rows = nextRows;
-			shell?.resize(nextCols, nextRows);
+			if (!closed) shell?.resize(nextCols, nextRows);
 		},
-		close,
-		kill: close,
+		close: stop,
+		kill: stop,
 	};
 }

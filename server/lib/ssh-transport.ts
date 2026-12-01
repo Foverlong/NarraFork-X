@@ -117,6 +117,8 @@ export interface SshHostKeyVerdict {
 
 export interface OpenSshSessionOptions {
 	timeoutMs?: number;
+	/** Cancels this connection, including authentication and pending channel creation. */
+	signal?: AbortSignal;
 	/** Decide whether an observed host key may be used. Absent means "accept and report". */
 	verifyHostKey?: (fingerprint: string) => SshHostKeyVerdict;
 	/** Called with the negotiated fingerprint before the verdict is applied. */
@@ -245,6 +247,8 @@ export async function openSshSession(
 	spec: SshAuthSpec,
 	options: OpenSshSessionOptions = {},
 ): Promise<SshSession> {
+	const aborted = () => new SshFailure("error", `The SSH connection to ${spec.host} was cancelled`);
+	if (options.signal?.aborted) throw aborted();
 	// Only a challenge with nothing to answer it is unreachable without a terminal: a
 	// keyboard-interactive profile that still stores a password answers itself, so tunnels and
 	// directory listings work for it too.
@@ -255,54 +259,91 @@ export async function openSshSession(
 		);
 	}
 
+	const password = spec.password ?? "";
+	// Read failures must happen before there is a client or an abort listener to release.
+	const privateKey = spec.authType === "privateKey" ? resolvePrivateKey(spec) : undefined;
 	const client = new Client();
 	let observedFingerprint = "";
 	let verdictFailure: SshFailure | null = null;
 	let keyboardHandler = options.onKeyboardPrompt;
 	let sftp: Promise<SFTPWrapper> | null = null;
 	let closed = false;
-
-	const password = spec.password ?? "";
-	const privateKey = spec.authType === "privateKey" ? resolvePrivateKey(spec) : undefined;
-
+	let resourcesReleased = false;
+	let connectionFailure: SshFailure | undefined;
+	let rejectHandshake: (error: SshFailure) => void = () => {};
+	let removeReadyListener = () => {};
+	const pendingShells = new Set<(error: SshFailure) => void>();
+	const connectionClosed = () =>
+		new SshFailure("unreachable", `The SSH connection to ${spec.host} is closed`);
+	const closeConnection = (error = connectionClosed()) => {
+		closed = true;
+		connectionFailure ??= error;
+		keyboardHandler = undefined;
+		options.signal?.removeEventListener("abort", onAbort);
+		removeReadyListener();
+		client.removeAllListeners("keyboard-interactive");
+		rejectHandshake(connectionFailure);
+		rejectHandshake = () => {};
+		for (const cancel of pendingShells) cancel(connectionFailure);
+		pendingShells.clear();
+		if (resourcesReleased) return;
+		resourcesReleased = true;
+		// end() alone can leave an unresponsive peer's socket and ready timer alive.
+		client.destroy();
+	};
+	const onAbort = () => closeConnection(aborted());
+	// Keep the error listener for the entire client lifetime: a late socket error after
+	// cancellation is still an EventEmitter error and must never become uncaught.
+	client.on("error", (error) => closeConnection(verdictFailure ?? classifySshError(error, spec)));
+	client.once("close", () => closeConnection(verdictFailure ?? connectionClosed()));
 	client.on("keyboard-interactive", (_name, _instructions, _lang, prompts, finish) => {
+		if (closed) return;
 		const list = (prompts ?? []).map((entry) => ({
 			prompt: entry.prompt ?? "",
 			echo: Boolean((entry as { echo?: boolean }).echo),
 		}));
-		if (keyboardHandler) {
-			keyboardHandler(list, (answers) => finish(answers));
-			return;
+		let answered = false;
+		const answer = (answers: string[]) => {
+			if (closed || answered) return;
+			answered = true;
+			try {
+				finish(answers);
+			} catch (error) {
+				closeConnection(classifySshError(error, spec));
+			}
+		};
+		try {
+			if (list.length === 0) {
+				answer([]);
+			} else if (keyboardHandler) {
+				keyboardHandler(list, answer);
+			} else if (spec.authType === "password") {
+				// A password profile may be challenged through keyboard-interactive.
+				answer(list.map(() => password));
+			} else {
+				answer([]);
+			}
+		} catch (error) {
+			closeConnection(classifySshError(error, spec));
 		}
-		// A password profile is usually challenged this way rather than by `password` proper.
-		if (spec.authType === "password" && list.length > 0) {
-			finish(list.map(() => password));
-			return;
-		}
-		finish([]);
 	});
 
 	await new Promise<void>((resolve, reject) => {
-		let settled = false;
-		const settle = (error?: SshFailure) => {
-			if (settled) return;
-			settled = true;
-			if (error) reject(error);
-			else resolve();
+		rejectHandshake = reject;
+		const onReady = () => {
+			if (closed) return;
+			rejectHandshake = () => {};
+			keyboardHandler = undefined;
+			client.removeAllListeners("keyboard-interactive");
+			resolve();
 		};
-
-		client.on("ready", () => settle());
-		client.on("error", (error) => settle(verdictFailure ?? classifySshError(error, spec)));
-		client.on("close", () => {
-			closed = true;
-			settle(
-				verdictFailure ??
-					new SshFailure(
-						"unreachable",
-						`The SSH connection to ${spec.host} closed before it was ready`,
-					),
-			);
-		});
+		removeReadyListener = () => client.removeListener("ready", onReady);
+		client.once("ready", onReady);
+		options.signal?.addEventListener("abort", onAbort, { once: true });
+		if (options.signal?.aborted) {
+			onAbort();
+			return;
+		}
 
 		// Auth options are built separately: a conditional spread widens the object type past
 		// `ConnectConfig`, while one annotated value per branch keeps it checked.
@@ -343,13 +384,14 @@ export async function openSshSession(
 		try {
 			client.connect(config);
 		} catch (error) {
-			settle(classifySshError(error, spec));
+			closeConnection(classifySshError(error, spec));
 		}
 	});
 
 	const ensureOpen = () => {
-		if (closed) throw new SshFailure("unreachable", `The SSH connection to ${spec.host} is closed`);
+		if (closed) throw connectionFailure ?? connectionClosed();
 	};
+	ensureOpen();
 
 	const failureFor = (error: unknown) => classifySshError(error, spec);
 
@@ -456,29 +498,61 @@ export async function openSshSession(
 					reject(error);
 					return;
 				}
-				client.shell(
-					{ term: handlers.term ?? "xterm-256color", cols: handlers.cols, rows: handlers.rows },
-					(error, stream) => {
-						if (error) {
-							reject(failureFor(error));
-							return;
-						}
-						stream.on("data", (chunk: Buffer) => handlers.onData(chunk.toString("utf8")));
-						stream.stderr.on("data", (chunk: Buffer) => handlers.onData(chunk.toString("utf8")));
-						stream.on("close", (code: number | null) => handlers.onClose?.(code ?? null));
-						resolve({
-							write: (data) => {
-								stream.write(typeof data === "string" ? data : Buffer.from(data));
-							},
-							resize: (cols, rows) => {
-								stream.setWindow(rows, cols, 0, 0);
-							},
-							close: () => {
-								stream.end();
-							},
-						});
-					},
-				);
+				const cancel = (error: SshFailure) => {
+					pendingShells.delete(cancel);
+					reject(error);
+				};
+				pendingShells.add(cancel);
+				try {
+					client.shell(
+						{ term: handlers.term ?? "xterm-256color", cols: handlers.cols, rows: handlers.rows },
+						(error, stream) => {
+							pendingShells.delete(cancel);
+							if (error) {
+								reject(failureFor(error));
+								return;
+							}
+							let channelClosed = false;
+							const notifyClose = (code: number | null) => {
+								if (channelClosed) return;
+								channelClosed = true;
+								handlers.onClose?.(code);
+							};
+							// Also guard a channel returned after cancellation: destroying it may emit error.
+							stream.on("error", () => {
+								notifyClose(null);
+								stream.destroy();
+							});
+							stream.stderr.on("error", () => {
+								notifyClose(null);
+								stream.destroy();
+							});
+							if (closed) {
+								channelClosed = true;
+								stream.destroy();
+								reject(connectionFailure ?? connectionClosed());
+								return;
+							}
+							stream.on("data", (chunk: Buffer) => handlers.onData(chunk.toString("utf8")));
+							stream.stderr.on("data", (chunk: Buffer) => handlers.onData(chunk.toString("utf8")));
+							stream.once("close", (code: number | null) => notifyClose(code ?? null));
+							resolve({
+								write: (data) => {
+									if (!closed && !channelClosed)
+										stream.write(typeof data === "string" ? data : Buffer.from(data));
+								},
+								resize: (cols, rows) => {
+									if (!closed && !channelClosed) stream.setWindow(rows, cols, 0, 0);
+								},
+								close: () => {
+									if (!channelClosed) stream.end();
+								},
+							});
+						},
+					);
+				} catch (error) {
+					cancel(failureFor(error));
+				}
 			});
 		},
 
@@ -498,14 +572,7 @@ export async function openSshSession(
 		},
 
 		close() {
-			if (closed) return;
-			closed = true;
-			keyboardHandler = undefined;
-			try {
-				client.end();
-			} catch {
-				client.destroy();
-			}
+			closeConnection();
 		},
 	};
 }

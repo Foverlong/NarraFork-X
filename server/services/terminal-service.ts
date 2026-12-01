@@ -387,22 +387,32 @@ function onData(
  * A runtime whose end means the shell itself ended (direct and remote PTYs,
  * executor sessions). dtach attach processes use monitorAttachProcess instead.
  */
-function monitorShellExit(terminalId: string, runtime: TerminalRuntime, narratorId: string | null) {
+function monitorShellExit(
+	terminalId: string,
+	runtime: TerminalRuntime,
+	narratorId: string | null,
+	startupReport?: Promise<boolean>,
+) {
 	runtime.exited.then(async (code) => {
+		// SSH can be registered while authentication still needs terminal input. Persist any
+		// final startup error before disposing its scrollback and notifying subscribers of exit.
+		const startupFailed = await startupReport;
+		const exitCode = code ?? (startupFailed ? 255 : 0);
 		const active = activeTerminals.get(terminalId);
 		if (!active || active.runtime !== runtime) return;
 		// Output held behind a gap arrived before the exit; persist it with the buffer.
 		await drainHeldOutput(terminalId);
 		if (activeTerminals.get(terminalId) !== active) return;
 		await active.buffer.dispose();
+		if (activeTerminals.get(terminalId) !== active) return;
 		activeTerminals.delete(terminalId);
 		runtime.close();
-		await markTerminalExited(terminalId, code ?? 0, narratorId);
+		await markTerminalExited(terminalId, exitCode, narratorId);
 		// Only now, with the final output and exit persisted, may the device forget them.
 		if (active.executorSession)
 			await stopExecutorSession(active.executorSession.deviceId, active.executorSession.sessionId);
-		sendToTerminal(terminalId, { type: "exit", terminalId, code: code ?? 0 });
-		logger.info("Terminal exited", { terminalId, code });
+		sendToTerminal(terminalId, { type: "exit", terminalId, code: exitCode });
+		logger.info("Terminal exited", { terminalId, code: exitCode });
 	});
 }
 
@@ -900,9 +910,12 @@ async function createTerminal(opts: CreateTerminalOptions) {
 		}
 	}
 
-	if (runtime.ready) {
+	// SSH authentication may need input before the shell is ready. Other runtimes must
+	// retain their startup barrier, especially remote executor session acknowledgement.
+	const inputReady = sshHostId ? (runtime.inputReady ?? runtime.ready) : runtime.ready;
+	if (inputReady) {
 		try {
-			await runtime.ready;
+			await inputReady;
 		} catch (error) {
 			runtime.kill();
 			await buffer.dispose();
@@ -917,24 +930,9 @@ async function createTerminal(opts: CreateTerminalOptions) {
 		}
 	}
 
-	activeTerminals.set(id, {
-		runtime,
-		terminalId: id,
-		buffer,
-		useDtach,
-		...(executorSessionId && deviceId
-			? { executorSession: { deviceId, sessionId: executorSessionId } }
-			: {}),
-	});
-
-	if (useDtach) {
-		monitorAttachProcess(id, runtime, narratorId ?? null);
-	} else {
-		// Direct, remote and executor-session modes: runtime exit means the shell exited.
-		monitorShellExit(id, runtime, narratorId ?? null);
-	}
-
-	const [terminal] = await db
+	// Persist before exposing the runtime or observing exit: authentication can fail while
+	// the row is being inserted, and an early exit must never leave a stale running row.
+	const terminal = await db
 		.insert(terminals)
 		.values({
 			id,
@@ -947,7 +945,53 @@ async function createTerminal(opts: CreateTerminalOptions) {
 			status: "running",
 			createdAt: now,
 		})
-		.returning();
+		.returning()
+		.then(([row]) => row)
+		.catch(async (error: unknown) => {
+			runtime.kill();
+			runtime.close();
+			await buffer.dispose(true);
+			if (useDtach) await dtachService.killSession(id);
+			if (deviceId && executorSessionId) await stopExecutorSession(deviceId, executorSessionId);
+			throw error;
+		});
+
+	activeTerminals.set(id, {
+		runtime,
+		terminalId: id,
+		buffer,
+		useDtach,
+		...(executorSessionId && deviceId
+			? { executorSession: { deviceId, sessionId: executorSessionId } }
+			: {}),
+	});
+
+	const startupReport = sshHostId
+		? runtime.ready?.then(
+				() => false,
+				(error: unknown) => {
+					if (activeTerminals.get(id)?.runtime !== runtime) return false;
+					const message = (error instanceof Error ? error.message : String(error))
+						.slice(0, 2048)
+						.replace(/[\r\n]/g, " ")
+						.replaceAll("\u001b", " ");
+					onData(id, buffer, `\r\n${message}\r\n`);
+					sendToTerminal(id, {
+						type: "error",
+						terminalId: id,
+						code: "SSH_STARTUP_FAILED",
+						message,
+					});
+					runtime.close();
+					return true;
+				},
+			)
+		: undefined;
+	if (useDtach) {
+		monitorAttachProcess(id, runtime, narratorId ?? null);
+	} else {
+		monitorShellExit(id, runtime, narratorId ?? null, startupReport);
+	}
 
 	logger.info("Terminal created", { id, narratorId, useDtach });
 	eventBus.emit({
