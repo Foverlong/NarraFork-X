@@ -12,7 +12,7 @@ NarraFork-X 基于 [NarraFork](https://github.com/NarraFork/NarraFork) 持续维
 
 ## 本分支的功能与版本
 
-本文以 **v0.9.19** 为说明基线。该版本在本仓库以 **Beta / Pre-release** 发布；下载请进入具体 Release 的 Assets。程序文件仍使用 `narrafork-*` 名称，默认数据目录仍为 `~/.narrafork/`。
+本文以 **v0.9.20** 为说明基线。该版本在本仓库以 **Beta / Pre-release** 发布；下载请进入具体 Release 的 Assets。程序文件仍使用 `narrafork-*` 名称，默认数据目录仍为 `~/.narrafork/`。
 
 | 本分支重点 | 当前提供的能力 |
 | --- | --- |
@@ -21,7 +21,7 @@ NarraFork-X 基于 [NarraFork](https://github.com/NarraFork/NarraFork) 持续维
 | 提示词设置 | 独立的设置页面，支持实例默认提示词、按模型覆盖、启停和删除覆盖项 |
 | 提示词复用 | 提示词库、项目提示词编辑器，以及单独管理的项目与全局指令文件 |
 | 独立发布 | 本仓库的八平台主程序、固定版本辅助组件、校验文件和更新索引 |
-| 组件版本对齐 | v0.9.19 锁定 executor 0.9.9，包含主程序所需的会话管理实现 |
+| 组件版本对齐 | v0.9.20 锁定 executor 0.9.9，包含主程序所需的会话管理实现 |
 
 ### 工作台能力一览
 
@@ -46,37 +46,37 @@ NarraFork-X 基于 [NarraFork](https://github.com/NarraFork/NarraFork) 持续维
 
 前往 [Foverlong/NarraFork-X Releases](https://github.com/Foverlong/NarraFork-X/releases)。使用预构建程序不需要安装 Bun；项目和版本管理需要 Git，模型调用需要你自己的供应商账号或 API 凭据。
 
-[v0.9.19 下载页](https://github.com/Foverlong/NarraFork-X/releases/tag/v0.9.19) 提供以下可执行文件：
+[v0.9.20 下载页](https://github.com/Foverlong/NarraFork-X/releases/tag/v0.9.20) 提供以下可执行文件：
 
 | 系统与架构 | 文件 |
 | --- | --- |
-| Windows x64 | `narrafork-0.9.19-windows-x64.exe` |
-| Windows x64 baseline | `narrafork-0.9.19-windows-x64-baseline.exe` |
-| Windows ARM64 | `narrafork-0.9.19-windows-arm64.exe` |
-| Linux x64 | `narrafork-0.9.19-linux-x64` |
-| Linux x64 baseline | `narrafork-0.9.19-linux-x64-baseline` |
-| Linux ARM64 | `narrafork-0.9.19-linux-arm64` |
-| macOS Intel | `narrafork-0.9.19-macos-x64` |
-| macOS Apple Silicon | `narrafork-0.9.19-macos-arm64` |
+| Windows x64 | `narrafork-0.9.20-windows-x64.exe` |
+| Windows x64 baseline | `narrafork-0.9.20-windows-x64-baseline.exe` |
+| Windows ARM64 | `narrafork-0.9.20-windows-arm64.exe` |
+| Linux x64 | `narrafork-0.9.20-linux-x64` |
+| Linux x64 baseline | `narrafork-0.9.20-linux-x64-baseline` |
+| Linux ARM64 | `narrafork-0.9.20-linux-arm64` |
+| macOS Intel | `narrafork-0.9.20-macos-x64` |
+| macOS Apple Silicon | `narrafork-0.9.20-macos-arm64` |
 
 `baseline` 是单独提供的 x64 构建目标；在现代 runner 上通过测试，不等于已覆盖所有旧 CPU。平台要求与签名说明见 [构建指南](docs/BUILD.md) 和 [发布说明](docs/RELEASE.md)。
 
 Windows 可直接运行下载的 `.exe`，或在 PowerShell 中执行：
 
 ```powershell
-.\narrafork-0.9.19-windows-x64.exe
+.\narrafork-0.9.20-windows-x64.exe
 ```
 
 Linux x64 示例：
 
 ```sh
-chmod +x ./narrafork-0.9.19-linux-x64
-./narrafork-0.9.19-linux-x64
+chmod +x ./narrafork-0.9.20-linux-x64
+./narrafork-0.9.20-linux-x64
 ```
 
 macOS 同样先添加执行权限，再运行对应的 `macos-x64` 或 `macos-arm64` 文件。启动后访问 `http://localhost:7778`，实际地址以启动日志为准。
 
-每个程序都有同名 `.metadata.json`；Release 还提供 `narrafork-0.9.19-SHA256SUMS` 和 `narrafork-0.9.19-checksums.txt`。可用 PowerShell 的 `Get-FileHash -Algorithm SHA256`、Linux 的 `sha256sum` 或 macOS 的 `shasum -a 256` 计算下载文件摘要并比对。
+每个程序都有同名 `.metadata.json`；Release 还提供 `narrafork-0.9.20-SHA256SUMS` 和 `narrafork-0.9.20-checksums.txt`。可用 PowerShell 的 `Get-FileHash -Algorithm SHA256`、Linux 的 `sha256sum` 或 macOS 的 `shasum -a 256` 计算下载文件摘要并比对。
 
 ### 第一次配置
 
@@ -167,7 +167,7 @@ SSH 主机凭据默认由 secret store 加密保存。界面显示“是否已�
 3. 按需启用、停用或删除覆盖项，然后保存。
 4. 对仓库有专属要求时，从新建会话弹窗打开项目提示词编辑器，并单独保存文件。
 
-v0.9.19 的设置页新增“导入文件”，默认提示词和模型卡片均可使用。选择 UTF-8 编码的 `.txt`、`.md` 或 `.markdown` 文件（最大 1 MiB），预览后选择替换或追加到草稿，再点击保存。文件在浏览器本地读取；取消或读取失败不会改写现有草稿。页面会提示未保存修改、字段问题和保存失败。
+v0.9.20 的设置页新增“导入文件”，默认提示词和模型卡片均可使用。选择 UTF-8 编码的 `.txt`、`.md` 或 `.markdown` 文件（最大 1 MiB），预览后选择替换或追加到草稿，再点击保存。文件在浏览器本地读取；取消或读取失败不会改写现有草稿。页面会提示未保存修改、字段问题和保存失败。
 
 模型标识按去除首尾空白、忽略大小写后的完整名称匹配；不会把一个模型的规则自动应用到名称相似的其他模型。按配置顺序查找第一个启用且匹配的条目：该条目为空白或没有匹配项时，回落实例默认；停用条目会被跳过，后续同模型条目仍可能生效。
 
@@ -228,11 +228,11 @@ remote-peer 是独立可选组件，远程访问默认关闭，默认配置不�
 
 在 **设置 → 关于（`/settings/about`）** 核对更新来源。使用本仓库构建的新安装以 `Foverlong/NarraFork-X` 为默认 GitHub 仓库；已有实例显式保存的来源不会自动改写。
 
-v0.9.19 属于 **Beta** 通道，Stable 通道不会将它列为稳定更新。请通过对应 Release 手动下载，或选择 Beta 通道。本仓库的 `narrafork-updates` 分支保存自己的更新索引。
+v0.9.20 属于 **Beta** 通道，Stable 通道不会将它列为稳定更新。请通过对应 Release 手动下载，或选择 Beta 通道。本仓库的 `narrafork-updates` 分支保存自己的更新索引。
 
 主程序与辅助组件分别发布：
 
-| v0.9.19 使用的组件 | Tag | 用途 |
+| v0.9.20 使用的组件 | Tag | 用途 |
 | --- | --- | --- |
 | helpers | `helpers-v1.0.0` | ripgrep / zstd 辅助工具 |
 | executor | `executor-v0.9.9` | 远程执行设备 |
@@ -306,7 +306,7 @@ docs/              功能、部署与开发文档
 | 主题 | 文档 |
 | --- | --- |
 | 构建与运行 | [构建指南](docs/BUILD.md) |
-| 发布与升级 | [发布说明](docs/RELEASE.md)、[v0.9.19 更新说明](changelogs/v0.9.19.json) |
+| 发布与升级 | [发布说明](docs/RELEASE.md)、[v0.9.20 更新说明](changelogs/v0.9.20.json) |
 | SSH | [SSH 主机、认证、终端与转发](docs/SSH_HOSTS.md) |
 | 提示词 | [提示词、模型覆盖与指令注入](knowledge/narrator/prompts.md) |
 | 团队知识 | [知识库与权限模型](docs/KNOWLEDGE_BASE.md) |

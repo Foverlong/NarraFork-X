@@ -22,6 +22,8 @@ on:
       - "server/services/tool-edit-preview.ts"
       - "server/services/__tests__/tool-edit-preview.test.ts"
       - "tests/scripts/worktree-protection-workflow.test.ts"
+      - "tests/scripts/worktree-lifecycle-runner.test.ts"
+      - "scripts/run-worktree-lifecycle-tests.ts"
       - "tests/preload.ts"
       - "tests/sqlite-template.ts"
       - "package.json"
@@ -46,6 +48,8 @@ on:
       - "server/services/tool-edit-preview.ts"
       - "server/services/__tests__/tool-edit-preview.test.ts"
       - "tests/scripts/worktree-protection-workflow.test.ts"
+      - "tests/scripts/worktree-lifecycle-runner.test.ts"
+      - "scripts/run-worktree-lifecycle-tests.ts"
       - "tests/preload.ts"
       - "tests/sqlite-template.ts"
       - "package.json"
@@ -83,22 +87,4 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
       - name: Verify lifecycle, compatibility, and real process cleanup
-        run: >-
-          bun test --isolate
-          server/lib/platform-path.test.ts
-          server/lib/agent/execution/__tests__/path-semantics.test.ts
-          server/services/tree-snapshot-paths.test.ts
-          server/services/resource-protection-index.test.ts
-          server/services/resource-protection-production.test.ts
-          server/services/narrator-worktree-resources.test.ts
-          server/services/worktree-lifecycle-guard.test.ts
-          server/services/worktree-lifecycle-guard.integration.test.ts
-          server/services/worktree-tree-snapshot.test.ts
-          server/services/snapshot-revert-tree.test.ts
-          server/services/snapshot-capture-receipts.test.ts
-          server/services/narrator-tree-snapshot-hooks.test.ts
-          server/services/__tests__/subagent-tree-snapshot-hooks.test.ts
-          server/services/__tests__/tool-edit-preview.test.ts
-          server/lib/spawn-stream.test.ts
-          server/lib/spawn-kill.test.ts
-          tests/scripts/worktree-protection-workflow.test.ts
+        run: bun scripts/run-worktree-lifecycle-tests.ts

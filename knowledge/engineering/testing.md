@@ -7,6 +7,11 @@ anchors:
   - bunfig.toml
   - tests/preload.ts
   - scripts/run-ci-tests.ts
+  - scripts/run-worktree-lifecycle-tests.ts
+  - .github/workflows/worktree-protection-lifecycle.yml
+  - tests/scripts/worktree-lifecycle-runner.test.ts
+  - tests/scripts/worktree-protection-workflow.test.ts
+  - server/services/__tests__/agent-message-delivery.test.ts
   - .github/workflows/ci.yml
   - tests/scripts/ci-workflow.test.ts
   - scripts/ci-native-diagnostics.ts
@@ -53,6 +58,8 @@ verified_at: 0d017e042d6121f078378dba7eaa7d52d685b41f
 - `bun run test` = `bun test --isolate`（`package.json`）；`test:fast` 不隔离。CI 一律带 `--isolate`。`bunfig.toml` 里只有 `[test].preload = ["./tests/preload.ts"]`，隔离只能走命令行。单文件通过、混跑失败时先加 `--isolate` 复跑（`docs/TESTING.md` 称原因是共享模块级原型被测试改写；这一因果未核实，仓库内确有多处测试改 `HTMLElement.prototype`）。
 - `tests/preload.ts` 在每个测试进程里：创建临时 HOME/`NARRAFORK_HOME`（`narrafork-test-*`），拒绝指向真实 `~/.narrafork`，设置 `NARRAFORK_TEST=1`，从预迁移的 SQLite 模板播种数据库（`tests/sqlite-template.ts`），并在 `beforeEach/afterEach` 里把 `settings` 单例恢复到预载快照。`tests/preload-isolation.test.ts` 校验这件事，CI 先单独跑它。
 - CI（`.github/workflows/ci.yml`）：static-checks（含知识树检查 `bun scripts/knowledge.ts check`）、build（前端构建 + tsgo + 远程前端构建，产物上传）、tests 四分片（`matrix.shard: [1..4]`）、最后 CI Gate。分片入口 `bun scripts/run-ci-tests.ts --isolate --only-failures --shard=N/4 --parallel=2 --timings=… --update-timings --reporter=junit`；`run-ci-tests.ts:buildNativeTestCommand` 只接受这组固定参数；计时文件 `.github/test-timings.json` 仅作调度提示，bun 仍自行发现全部测试文件。
+- 工作树生命周期矩阵使用 `scripts/run-worktree-lifecycle-tests.ts`，固定17个文件各启动一次独立 Bun 进程，避免文件间遗留进程资源。保持默认单例超时、`--isolate`、原断言与三平台矩阵；普通失败继续其余文件并汇总非零退出，总预算18分钟或取消会结束当前子进程并停止后续文件。它不重试、不筛选测试名称，也不用于主Release产物恢复。
+- `agent-message-delivery.test.ts` 准备“运行中接收Send、取消、编辑human input”的场景时须实际持有execution owner：只写DB working不足以阻止真实后台wake。准备后在owner仍持有时检查wake不消费队列并drain通信工作，再释放owner进入restart，防止测试和未完成wake争抢同一输入；保留恰好一次与事务回滚断言。
 - 测试作业会装 zstd/podman/git/ripgrep，拉 `postgres:17-alpine` 镜像，并安装固定版本 Chrome（146.0.7680.31）到 `NF_TEST_CHROMIUM_PATH`；`tests/scripts/ci-workflow.test.ts` 本身断言工作流的权限、动作 pin、各步骤顺序。
 - `bun test` 会**并发**跑不同文件，而 preload 只装一个 `NARRAFORK_HOME`：两个文件都重写同一个 `ssh_known_hosts`/`ssh-hosts.json` 时，一个文件的 `beforeEach` 会把另一个文件的 fixture 删掉，表现为「主机指纹策略时好时坏」。`tests/ssh-test-home.ts` 的 `createIsolatedSshHome(label)` 在 `beforeEach` 里把 `NARRAFORK_HOME` 换成本文件独占的临时目录（`getNarraforkHome()` 每次调用都读环境变量），`afterEach` 还原；新的 SSH 相关测试文件都要用它。
 - 需要协议对端的测试用**进程内服务端**，不 spawn 外部程序：`server/services/__tests__/ssh-server-fixture.ts` 起一个 `ssh2.Server`（真握手、密码/keyboard-interactive/publickey、exec、shell），端口由内核分配，断言跑在回环上。这样测的是协商与认证行为，而不是桩的返回值；失败路径（拒绝主机钥匙、错误密码）也要覆盖，并且给服务端挂 `error` 监听，否则被拒的握手会变成未捕获异常让测试挂掉。

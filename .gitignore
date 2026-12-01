@@ -42,6 +42,7 @@ analyze2/
 script/
 scripts/*
 !scripts/check-style-tokens.ts
+!scripts/run-worktree-lifecycle-tests.ts
 !scripts/summarize-ci-tests.py
 !scripts/ci-native-diagnostics.ts
 !scripts/install-ci-chrome.ts

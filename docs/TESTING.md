@@ -63,6 +63,18 @@ bun server/index.ts --no-auto-resume
 - **Tests (1/4…4/4)**：下载构建产物，验证测试 preload 的数据隔离，再使用 Bun 原生 `--shard=1/4` 至 `4/4` 执行完整测试集，每片均带 `--isolate` 和固定的 `--parallel=2`。Bun 按 `.github/test-timings.json` 中的历史文件耗时均衡分片、优先调度慢文件；它只是调度提示，不是文件清单，新增或缺少提示的测试仍由 Bun 自动发现。`scripts/run-ci-tests.ts` 有界校验后将提示独占复制到 `artifacts/ci-test-timings.json`，`--update-timings` 仅更新该片的 artifact；不写回仓库基线，不执行自建文件过滤，也不使用共享同文件状态的 `--concurrent`/`--no-isolate`。runner 原样转交白名单内 native 参数（仍兼容旧五参数），将 stdout/stderr 接到独占常规日志文件、由父进程有界分块转发，保留针对 Bun 1.4.2 隔离上下文 stdio sink 回收时误操作 `spawnSync` 私有 poll 的规避（当前固定 Bun 1.4.3，不假定升级已修复该缺陷）；不重试、不筛选测试、不改变单例时限，整片 watchdog 为 30 分钟、总日志预算 64MiB，取消和超限均失败。矩阵 `fail-fast: false`，保留各片失败、原始日志、唯一命名的 JUnit 和耗时报告，不设置 `continue-on-error`。正常结束时生成报告，失败也尝试上传；预检失败或超时可能没有报告，仍不能算通过。
 - **CI Gate**：只有以上任务全部成功才成功；失败、取消或跳过都不能变成通过。启用合并保护时选择该检查；仅增加 workflow 不会自动修改仓库保护规则。
 
+### 工作树生命周期矩阵
+
+`worktree-protection-lifecycle.yml` 继续在 Linux、macOS 和 Windows 执行同一组17个文件。
+`scripts/run-worktree-lifecycle-tests.ts` 为每个文件启动独立的 `bun test --isolate` 进程，
+每个文件只执行一次；普通失败会记录并继续剩余文件，最终返回非零，不重试或放宽单例超时。
+runner 总预算18分钟，工作流 job 上限20分钟；取消或预算耗尽时终止当前子进程并停止后续文件。
+这用于避免跨测试文件共享进程资源，不能把未分配到 runner 的平台当作通过。
+
+涉及 Send 后手动消费队列的测试，准备“运行中会话”时必须持有真实 execution owner；只设置数据库状态
+可能被后台唤醒当作僵尸状态。应在持有 owner 时排空后台通信，再释放并执行显式 restart，不能靠延时
+或删掉恰好一次断言消除竞争。
+
 ### SQLite 历史资产
 
 `drizzle/*.sql`、`drizzle/meta/_journal.json` 和历史 `*_snapshot.json` 必须随仓库提供。普通数据库测试会回放完整历史，部分升级守卫还直接读取具体历史 SQL/快照；重新生成一个当前 schema 的初始迁移不能替代历史链。

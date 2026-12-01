@@ -74,9 +74,14 @@ const {
 const { clearTeamInbox, deliverTeamMessage, drainTeamInbox, projectTeamMessage } = await import(
 	"../subagent-team"
 );
-const { listInboxRows, inboxDelivery, inboxAgentText, runtimeInbox, claimInboxHead } = await import(
-	"../agent-runtime/inbox"
-);
+const {
+	listInboxRows,
+	inboxDelivery,
+	inboxAgentText,
+	runtimeInbox,
+	claimInboxHead,
+	wakeInboxIfEligible,
+} = await import("../agent-runtime/inbox");
 const { tryClaimExecution, getExecutionOwner } = await import("../agent-runtime/ownership");
 afterEach(async () => {
 	for (const id of ["parent", "child", "sibling"]) getExecutionOwner(id)?.release();
@@ -1024,6 +1029,10 @@ describe("Send exact delivery receipts", () => {
 		"creator lookup",
 		"creator rejection",
 	])("edited human input after cancelled Send commits once despite post-commit failure: %s", async (failure) => {
+		// A DB "working" status alone is not a running session: Send schedules a real wake.
+		// Keep ownership through setup so that wake cannot steal the human draft before restart.
+		const preparationOwner = tryClaimExecution("child", "run");
+		if (!preparationOwner) throw new Error("Expected fixture execution owner");
 		sqlite
 			.prepare(
 				"INSERT INTO users (id, username, password_hash, created_at) VALUES ('editor', 'Editor', 'unused', ?)",
@@ -1058,6 +1067,12 @@ describe("Send exact delivery receipts", () => {
 		// Explicit turn/pass input must wait for restart, never inject into this pass.
 		expect(await inPass({ narratorId: "child", currentUserId: "editor" })).toBeNull();
 		expect(await getBufferedMessages("child")).toHaveLength(1);
+		expect(await wakeInboxIfEligible("child")).toBe(false);
+		await drainRuntimeTestWork();
+		expect(getExecutionOwner("child")).toBe(preparationOwner);
+		expect(runStarts).toHaveLength(0);
+		expect(await getBufferedMessages("child")).toHaveLength(1);
+		preparationOwner.release();
 		const restores: Array<() => void> = [];
 		let rowsAtCreatorFailure = 0;
 		if (failure === "parent lookup") {
@@ -1143,6 +1158,8 @@ describe("Send exact delivery receipts", () => {
 	});
 
 	test("edited human input rolls back message/ref/version and requeues on a real transaction failure", async () => {
+		const preparationOwner = tryClaimExecution("child", "run");
+		if (!preparationOwner) throw new Error("Expected fixture execution owner");
 		const result = await send();
 		runtimeInbox.cancel(
 			(await agentQueued())[0].delivery.deliveryId as string,
@@ -1153,6 +1170,12 @@ describe("Send exact delivery receipts", () => {
 		expect(await updateBufferedMessage("child", queued.id, "retry human correction")).toBe(true);
 		const edited = (await getBufferedMessages("child"))[0];
 		expect(await inPass({ narratorId: "child" })).toBeNull();
+		expect(await wakeInboxIfEligible("child")).toBe(false);
+		await drainRuntimeTestWork();
+		expect(getExecutionOwner("child")).toBe(preparationOwner);
+		expect(runStarts).toHaveLength(0);
+		expect(await getBufferedMessages("child")).toHaveLength(1);
+		preparationOwner.release();
 		sqlite.run(`CREATE TEMP TRIGGER fail_message_ref BEFORE INSERT ON narrator_message_refs
 			BEGIN SELECT RAISE(ABORT, 'ref insertion unavailable'); END`);
 		try {

@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import {
+	WORKTREE_LIFECYCLE_BUDGET_MS,
+	WORKTREE_LIFECYCLE_TEST_FILES,
+} from "../../scripts/run-worktree-lifecycle-tests";
 
 type Step = {
 	uses?: string;
@@ -51,6 +55,7 @@ describe("worktree protection lifecycle CI", () => {
 	test("runs the same strict native regression on Linux, macOS, and Windows", () => {
 		expect(lane.strategy.matrix.os).toEqual(["ubuntu-latest", "macos-latest", "windows-latest"]);
 		expect(lane.strategy["fail-fast"]).toBe(false);
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub Actions expression, not JS.
 		expect(lane["runs-on"]).toBe("${{ matrix.os }}");
 		expect(lane["timeout-minutes"]).toBe(20);
 		expect(lane["continue-on-error"]).toBeUndefined();
@@ -58,14 +63,22 @@ describe("worktree protection lifecycle CI", () => {
 	});
 
 	test("keeps every related isolated test without retries or error suppression", () => {
-		const step = lane.steps.find((entry) => entry.run?.startsWith("bun test"));
-		expect(step).toBeDefined();
-		expect(step?.if).toBeUndefined();
-		expect(step?.["continue-on-error"]).toBeUndefined();
-		const command = step?.run?.trim().split(/\s+/) ?? [];
-		expect(command.slice(0, 3)).toEqual(["bun", "test", "--isolate"]);
-		expect(command.slice(3)).toEqual(relatedTests);
-		expect(step?.run).not.toMatch(/\|\|\s*(?:true|:)|exit\s+0|--retry|--test-name/);
+		const steps = lane.steps.filter((entry) =>
+			entry.run?.includes("scripts/run-worktree-lifecycle-tests.ts"),
+		);
+		expect(steps).toHaveLength(1);
+		const step = steps[0];
+		expect(step.if).toBeUndefined();
+		expect(step["continue-on-error"]).toBeUndefined();
+		expect(step.run?.trim().split(/\s+/)).toEqual([
+			"bun",
+			"scripts/run-worktree-lifecycle-tests.ts",
+		]);
+		expect(WORKTREE_LIFECYCLE_TEST_FILES).toEqual(relatedTests);
+		expect(WORKTREE_LIFECYCLE_TEST_FILES).toHaveLength(17);
+		expect(new Set(WORKTREE_LIFECYCLE_TEST_FILES).size).toBe(17);
+		expect(WORKTREE_LIFECYCLE_BUDGET_MS).toBe(18 * 60 * 1_000);
+		expect(WORKTREE_LIFECYCLE_BUDGET_MS).toBeLessThan(lane["timeout-minutes"] * 60 * 1_000);
 		for (const path of relatedTests) expect(existsSync(join(root, path)), path).toBe(true);
 	});
 
@@ -73,6 +86,8 @@ describe("worktree protection lifecycle CI", () => {
 		for (const event of ["push", "pull_request"] as const) {
 			for (const path of [
 				workflowPath,
+				"scripts/run-worktree-lifecycle-tests.ts",
+				"tests/scripts/worktree-lifecycle-runner.test.ts",
 				"server/db/resource-protection-index.ts",
 				"server/lib/agent/execution/path-semantics.ts",
 				"server/lib/agent/execution/local-backend.ts",
@@ -97,7 +112,21 @@ describe("worktree protection lifecycle CI", () => {
 		const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 		const setup = lane.steps.find((step) => step.uses === "oven-sh/setup-bun@v2");
 		expect(setup?.with?.["bun-version"]).toBe(pkg.packageManager.replace(/^bun@/, ""));
-		expect(lane.steps.some((step) => step.run === "bun install --frozen-lockfile")).toBe(true);
-		for (const step of lane.steps) expect(step["continue-on-error"]).toBeUndefined();
+		expect(setup?.with?.["bun-version"]).toBe("1.4.3");
+		const installIndex = lane.steps.findIndex(
+			(step) => step.run === "bun install --frozen-lockfile",
+		);
+		const testIndex = lane.steps.findIndex(
+			(step) => step.run === "bun scripts/run-worktree-lifecycle-tests.ts",
+		);
+		expect(installIndex).toBeGreaterThanOrEqual(0);
+		expect(testIndex).toBeGreaterThan(installIndex);
+		for (const step of lane.steps) {
+			expect(step["continue-on-error"]).toBeUndefined();
+			expect(step.if).toBeUndefined();
+			expect(step.run ?? "").not.toMatch(
+				/\|\|\s*(?:true|:)|exit\s+0|--retry|--test-name|--timeout|--skip|--bail/,
+			);
+		}
 	});
 });
