@@ -256,6 +256,7 @@ describe("published recovery component mode forwarding", () => {
 					? ["index", "--plan=plan.json", "--publish=true"]
 					: [command, "--tag=v0.9.0", "--source-run-id=45", "--bundle-dir=bundle"],
 			parseCiReleaseArgs,
+			assertPublishedPlatformScope,
 			timeReleasePhase: (_phase: string, _details: unknown, operation: () => unknown) =>
 				operation(),
 			AbortController,
@@ -279,7 +280,7 @@ describe("published recovery component mode forwarding", () => {
 			restoreCiReleaseBundle: async () => ({ plan: original }),
 			verifyReleaseBundle: async () => ({ plan: original }),
 			hashReleaseFile: async () => ({ sha256: "a".repeat(64) }),
-			preparePublishedUpdateIndexRelease: async () => ({}),
+			preparePublishedUpdateIndexRelease: async () => ({ release: { files: [] } }),
 			revalidateCiReleasePlan: async (
 				value: unknown,
 				options: { requireAlreadyPublished?: boolean; publish: boolean },
@@ -314,6 +315,7 @@ describe("published recovery component mode forwarding", () => {
 				required: (values: Record<string, string>, name: string) => values[name],
 				assertBridgeMode: () => {},
 				validateBuildRecoveryArgs,
+				releasePlatformScope,
 				createCiReleasePlan: async (options: typeof seen) => {
 					seen = options;
 					throw stop;
@@ -361,6 +363,7 @@ describe("release workflow safety", () => {
 			"build_run_attempt",
 			"build_run_id",
 			"index_only",
+			"platform_scope",
 			"publish",
 			"smoke_target",
 			"source_run_id",
