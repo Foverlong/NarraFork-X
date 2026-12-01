@@ -147,7 +147,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [windows-2025, windows-11-arm, macos-26-intel, macos-26]
+        runner: [windows-2025, windows-11-arm, macos-26-intel, xcode-27]
     env:
       CGO_ENABLED: "0"
     defaults:

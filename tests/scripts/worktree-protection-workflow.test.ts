@@ -53,7 +53,7 @@ const relatedTests = [
 
 describe("worktree protection lifecycle CI", () => {
 	test("runs the same strict native regression on Linux, macOS, and Windows", () => {
-		expect(lane.strategy.matrix.os).toEqual(["ubuntu-latest", "macos-latest", "windows-latest"]);
+		expect(lane.strategy.matrix.os).toEqual(["ubuntu-latest", "xcode-27", "windows-latest"]);
 		expect(lane.strategy["fail-fast"]).toBe(false);
 		// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub Actions expression, not JS.
 		expect(lane["runs-on"]).toBe("${{ matrix.os }}");

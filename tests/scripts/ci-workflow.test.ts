@@ -618,6 +618,27 @@ describe("generic CI workflow", () => {
 		}
 	});
 
+	test("native editor and executor lanes retain Intel and the verified ARM64 runner", () => {
+		const editor = Bun.YAML.parse(
+			readFileSync(join(repository, ".github/workflows/file-revert-cross-platform.yml"), "utf8"),
+		) as Workflow;
+		const executor = Bun.YAML.parse(
+			readFileSync(join(repository, ".github/workflows/remote-executor.yml"), "utf8"),
+		) as Workflow;
+		expect(editor.jobs["editor-host-save"].strategy).toEqual({
+			"fail-fast": false,
+			matrix: { os: ["ubuntu-24.04", "windows-2025", "macos-26-intel", "xcode-27"] },
+		});
+		expect(executor.jobs["executor-native-files"].strategy).toEqual({
+			"fail-fast": false,
+			matrix: { runner: ["windows-2025", "windows-11-arm", "macos-26-intel", "xcode-27"] },
+		});
+		for (const job of [editor.jobs["editor-host-save"], executor.jobs["executor-native-files"]]) {
+			expect(job.if).toBeUndefined();
+			expect(job["continue-on-error"]).toBeUndefined();
+		}
+	});
+
 	test("plugin types have a required owner while every native security platform remains mandatory", () => {
 		const plugin = Bun.YAML.parse(
 			readFileSync(join(repository, ".github/workflows/plugin-platform-acceptance.yml"), "utf8"),
@@ -632,7 +653,7 @@ describe("generic CI workflow", () => {
 		const native = plugin.jobs["cross-platform-security"];
 		expect(native.strategy).toEqual({
 			"fail-fast": false,
-			matrix: { os: ["ubuntu-latest", "macos-latest", "windows-latest"] },
+			matrix: { os: ["ubuntu-latest", "xcode-27", "windows-latest"] },
 		});
 		expect(native["runs-on"]).toBe(expression("matrix.os"));
 		expect(native["timeout-minutes"]).toBe(20);

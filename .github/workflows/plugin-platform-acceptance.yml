@@ -182,7 +182,7 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          - macos-latest
+          - xcode-27
           - windows-latest
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20

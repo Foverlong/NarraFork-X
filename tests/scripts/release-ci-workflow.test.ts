@@ -432,6 +432,16 @@ describe("release workflow safety", () => {
 		const matrix = releaseMatrix(plan);
 		expect(matrix.include).toHaveLength(8);
 		expect(new Set(matrix.include.map((entry) => entry.target)).size).toBe(8);
+		expect(matrix.include.find((entry) => entry.target === "darwin-arm64")).toMatchObject({
+			buildRunner: "xcode-27",
+			smokeRunner: "xcode-27",
+		});
+		expect(matrix.include.find((entry) => entry.target === "darwin-x64")).toMatchObject({
+			buildRunner: "macos-15-intel",
+			smokeRunner: "macos-15-intel",
+		});
+		expect(release.jobs.build?.["runs-on"]).toBe(expression("matrix.buildRunner"));
+		expect(release.jobs.smoke?.["runs-on"]).toBe(expression("matrix.smokeRunner"));
 		expect(
 			matrix.include.every((entry) => entry.binary === `narrafork-${plan.version}-${entry.suffix}`),
 		).toBe(true);

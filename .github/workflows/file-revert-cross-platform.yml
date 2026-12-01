@@ -49,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025, macos-26-intel, macos-26]
+        os: [ubuntu-24.04, windows-2025, macos-26-intel, xcode-27]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
