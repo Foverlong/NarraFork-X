@@ -609,7 +609,9 @@ test("matrix normalization refuses missing, foreign-attempt and symlink director
 
 describe("Windows publication scope", () => {
 	const windows = { ...plan, platformScope: "windows" as const };
-	const targets = ["windows-x64", "windows-x64-baseline", "windows-arm64"];
+	const targets = ["windows-x64", "windows-x64-baseline", "windows-arm64"] satisfies Array<
+		(typeof CI_RELEASE_TARGETS)[number]["target"]
+	>;
 	test("the explicit Windows choice builds and natively checks exactly three targets", () => {
 		expect(releaseMatrix(windows).include.map(({ target }) => target)).toEqual(targets);
 		expect(releaseMatrix(plan).include).toHaveLength(8);
