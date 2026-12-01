@@ -6,8 +6,10 @@
  * The host's global git configuration is replaced by a temporary one for the whole file.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
+	appendFile,
 	chmod,
 	mkdir,
 	mkdtemp,
@@ -1741,6 +1743,10 @@ describe("the fetch of origin's base (review 5)", () => {
 	});
 
 	test("the host's remote.origin.proxy is used, the repository's never; no login on argv (Devin)", async () => {
+		// Only this fixture's credentials are relevant when other test files run in parallel.
+		const urlPassword = `url-${randomUUID()}`;
+		const proxyPassword = `proxy-${randomUUID()}`;
+		const originUrl = `http://alice:${urlPassword}@127.0.0.1:1/o/r.git`;
 		const keys = ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "no_proxy", "NO_PROXY"];
 		const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
 		for (const key of keys) delete process.env[key];
@@ -1749,8 +1755,10 @@ describe("the fetch of origin's base (review 5)", () => {
 			const server = Bun.serve({
 				port: 0,
 				hostname: "127.0.0.1",
-				fetch: (request) => {
+				fetch: async (request) => {
 					seen.push(`${name} ${request.url}`);
+					// Keep the transport alive until its argv has actually been inspected.
+					await observe();
 					return new Response("no", { status: 502 });
 				},
 			});
@@ -1765,18 +1773,28 @@ describe("the fetch of origin's base (review 5)", () => {
 				const argv = await readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => "");
 				// git's own processes only (not a shell whose script names the secret).
 				if (!/git/.test(argv.split("\0")[0] ?? "")) continue;
-				if (argv.includes("pxs3cr3t") || argv.includes("s3cr3t@")) leaks.push(argv);
+				if (argv.includes(proxyPassword) || argv.includes(urlPassword)) leaks.push(argv);
 			}
 		};
-		const timer = setInterval(() => void scan(), 5);
+		let scanning: Promise<void> | undefined;
+		const observe = () => {
+			scanning ??= scan().finally(() => {
+				scanning = undefined;
+			});
+			return scanning;
+		};
+		let timer: ReturnType<typeof setInterval> | undefined;
 		try {
 			await commitFile("a.txt", "a\n", "base");
-			await git(["remote", "add", "origin", "http://alice:s3cr3t@127.0.0.1:1/o/r.git"]);
+			// Seed secrets as config bytes, not via a git setup command that the scanner
+			// would correctly flag. Only the production fetch/push is under observation.
+			await appendFile(join(repo, ".git", "config"), `\n[remote "origin"]\n\turl = ${originUrl}\n`);
 			await git(["config", "remote.origin.proxy", `http://127.0.0.1:${mine.server.port}`]);
 			await writeFile(
 				globalConfig,
-				`${HOST_USER}[remote "origin"]\n\tproxy = http://px:pxs3cr3t@127.0.0.1:${host.server.port}\n`,
+				`${HOST_USER}[remote "origin"]\n\tproxy = http://px:${proxyPassword}@127.0.0.1:${host.server.port}\n`,
 			);
+			timer = setInterval(() => void observe(), 5);
 			const result = await teamRepoGit(repo).fetchBaseFromOrigin("main");
 			expect(result.ok).toBe(false);
 			expect(host.seen.length).toBeGreaterThan(0);
@@ -1785,14 +1803,16 @@ describe("the fetch of origin's base (review 5)", () => {
 			// The push to origin's URL goes through it too (「发起 PR」 on a proxied host).
 			host.seen.length = 0;
 			const pushed = await teamRepoGit(repo).pushBranch({
-				url: "http://alice:s3cr3t@127.0.0.1:1/o/r.git",
+				url: originUrl,
 				head: await git(["rev-parse", "HEAD"]),
 				branch: "team/x",
 			});
 			expect(pushed.outcome).toBe("failed");
 			expect(host.seen[0]).toContain("127.0.0.1:1/o/r.git/info/refs?service=git-receive-pack");
 			expect(mine.seen).toEqual([]);
-			await scan();
+			clearInterval(timer);
+			await scanning;
+			await observe();
 			expect(leaks).toEqual([]);
 			// Origin rewritten by the host to a destination a host `http.<prefix>.proxy` names: the
 			// argument is the destination, so origin's proxy (keyed on it) still wins (Devin).
@@ -1819,6 +1839,7 @@ describe("the fetch of origin's base (review 5)", () => {
 			expect(mine.seen).toEqual([]);
 		} finally {
 			clearInterval(timer);
+			await scanning;
 			host.server.stop(true);
 			mine.server.stop(true);
 			for (const key of keys)

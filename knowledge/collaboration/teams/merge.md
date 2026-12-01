@@ -113,6 +113,7 @@ verified_at: 7303089afdc233b6dbff4441b2f9f025813801a6
 - 测试：`team-git-write.test.ts`（真实仓库：干净合并、冲突上限、合并驱动与 hook 不运行、被检出时拒绝、非快进、签名与身份、只拉远程跟踪 ref）、`team-merge-local.test.ts`（落地、prepared 时人的检出逐字节不变、快进前提、冲突、并发两个合并、工作者提交竞态、守卫、GitHub 拒绝、git 太旧、崩溃按祖先自愈与清理）、`team-work-start.test.ts`、`project-teams-work.test.ts` 的 merge 段。
 
 ## 改它时
+- 检查 fetch/push 凭据不进入 argv 的真实进程测试时，先把假凭据写入测试仓库的配置文件，再开始观察生产调用；不要把 `git remote add <带密码URL>` 的准备命令纳入泄漏检测。每例使用独占假凭据，代理响应等待本次扫描，结束时排空扫描，避免并行用例或迟到扫描制造误报。生产的凭据剥离与断言不变。
 - 加合并的拒绝码：`team-merge.ts`、`team-page-model.ts:MERGE_ERROR_CODES` 与 en / zh-CN 的 `teams.page.merge.errors.*`（模型测试核对每个原因与阻碍都有文案）。
 - 加禁用原因或快进阻碍：`shared/project-teams.ts` 的 `TEAM_MERGE_DISABLED_REASONS` / `TEAM_FAST_FORWARD_BLOCKERS` 与两种语言的文案。
 - 新的写 git 只进 `team-git-write.ts`，带超时与输出上限，用 `git-exec-hardening.ts` 的覆盖；不能在任何人的检出里写，除了显式的快进。
