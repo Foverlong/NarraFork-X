@@ -6,7 +6,13 @@ import { isValidReleaseVersion } from "../../shared/release-version";
 import { validateSmokeMetadata } from "../smoke-release-binary";
 import { CI_METADATA_LIMIT, hashReleaseFile, readReleaseText } from "./ci-release-io";
 import { ciReleaseTargets } from "./ci-release-types";
-import { type GhRunner, getRelease, runGh, verifyRemoteTag } from "./github-release";
+import {
+	type GhRunner,
+	getRelease,
+	parseRemoteRelease,
+	runGh,
+	verifyRemoteTag,
+} from "./github-release";
 
 export function rebuildPlan(version: string, commit: string, repository: string) {
 	if (
@@ -146,29 +152,48 @@ export async function publishRebuild(plan: Plan, assets: Asset[], run: GhRunner 
 			]);
 		}
 		await verifyRemoteTag(run, repository, tag, commit);
-		await run([
-			"release",
-			"create",
+		// GitHub returns the draft ID before it is discoverable by tag or listing.
+		release = parseRemoteRelease(
+			await run([
+				"api",
+				`repos/${repository}/releases`,
+				"--method",
+				"POST",
+				"-f",
+				`tag_name=${tag}`,
+				"-f",
+				`name=${tag}`,
+				"-f",
+				`body=${body}`,
+				"-F",
+				"draft=true",
+				"-F",
+				"prerelease=true",
+				"-f",
+				"make_latest=false",
+			]),
 			tag,
-			"--repo",
-			repository,
-			"--verify-tag",
-			"--draft",
-			"--prerelease",
-			"--latest=false",
-			"--title",
-			tag,
-			"--notes",
-			body,
-		]);
-		release = await getRelease(run, repository, tag);
-		if (!release?.draft) throw new Error("Expected the newly created rebuild draft");
+		);
+		if (!release.draft) throw new Error("Expected the newly created rebuild draft");
 	}
 	await verifyRemoteTag(run, repository, tag, commit);
 	const missing = missingAssets(release, assets, body);
 	if (!release.draft) return; // Complete, identical public prerelease: read-only success.
-	for (const asset of missing)
-		await run(["release", "upload", tag, asset.path, "--repo", repository]);
+	const uploadUrl = `https://uploads.github.com/repos/${repository}/releases/${release.id}/assets`;
+	for (const asset of missing) {
+		await run([
+			"api",
+			`${uploadUrl}?name=${encodeURIComponent(asset.name)}`,
+			"--method",
+			"POST",
+			"--header",
+			"Content-Type: application/octet-stream",
+			"--header",
+			`Content-Length: ${asset.size}`,
+			"--input",
+			asset.path,
+		]);
+	}
 	const verified = await getRelease(run, repository, tag, release.id);
 	if (!verified?.draft || missingAssets(verified, assets, body).length)
 		throw new Error("Incomplete rebuild draft");

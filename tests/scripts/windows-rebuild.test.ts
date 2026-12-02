@@ -40,7 +40,7 @@ function github(initial: ReturnType<typeof draft> | null, tagCommit: string | nu
 	const state = { release: initial, tagCommit, canonicalDraft: false, corruptUpload: false };
 	const api = `repos/${repository}/`;
 	const run: GhRunner = (args) => {
-		const [command, route, name] = args;
+		const [command, route] = args;
 		if (command === "api" && !args.includes("--method")) {
 			if (route === `${api}releases/tags/v${plan.version}`)
 				return JSON.stringify({
@@ -69,23 +69,35 @@ function github(initial: ReturnType<typeof draft> | null, tagCommit: string | nu
 			)
 				state.tagCommit = commit;
 			else if (
-				command === "release" &&
-				route === "create" &&
-				name === tag &&
+				command === "api" &&
+				route === `${api}releases` &&
 				!state.release &&
-				["--draft", "--prerelease", "--latest=false", "--verify-tag", body].every((flag) =>
-					args.includes(flag),
-				)
-			)
+				[
+					"POST",
+					`tag_name=${tag}`,
+					`name=${tag}`,
+					`body=${body}`,
+					"draft=true",
+					"prerelease=true",
+					"make_latest=false",
+				].every((flag) => args.includes(flag))
+			) {
 				state.release = draft();
-			else if (
-				command === "release" &&
-				route === "upload" &&
-				name === tag &&
+				return JSON.stringify(state.release);
+			} else if (
+				command === "api" &&
+				route.startsWith(`https://uploads.github.com/${api}releases/12/assets?name=`) &&
 				state.release?.draft
 			) {
-				const asset = remote.find(({ name }) => `/dist/${name}` === args[3]);
-				if (!asset || args.includes("--clobber")) throw new Error("Unsafe upload");
+				const assetName = new URL(route).searchParams.get("name");
+				const asset = remote.find(({ name }) => name === assetName);
+				if (
+					!asset ||
+					!args.includes("POST") ||
+					args.at(-1) !== `/dist/${asset.name}` ||
+					!args.includes(`Content-Length: ${asset.size}`)
+				)
+					throw new Error("Unexpected upload");
 				state.release.assets.push(state.corruptUpload ? { ...asset, digest: "bad" } : asset);
 			} else if (
 				command === "api" &&
@@ -207,7 +219,12 @@ test("verifies all six actual files including sidecars, and seals their hashes i
 
 test("creates a new tag and draft, publishes verified assets and repeats without writing", async () => {
 	const gh = github(null, null);
-	await publishRebuild(plan, assets, gh.run);
+	// During initial publication GitHub can return 404 for the tag and omit the draft from lists.
+	await publishRebuild(plan, assets, (args) => {
+		if (gh.state.release?.draft && args[1] === `repos/${repository}/releases/tags/${tag}`)
+			throw new Error("HTTP 404");
+		return gh.run(args);
+	});
 	expect(gh.state.release?.draft).toBe(false);
 	expect(gh.state.release?.assets).toHaveLength(7);
 	expect(gh.writes).toHaveLength(10);
@@ -220,13 +237,15 @@ test("resumes only matching draft assets and rechecks them before promotion", as
 	const matching = github({ ...draft(), assets: remote.slice(0, 4) });
 	await publishRebuild(plan, assets, matching.run);
 	expect(matching.state.release?.draft).toBe(false);
-	expect(matching.writes.filter((args) => args[1] === "upload").map((args) => args[3])).toEqual(
-		assets.slice(4).map(({ path }) => path),
-	);
+	expect(
+		matching.writes
+			.filter((args) => args[1].startsWith("https://uploads.github.com/"))
+			.map((args) => args.at(-1)),
+	).toEqual(assets.slice(4).map(({ path }) => path));
 	const gh = github({ ...draft(), assets: remote.slice(0, 4) });
 	gh.state.corruptUpload = true;
 	await expect(publishRebuild(plan, assets, gh.run)).rejects.toThrow("mismatched");
-	expect(gh.writes.map((args) => args[3])).toEqual(assets.slice(4).map(({ path }) => path));
+	expect(gh.writes.map((args) => args.at(-1))).toEqual(assets.slice(4).map(({ path }) => path));
 	expect(gh.state.release?.draft).toBe(true);
 });
 

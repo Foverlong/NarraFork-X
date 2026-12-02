@@ -486,7 +486,11 @@ async function stageAssets(options: GitHubReleaseOptions, directory: string): Pr
 	return assets;
 }
 
-function parseRemoteRelease(output: string, tag: string, knownReleaseId?: number): RemoteRelease {
+export function parseRemoteRelease(
+	output: string,
+	tag: string,
+	knownReleaseId?: number,
+): RemoteRelease {
 	const result = JSON.parse(output) as RemoteRelease;
 	if (
 		!result ||
