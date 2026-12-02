@@ -8,6 +8,9 @@ anchors:
   - scripts/lib/stable-baseline-patch.ts
   - scripts/mirror-update-server.ts
   - .github/workflows/release.yml
+  - .github/workflows/windows-rebuild.yml
+  - scripts/lib/ci-release-windows-rebuild.ts
+  - tests/scripts/windows-rebuild.test.ts
   - scripts/lib/ci-release-types.ts
   - scripts/ci-release.ts
   - scripts/lib/ci-release-plan.ts
@@ -90,7 +93,7 @@ keywords:
   - /changelog
   - embedded-changelog.ts
 status: draft
-verified_at: 4d69bf50aa11b8bfaf6cc4a12a71f118ace320d2
+verified_at: e3ff057436306f113b3de2c16f829664b9d2c5ac
 ---
 # 发布与更新
 
@@ -102,6 +105,7 @@ GitHub Release 是发布的权威来源；更新服务器（`update-server/`）�
 - `release.yml` 只能 `workflow_dispatch`（输入 `tag`、`publish`、`index_only` 等），`publish` 默认 false；作业链为 preflight → 各平台 peer 构建/冒烟/组装 → verify（调用 ci.yml 全量检查）→ 各目标 Build 与原生 Smoke → assemble → publish verified release → Release Gate；并发组 `main-program-release` 串行，不取消进行中的发布。另有一组 `restore-*` 作业用于不重建地恢复原始产物。
 - 主程序 runner 矩阵来自 trusted control 的 `scripts/lib/ci-release-types.ts:CI_RELEASE_TARGETS`，经 `releaseMatrix` 输出给 build/smoke；ARM64 两阶段都用 `xcode-27`，Intel 保持 `macos-15-intel`。控制分支可更新 runner 而不移动目标 tag，目标构建仍绑定其 commit，原生 smoke 校验真实架构与原产物。辅助组件 recipe/fingerprint 不因主程序 runner 切换而改写。
 - 发布范围由 dispatch `platform_scope` 进入 `plan.platformScope`，缺省/all保持八平台，windows固定三个Windows目标。`ciReleaseTargets(plan)`统一驱动矩阵、基线、封包、publisher资产和source_run_id恢复证明；恢复范围必须与封存计划相同，不能把全平台bundle重新裁成Windows。Windows暂拒绝buildSource原构建恢复。索引修复也检查显式Windows范围的公开平台集合；主程序来源和组件pin保持不变。
+- Windows 同版本修订由 `windows-rebuild.yml` 在 `main` 上手动触发。它按提交 SHA 构建三个 Windows 目标并运行原生验证。选择发布后，经 `release` 环境审批，用户可在 `windows-rebuild-<产品版本>-<12位提交>` 预发布页面手动下载程序与校验清单。自动更新继续使用正式版本索引。
 - changelog 在构建时被嵌入（`scripts/lib/build-materials.ts:renderChangelogs` 生成 `server/generated/embedded-changelog.ts`，缺 `version`/`date`/`en` 或解析失败的文件被静默跳过，按版本倒序）；`/changelog` 页展示它。
 - 补丁：更新用 zstd 差分补丁（`server/lib/zstd-patch.ts`，`vendor/zstd`）。`scripts/lib/stable-baseline-patch.ts` 为某版本成为稳定版时，额外生成以“上一个稳定版”为基线的补丁，免得稳定通道用户重放整条 beta 链。`release.ts` 明确声明补丁只由 GitHub Release CI 生成，镜像不生成。
 - 客户端更新源：`settings.update.source` 为 `github`（默认）或 `update-server`，`channel` 默认 `stable`；`update-service.ts:getCurrentUpdateSourceIdentity` 把当前来源固化成身份，下载/应用前用 `isUpdateSourceCurrent` 核对，来源中途变了就报 `UPDATE_SOURCE_CHANGED`。

@@ -504,7 +504,7 @@ function parseRemoteRelease(output: string, tag: string, knownReleaseId?: number
 	return result;
 }
 
-async function getRelease(
+export async function getRelease(
 	run: GhRunner,
 	repository: string,
 	tag: string,
@@ -565,7 +565,7 @@ async function getRelease(
 	return parseRemoteRelease(output, tag, knownReleaseId);
 }
 
-async function verifyRemoteTag(
+export async function verifyRemoteTag(
 	run: GhRunner,
 	repository: string,
 	tag: string,
