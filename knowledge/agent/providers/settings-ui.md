@@ -55,7 +55,7 @@ keywords:
   - CustomApiProviderSection
   - /providers/:id/models
 status: draft
-verified_at: 2c639f086aef21d60357f1e002e62767938833e8
+verified_at: a3551b2faa345499da6014b2b3e3a29531dbc886
 ---
 # 设置页与路由
 
@@ -63,7 +63,7 @@ verified_at: 2c639f086aef21d60357f1e002e62767938833e8
 
 ## 关键规则
 - 建立连接：`AddProviderPage` + `provider-catalog.ts`（预设取自 `GET /api/sourcing/templates`）。
-- 排布与状态：`ProviderOverviewView` + `ProviderConfigView` 排布，`ProviderCard`、`ProviderStatusBadge` 显示状态。
+- `ProviderOverviewView` 和 `ProviderConfigView` 分别排布总览与配置。总览的 `ProviderCard` 用整行显示可换行的供应商全名，协议、自动路由状态与操作控件排在下一行。点击名称或在卡片上按 Enter、空格会打开配置。
 - 协议族区块：`CustomApiProviderSection`（Anthropic/OpenAI/Gemini 等都是它的协议选项）、`NUGProvidersSection`、`CodexSection`、`CommandCodeSection`、`TokenDanceSection`、`PluginProviderSection`。
 - 已退役：`AnthropicProvidersSection.tsx`、`GeminiSection.tsx`、`OpenAIProvidersSection.tsx`、`ProviderDetailPanel.tsx` 的文件内容为空导出。
 - 草稿重放与保存见 `provider-settings-rebase.ts`、`provider-settings-save.ts`、`provider-create-flow.ts`。

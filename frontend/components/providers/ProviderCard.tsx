@@ -1,15 +1,4 @@
-import {
-	ActionIcon,
-	Badge,
-	Box,
-	Card,
-	Group,
-	Stack,
-	Switch,
-	Text,
-	Tooltip,
-	UnstyledButton,
-} from "@mantine/core";
+import { ActionIcon, Badge, Box, Card, Group, Stack, Switch, Text, Tooltip } from "@mantine/core";
 import { IconRefresh, IconTrash } from "@tabler/icons-react";
 import React, { useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -79,6 +68,7 @@ export const ProviderCard = React.memo(function ProviderCard({
 			onFocus={() => setIsHovered(true)}
 			onBlur={() => setIsHovered(false)}
 			role="button"
+			aria-label={label}
 			tabIndex={0}
 			style={{
 				opacity: disabled ? 0.6 : 1,
@@ -93,40 +83,25 @@ export const ProviderCard = React.memo(function ProviderCard({
 			}}
 		>
 			<Stack gap="xs" style={{ flex: 1, minHeight: 0 }}>
-				<Group justify="space-between" wrap="nowrap">
-					<UnstyledButton
-						onClick={(event) => {
-							event.stopPropagation();
-							onOpenConfig();
-						}}
-						style={{ flex: 1, minWidth: 0 }}
-					>
-						<Group gap="xs" wrap="nowrap" style={{ minWidth: 0 }}>
-							<Text fw={600} size="sm" truncate>
-								{label}
-							</Text>
-							<Badge
-								size="xs"
-								variant="light"
-								color={type === "platform" ? "violet" : "blue"}
-								style={{ flexShrink: 0 }}
-							>
-								{type === "platform"
-									? t("providerTypePlatform")
-									: (badgeLabel ?? t("providerTypeCustom"))}
-							</Badge>
-							{autoExcluded && !disabled && (
-								<Badge size="xs" variant="outline" color="gray" style={{ flexShrink: 0 }}>
-									{t("autoParticipation.excludedBadge")}
-								</Badge>
-							)}
-						</Group>
-					</UnstyledButton>
+				<Text fw={600} size="sm" style={{ overflowWrap: "anywhere" }}>
+					{label}
+				</Text>
+				<Group gap={6}>
+					<Badge size="xs" variant="light" color={type === "platform" ? "violet" : "blue"}>
+						{type === "platform"
+							? t("providerTypePlatform")
+							: (badgeLabel ?? t("providerTypeCustom"))}
+					</Badge>
+					{autoExcluded && !disabled && (
+						<Badge size="xs" variant="outline" color="gray">
+							{t("autoParticipation.excludedBadge")}
+						</Badge>
+					)}
 					<Box
 						onClick={(event) => {
 							event.stopPropagation();
 						}}
-						style={{ flexShrink: 0 }}
+						style={{ flexShrink: 0, marginInlineStart: "auto" }}
 					>
 						<Group gap={4} wrap="nowrap">
 							<Switch
@@ -187,7 +162,7 @@ export const ProviderCard = React.memo(function ProviderCard({
 				) : null}
 
 				{/* Model count badges */}
-				<Group justify="space-between" wrap="nowrap">
+				<Group justify="space-between" wrap="nowrap" mt="auto">
 					<Group gap={4}>
 						<Badge size="xs" variant="light" color="blue">
 							{t("overviewModelCount", { count: visibleCount })}
