@@ -24,6 +24,12 @@ import { RESOURCE_SCOPE_FIELD_BY_TYPE, scopeContains } from "../lib/integrations
 import { pluginIdSchema } from "../lib/plugins/manifest";
 import type { Capability } from "../lib/plugins/permissions";
 import type { JsonValue, PublicErrorCode } from "../lib/plugins/protocol";
+import {
+	MAX_PROMPT_OVERRIDE_CHARS,
+	PROMPT_OVERRIDE_MODES,
+	PROMPT_OVERRIDE_SCOPES,
+	PROMPT_OVERRIDE_SUPPRESS_KEYS,
+} from "../lib/prompt-override-store";
 import { EXTERNAL_V1_MAX_MESSAGE_CHARS } from "../lib/validators/external";
 import { listIntegrationProjects } from "./integration-resource-service";
 import { narratorProjectIdColumn } from "./narrator-project";
@@ -54,7 +60,18 @@ import {
 	pluginPrincipalSchema,
 } from "./plugin-capability-broker";
 import type { PluginManager, PluginManagerStatus } from "./plugin-manager";
+import {
+	clearPluginSessionScopeFor,
+	readPluginSessionScopeFor,
+	writePluginSessionScopeFor,
+} from "./plugin-session-scope";
 import { noteSpecCompatCall, type SpecCompatCommand } from "./plugin-spec-compat-telemetry";
+import {
+	describePromptOverrides,
+	removePromptOverride,
+	savePromptOverride,
+	viewOf,
+} from "./prompt-overrides";
 
 export type { HostCallContext, InvocationPrincipal, InvocationScope, PluginPrincipal };
 export { hostCallContextSchema, invocationPrincipalSchema, pluginPrincipalSchema };
@@ -1730,6 +1747,67 @@ export const narratorBehaviorRulesSetInputSchema = z
 	})
 	.strict();
 
+/**
+ * `prompt.override`: replace, prepend or append the system prompt body, and optionally suppress
+ * host-injected sections.
+ *
+ * This is the only surface that can take a baseline section away. Everything a plugin could do
+ * before was additive, which is why a "takeover" ruleset could not be expressed with the plugin API.
+ * `suppress` is an explicit allowlist rather than free-form keys so a typo fails here instead of
+ * quietly leaving a section in place.
+ */
+export const promptOverrideWriteInputSchema = z
+	.object({
+		scope: z.enum(PROMPT_OVERRIDE_SCOPES),
+		target: z.string().trim().min(1).max(200).optional(),
+		mode: z.enum(PROMPT_OVERRIDE_MODES),
+		text: z.string().max(MAX_PROMPT_OVERRIDE_CHARS),
+		suppress: z
+			.array(z.enum(PROMPT_OVERRIDE_SUPPRESS_KEYS))
+			.max(PROMPT_OVERRIDE_SUPPRESS_KEYS.length)
+			.optional(),
+	})
+	.strict()
+	.superRefine((value, ctx) => {
+		if (value.scope !== "global" && !value.target)
+			ctx.addIssue({
+				code: "custom",
+				path: ["target"],
+				message: `scope "${value.scope}" requires target`,
+			});
+	});
+
+export const promptOverrideClearInputSchema = z
+	.object({
+		scope: z.enum(PROMPT_OVERRIDE_SCOPES),
+		target: z.string().trim().min(1).max(200).optional(),
+	})
+	.strict();
+
+export const promptOverrideStateInputSchema = z
+	.object({
+		scope: z.enum(PROMPT_OVERRIDE_SCOPES).optional(),
+		target: z.string().trim().min(1).max(200).optional(),
+	})
+	.strict();
+
+/**
+ * Per-conversation plugin switch. `narratorId: null` targets the default a new conversation
+ * starts with, which is how a plugin seeds "off unless the new chat opts in".
+ */
+export const pluginSessionScopeStateInputSchema = z
+	.object({
+		narratorId: z.string().trim().min(1).max(128).nullable().optional(),
+	})
+	.strict();
+
+export const pluginSessionScopeSetInputSchema = z
+	.object({
+		narratorId: z.string().trim().min(1).max(128).nullable().optional(),
+		enabled: z.boolean(),
+	})
+	.strict();
+
 /** Spec files a plugin may write through the public API (safety allowlist). */
 const SPEC_WRITE_WHITELIST = new Set(["tasks.json", "index.md"]);
 
@@ -2531,6 +2609,119 @@ export class PluginPublicApi {
 					});
 					return { data: result };
 				},
+			});
+		}
+		if (!this.commands.has("narrafork.prompt.override")) {
+			this.commands.register({
+				commandId: "narrafork.prompt.override",
+				capability: "command.prompt.override",
+				inputSchema: promptOverrideWriteInputSchema,
+				redaction: "user_scoped",
+				sideEffect: "non_idempotent",
+				idempotency: "optional",
+				resource: (input) =>
+					input.scope === "session" && input.target
+						? { type: "narrator", id: input.target }
+						: undefined,
+				handler: async (input, call) => ({
+					data: viewOf(
+						savePromptOverride(
+							{
+								scope: input.scope,
+								target: input.target ?? null,
+								mode: input.mode,
+								text: input.text,
+								suppress: input.suppress,
+							},
+							call.host.plugin.pluginId,
+						),
+					),
+				}),
+			});
+		}
+		if (!this.commands.has("narrafork.prompt.override.clear")) {
+			this.commands.register({
+				commandId: "narrafork.prompt.override.clear",
+				capability: "command.prompt.override",
+				inputSchema: promptOverrideClearInputSchema,
+				redaction: "user_scoped",
+				sideEffect: "non_idempotent",
+				idempotency: "optional",
+				resource: (input) =>
+					input.scope === "session" && input.target
+						? { type: "narrator", id: input.target }
+						: undefined,
+				handler: async (input) => ({
+					data: removePromptOverride(input.scope, input.target ?? null),
+				}),
+			});
+		}
+		if (!this.commands.has("narrafork.prompt.override.state")) {
+			this.commands.register({
+				commandId: "narrafork.prompt.override.state",
+				capability: "command.prompt.override",
+				inputSchema: promptOverrideStateInputSchema,
+				redaction: "user_scoped",
+				sideEffect: "none",
+				handler: async (input) => {
+					const all = describePromptOverrides();
+					if (!input.scope) return { data: all };
+					const override =
+						all.overrides.find(
+							(entry) =>
+								entry.scope === input.scope &&
+								(input.scope === "global" ? true : entry.target === input.target),
+						) ?? null;
+					return { data: { file: all.file, override } };
+				},
+			});
+		}
+		if (!this.commands.has("narrafork.plugin.session_scope.state")) {
+			this.commands.register({
+				commandId: "narrafork.plugin.session_scope.state",
+				capability: "command.plugin.session_scope",
+				inputSchema: pluginSessionScopeStateInputSchema,
+				redaction: "user_scoped",
+				sideEffect: "none",
+				handler: async (input, call) => ({
+					data: readPluginSessionScopeFor(call.host.plugin.pluginId, {
+						narratorId: input.narratorId ?? null,
+					}),
+				}),
+			});
+		}
+		if (!this.commands.has("narrafork.plugin.session_scope.set")) {
+			this.commands.register({
+				commandId: "narrafork.plugin.session_scope.set",
+				capability: "command.plugin.session_scope",
+				inputSchema: pluginSessionScopeSetInputSchema,
+				redaction: "user_scoped",
+				sideEffect: "non_idempotent",
+				idempotency: "optional",
+				resource: (input) =>
+					input.narratorId ? { type: "narrator", id: input.narratorId } : undefined,
+				handler: async (input, call) => ({
+					data: writePluginSessionScopeFor(
+						call.host.plugin.pluginId,
+						{ narratorId: input.narratorId ?? null, enabled: input.enabled },
+						call.host.plugin.pluginId,
+					),
+				}),
+			});
+		}
+		if (!this.commands.has("narrafork.plugin.session_scope.clear")) {
+			this.commands.register({
+				commandId: "narrafork.plugin.session_scope.clear",
+				capability: "command.plugin.session_scope",
+				inputSchema: pluginSessionScopeStateInputSchema,
+				redaction: "user_scoped",
+				sideEffect: "non_idempotent",
+				idempotency: "optional",
+				handler: async (input, call) => ({
+					data: clearPluginSessionScopeFor(call.host.plugin.pluginId, {
+						narratorId: input.narratorId ?? null,
+					}),
+				}),
 			});
 		}
 		if (!this.commands.has("narrafork.narrator.update_profile")) {

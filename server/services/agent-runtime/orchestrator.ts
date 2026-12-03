@@ -1437,6 +1437,8 @@ export async function runAgentLoopUnlocked(
 									active.model,
 								),
 						contextSummary: current.contextSummary,
+						id: current.id,
+						model: active.model,
 					},
 					active.cwd,
 					locale,

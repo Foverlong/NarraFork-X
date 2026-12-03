@@ -71,12 +71,14 @@ import { oauthAppRoutes } from "./routes/oauth-apps";
 import { oauthGrantRoutes } from "./routes/oauth-grants";
 import { openaiRoutes } from "./routes/openai";
 import { outlineRoutes } from "./routes/outline";
+import pluginSessionScopeRoutes from "./routes/plugin-session-scope";
 import { pluginUiRoutes } from "./routes/plugin-ui";
 import { pluginRoutes } from "./routes/plugins";
 import { projectTeamRoutes } from "./routes/project-teams";
 import { projectRoutes } from "./routes/projects";
 import { promptLibraryRoutes } from "./routes/prompt-library";
 import { promptOptimizeRoutes } from "./routes/prompt-optimize";
+import promptOverrideRoutes from "./routes/prompt-overrides";
 import { providerBalanceRoutes } from "./routes/provider-balances";
 import { providerImportRoutes } from "./routes/provider-import";
 import { providerKeyRoutes } from "./routes/provider-keys";
@@ -396,6 +398,10 @@ app.get("/api/auth/status", async (c) => {
 
 // Public: share download links (no auth — the share ID itself is the secret)
 app.route("/api/shares", shareRoutes);
+
+// Admin: what prompt overrides (replace/prepend/append + section suppression) are in force.
+app.route("/api/prompt-overrides", promptOverrideRoutes);
+app.route("/api/plugin-session-scope", pluginSessionScopeRoutes);
 
 // Public: changelog (no sensitive data)
 app.route("/api/changelog", changelogRoutes);

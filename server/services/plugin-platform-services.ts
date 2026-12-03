@@ -1,6 +1,7 @@
 import { hotSafe } from "@server/lib/hot-safe";
 import { logger } from "@server/lib/logger";
 import { getOutboundProxy, resolveOverride } from "@server/lib/net/proxy";
+import { isPluginEnabledInSession } from "@server/lib/plugin-session-scope";
 import type { JsonValue } from "@server/lib/plugins/protocol";
 import { registerExtraSearchChannelSource } from "@server/lib/search/plugin-source";
 import { registerExtraModelSource } from "@server/lib/settings";
@@ -669,6 +670,7 @@ export function createPluginPlatformServices(
 				const runtime = runtimeSupervisor.get(pluginId);
 				return Boolean(runtime && ["active", "degraded"].includes(runtime.state));
 			},
+			isSessionEnabled: (pluginId, narratorId) => isPluginEnabledInSession(pluginId, narratorId),
 		});
 	// Resolved before the contribution coordinator so provider contributions can be
 	// registered from the manifest during the same refresh that syncs tools.

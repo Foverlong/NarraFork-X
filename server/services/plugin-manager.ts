@@ -13,6 +13,7 @@ import { generateShortId } from "@server/lib/id";
 import { adaptPluginCapability } from "@server/lib/integrations/capability-adapters";
 import { logger } from "@server/lib/logger";
 import { getNarraforkPath } from "@server/lib/narrafork-home";
+import { isPluginEnabledInSession } from "@server/lib/plugin-session-scope";
 import { type Manifest, pluginIdSchema, safeParseManifest } from "@server/lib/plugins/manifest";
 import {
 	type PermissionGrant,
@@ -597,7 +598,11 @@ export class PluginManager {
 				});
 			this.agentToolBridge =
 				options.agentToolBridge ??
-				new PluginAgentToolBridge({ pluginToolRegistry: this.toolRegistry });
+				new PluginAgentToolBridge({
+					pluginToolRegistry: this.toolRegistry,
+					isSessionEnabled: (pluginId, narratorId) =>
+						isPluginEnabledInSession(pluginId, narratorId),
+				});
 			this.contributionCoordinator =
 				options.contributionCoordinator ??
 				new PluginContributionCoordinator({

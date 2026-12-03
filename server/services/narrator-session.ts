@@ -231,6 +231,7 @@ import {
 	projectPendingInjection,
 } from "./parent-injection-queue";
 import { syncNarratorProjectLinksSafely } from "./project-index";
+import { resolvePromptOverride } from "./prompt-overrides";
 import { broadcastSpecChanged } from "./spec-broadcast";
 import { drainSpecUpdatesForNarrator } from "./spec-update-queue";
 import { specVfsService } from "./spec-vfs-service";
@@ -1402,7 +1403,13 @@ async function ensureNarratorUnlocked(
  * Reads AGENTS.md (fallback AGENT.md, CLAUDE.md) from disk each time so changes are picked up mid-conversation.
  */
 export async function buildSystemPrompt(
-	narrator: { systemPrompt: string | null; contextSummary: string | null },
+	narrator: {
+		systemPrompt: string | null;
+		contextSummary: string | null;
+		/** Identity used to resolve a plugin prompt override; absent means "no override". */
+		id?: string | null;
+		model?: string | null;
+	},
 	cwd: string,
 	locale: Locale,
 	replyInUserLanguage: boolean,
@@ -1429,8 +1436,14 @@ export async function buildSystemPrompt(
 		| "communicationSignal"
 	>,
 ): Promise<import("./narrator-prompt").BuildPromptResult> {
+	// Session → model → global; null means the host prompt is left exactly as configured.
+	const promptOverride = resolvePromptOverride({
+		narratorId: narrator.id ?? null,
+		modelId: narrator.model ?? null,
+	});
 	return buildEffectiveSystemPrompt({
 		basePrompt: narrator.systemPrompt,
+		promptOverride,
 		cwd,
 		locale,
 		contextSummary: narrator.contextSummary,
@@ -1572,6 +1585,8 @@ async function createNarrator(
 				? (initialOAuthRuntime.systemPrompt ?? null)
 				: narrator.systemPrompt,
 			contextSummary: effectiveContextSummary,
+			id: narrator.id,
+			model: narrator.model,
 		},
 		narratorCwd,
 		locale,

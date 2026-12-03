@@ -213,6 +213,8 @@ export const CAPABILITY_TAXONOMY = {
 		"command.permission.decide",
 		"command.routine.write",
 		"command.instructions.write",
+		"command.prompt.override",
+		"command.plugin.session_scope",
 	],
 	provider: ["provider.register", "provider.use", "provider.refresh_catalog"],
 	/**

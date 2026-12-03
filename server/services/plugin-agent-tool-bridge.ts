@@ -104,6 +104,12 @@ export interface PluginAgentToolBridgeOptions {
 	providerName?: string;
 	activatePlugin?: PluginToolActivationHandler;
 	isRuntimeActive?: (pluginId: string) => boolean | Promise<boolean>;
+	/**
+	 * Per-conversation switch: return `false` to make this plugin's Agent tools refuse in that
+	 * narrator. Absent means every conversation answers (the behaviour before the switch existed).
+	 * The check runs at invocation time because the tool list is shared across narrators.
+	 */
+	isSessionEnabled?: (pluginId: string, narratorId: string) => boolean;
 	autoRegister?: boolean;
 }
 
@@ -142,6 +148,7 @@ export class PluginAgentToolBridge {
 	private canonicalToFullId = new Map<string, string>();
 	private activationHandler?: PluginToolActivationHandler;
 	private runtimeActiveResolver?: PluginAgentToolBridgeOptions["isRuntimeActive"];
+	private sessionEnabledResolver?: PluginAgentToolBridgeOptions["isSessionEnabled"];
 	private readonly activationFlights = new Map<string, Promise<unknown>>();
 	private attached = false;
 
@@ -151,6 +158,7 @@ export class PluginAgentToolBridge {
 		this.providerName = options.providerName ?? DEFAULT_PROVIDER_NAME;
 		this.activationHandler = options.activatePlugin;
 		this.runtimeActiveResolver = options.isRuntimeActive;
+		this.sessionEnabledResolver = options.isSessionEnabled;
 		this.provider = {
 			name: this.providerName,
 			tools: () => this.materializeTools(),
@@ -282,6 +290,21 @@ export class PluginAgentToolBridge {
 			throw new PluginAgentToolBridgeError(
 				descriptor.unavailableReason?.includes("disabled") ? "PLUGIN_DISABLED" : "HOST_UNAVAILABLE",
 				descriptor.unavailableReason ?? "Plugin tool is unavailable",
+				true,
+			);
+		}
+
+		// Switch off here, not in the tool list: the provider advertises one list for every
+		// narrator, so this is the only place a per-conversation decision can be enforced.
+		const narratorId = validIdentifier(context.narratorId) ? context.narratorId : null;
+		if (
+			narratorId &&
+			this.sessionEnabledResolver &&
+			!this.sessionEnabledResolver(descriptor.pluginId, narratorId)
+		) {
+			throw new PluginAgentToolBridgeError(
+				"PLUGIN_DISABLED",
+				`Plugin ${descriptor.pluginId} is switched off in this conversation; turn it on from its panel or session command`,
 				true,
 			);
 		}
