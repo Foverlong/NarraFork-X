@@ -123,13 +123,18 @@ describe("prompt override store", () => {
 
 describe("prompt assembly", () => {
 	const cwd = mkdtempSync(join(tmpdir(), "narrafork-prompt-cwd-"));
-	const build = (promptOverride: ResolvedPromptOverride | null) =>
-		buildEffectiveSystemPrompt({
+	const build = async (promptOverride: ResolvedPromptOverride | null) => {
+		const result = await buildEffectiveSystemPrompt({
 			basePrompt: "BASE PROMPT",
 			cwd,
 			locale: "en" as const,
 			promptOverride,
 		});
+		if (result.prompt === null) {
+			throw new Error("Expected a rendered prompt for the nonempty base prompt");
+		}
+		return { ...result, prompt: result.prompt };
+	};
 
 	test("no override leaves the host prompt untouched", async () => {
 		const result = await build(null);
