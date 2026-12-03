@@ -182,11 +182,17 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          - xcode-27
+          - macos-26
           - windows-latest
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
+      - name: Verify native macOS ARM64 runner
+        if: ${{ runner.os == 'macOS' }}
+        shell: bash
+        run: |
+          test "$(uname -s)" = Darwin
+          test "$(uname -m)" = arm64
       - uses: actions/checkout@v4
 
       - name: Set up Bun

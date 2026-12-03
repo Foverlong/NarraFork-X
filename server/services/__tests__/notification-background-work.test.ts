@@ -7,7 +7,17 @@
  * last background task completes) still notifies exactly as before.
  */
 
-import { afterAll, afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	mock,
+	spyOn,
+} from "bun:test";
 import { cleanDb } from "../../../tests/setup";
 import {
 	narrators,
@@ -375,74 +385,92 @@ describe("automatic attention background lifecycle", () => {
 		});
 	});
 
-	it("runtime fixture teardown closes attention admission before reader exit and rearms a new fixture", async () => {
-		seedFixture();
-		const errors = spyOn(logger, "error");
-		const barriers = holdQueries(['"narrators"', '"notify_on_done"']);
-		const closeEntered = Promise.withResolvers<void>();
-		const releaseClose = Promise.withResolvers<void>();
-		// The fixture's reader exit (Worker pool shutdown) is held open here.
-		const shutdownDbWorkerPool = pool.shutdownDbWorkerPool;
-		spyOn(pool, "shutdownDbWorkerPool").mockImplementation(async (...args) => {
-			closeEntered.resolve();
-			await releaseClose.promise;
-			await shutdownDbWorkerPool(...args);
-		});
-		let closing: Promise<void> | undefined;
-		let nextFixture: ReturnType<typeof getRuntimeTestDb> | undefined;
+	describe("runtime fixture rearming", () => {
+		let nextFixture: ReturnType<typeof getRuntimeTestDb>;
 		let nextClosed = false;
-		try {
-			attention();
-			await barriers[0].entered.promise;
-			closing = closeRuntimeTestDb(sqlite).then(() => {
-				fixtureClosed = true;
-			});
-			barriers[0].release.resolve();
-			await barriers[1].entered.promise;
-			expect(fixtureClosed).toBe(false);
-			expect(notifications.getNotificationBackgroundWorkSnapshot().pending).toBe(1);
-			barriers[1].release.resolve();
-			await closeEntered.promise;
-			expect(notifications.getNotificationBackgroundWorkSnapshot()).toEqual({
-				stopped: true,
-				pending: 0,
-				failed: 0,
-			});
-			// Native reader exit is still held, so a late attention would otherwise reopen work.
-			attention();
-			expect(notifications.getNotificationBackgroundWorkSnapshot().pending).toBe(0);
-			expect(requests).toHaveLength(1);
-			releaseClose.resolve();
-			await closing;
-			expect(fixtureClosed).toBe(true);
-
+		beforeAll(async () => {
+			// Prepare the replacement database before timing the shutdown/rearm behavior.
 			nextFixture = getRuntimeTestDb();
 			await nextFixture.ready;
-			const mounted = nextFixture;
-			mock.module("../../db", () => ({ ...realDbModule, db: mounted.db, sqlite: mounted.sqlite }));
-			seedFixture(mounted.db);
-			await prepareRuntimeTestDb(mounted.sqlite);
-			attention();
-			expect(notifications.getNotificationBackgroundWorkSnapshot()).toEqual({
-				stopped: false,
-				pending: 1,
-				failed: 0,
-			});
-			await settleListener();
-			expect(requests).toHaveLength(2);
-			expect(errors).not.toHaveBeenCalled();
-			await closeRuntimeTestDb(mounted.sqlite);
-			nextClosed = true;
-			expect(notifications.getNotificationBackgroundWorkSnapshot()).toEqual({
-				stopped: true,
-				pending: 0,
-				failed: 0,
-			});
-		} finally {
-			for (const barrier of barriers) barrier.release.resolve();
-			releaseClose.resolve();
-			await closing;
+		}, 30_000);
+		afterAll(async () => {
 			if (nextFixture && !nextClosed) await closeRuntimeTestDb(nextFixture.sqlite);
-		}
+		});
+
+		it("runtime fixture teardown closes attention admission before reader exit and rearms a new fixture", async () => {
+			seedFixture();
+			const errors = spyOn(logger, "error");
+			const barriers = holdQueries(['"narrators"', '"notify_on_done"']);
+			const closeEntered = Promise.withResolvers<void>();
+			const releaseClose = Promise.withResolvers<void>();
+			// Hold the fixture's database-specific reader barrier, not the process-wide pool.
+			const closeReadDatabase = pool.closeReadDatabase;
+			spyOn(pool, "closeReadDatabase").mockImplementation(async (...args) => {
+				if (args[0] === sqlite.filename) {
+					closeEntered.resolve();
+					await releaseClose.promise;
+				}
+				await closeReadDatabase(...args);
+			});
+			let closing: Promise<void> | undefined;
+			try {
+				attention();
+				await barriers[0].entered.promise;
+				closing = closeRuntimeTestDb(sqlite).then(() => {
+					fixtureClosed = true;
+				});
+				barriers[0].release.resolve();
+				await barriers[1].entered.promise;
+				expect(fixtureClosed).toBe(false);
+				expect(notifications.getNotificationBackgroundWorkSnapshot().pending).toBe(1);
+				barriers[1].release.resolve();
+				await closeEntered.promise;
+				expect(notifications.getNotificationBackgroundWorkSnapshot()).toEqual({
+					stopped: true,
+					pending: 0,
+					failed: 0,
+				});
+				// Native reader exit is still held, so a late attention would otherwise reopen work.
+				attention();
+				expect(notifications.getNotificationBackgroundWorkSnapshot().pending).toBe(0);
+				expect(requests).toHaveLength(1);
+				releaseClose.resolve();
+				await closing;
+				expect(fixtureClosed).toBe(true);
+
+				const mounted = nextFixture;
+				mock.module("../../db", () => ({
+					...realDbModule,
+					db: mounted.db,
+					sqlite: mounted.sqlite,
+				}));
+				seedFixture(mounted.db);
+				await prepareRuntimeTestDb(mounted.sqlite);
+				attention();
+				expect(notifications.getNotificationBackgroundWorkSnapshot()).toEqual({
+					stopped: false,
+					pending: 1,
+					failed: 0,
+				});
+				await settleListener();
+				expect(requests).toHaveLength(2);
+				expect(errors).not.toHaveBeenCalled();
+				await closeRuntimeTestDb(mounted.sqlite);
+				nextClosed = true;
+				expect(notifications.getNotificationBackgroundWorkSnapshot()).toEqual({
+					stopped: true,
+					pending: 0,
+					failed: 0,
+				});
+			} finally {
+				for (const barrier of barriers) barrier.release.resolve();
+				releaseClose.resolve();
+				await closing;
+				if (nextFixture && !nextClosed) {
+					await closeRuntimeTestDb(nextFixture.sqlite);
+					nextClosed = true;
+				}
+			}
+		});
 	});
 });

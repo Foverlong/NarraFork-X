@@ -653,13 +653,20 @@ describe("generic CI workflow", () => {
 		const native = plugin.jobs["cross-platform-security"];
 		expect(native.strategy).toEqual({
 			"fail-fast": false,
-			matrix: { os: ["ubuntu-latest", "xcode-27", "windows-latest"] },
+			matrix: { os: ["ubuntu-latest", "macos-26", "windows-latest"] },
 		});
 		expect(native["runs-on"]).toBe(expression("matrix.os"));
 		expect(native["timeout-minutes"]).toBe(20);
 		expect(native.if).toBeUndefined();
 		expect(native["continue-on-error"]).toBeUndefined();
 		expect(native.steps.some((value) => value.run?.includes("tsgo --noEmit"))).toBe(false);
+		const architecture = native.steps.find(
+			(value) => value.name === "Verify native macOS ARM64 runner",
+		);
+		expect(architecture?.if).toBe(expression("runner.os == 'macOS'"));
+		expect(architecture?.run).toContain('test "$(uname -s)" = Darwin');
+		expect(architecture?.run).toContain('test "$(uname -m)" = arm64');
+		expect(architecture?.["continue-on-error"]).toBeUndefined();
 		const security = native.steps.find(
 			(value) => value.name === "Run path and runner security tests",
 		);
