@@ -10,12 +10,12 @@
  */
 
 import { Hono } from "hono";
-import { requireAdmin } from "../middleware/auth";
+import { requireAdmin, requireSessionAuth } from "../middleware/auth";
 import { describePromptOverrides, removePromptOverride } from "../services/prompt-overrides";
 
 const promptOverrideRoutes = new Hono();
 
-promptOverrideRoutes.use("*", requireAdmin);
+promptOverrideRoutes.use("*", requireSessionAuth, requireAdmin);
 
 promptOverrideRoutes.get("/", (c) => c.json(describePromptOverrides()));
 

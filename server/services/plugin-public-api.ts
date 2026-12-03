@@ -22,7 +22,7 @@ import {
 import { getGlobalPromptCandidates, PROJECT_PROMPT_FILENAMES } from "../lib/global-prompt-paths";
 import { RESOURCE_SCOPE_FIELD_BY_TYPE, scopeContains } from "../lib/integrations/resource-scope";
 import { pluginIdSchema } from "../lib/plugins/manifest";
-import type { Capability } from "../lib/plugins/permissions";
+import type { Capability, PermissionScope } from "../lib/plugins/permissions";
 import type { JsonValue, PublicErrorCode } from "../lib/plugins/protocol";
 import {
 	MAX_PROMPT_OVERRIDE_CHARS,
@@ -358,6 +358,8 @@ export interface CapabilityBroker {
 type GatewayAuthorizationDecision =
 	| {
 			allowed: true;
+			/** Only populated from a concrete broker decision, never from plugin input. */
+			grantScope?: PermissionScope;
 			constraints?: Readonly<Record<string, JsonValue>>;
 			diagnostics?: PublicDiagnostic[];
 	  }
@@ -485,6 +487,10 @@ export interface CommandDefinition<TInput = unknown, TOutput extends JsonValue =
 	sideEffect: CommandSideEffect;
 	idempotency?: "none" | "optional" | "required";
 	requiresAdmin?: boolean;
+	/** Check narrator ACL for a bound resource, or explicit global authority for host defaults. */
+	configurationAccess?: "read" | "write";
+	/** Restrict global configuration reads that include other users' session data. */
+	requiresGlobalAdmin?: (input: TInput) => boolean;
 	resource?: (input: TInput, context: HostCallContext) => PublicResource | undefined;
 	handler: (
 		input: TInput,
@@ -1250,6 +1256,61 @@ function scopeAllowsResource(
 	);
 }
 
+function hasConfigurationResourceBinding(context: HostCallContext): boolean {
+	return Object.entries(context.scope).some(
+		([field, value]) =>
+			value !== undefined &&
+			!(
+				field === "userId" &&
+				context.invocation.kind === "user" &&
+				value === context.invocation.userId
+			),
+	);
+}
+
+async function requireConfigurationAccess(
+	context: HostCallContext,
+	resource: PublicResource | undefined,
+	authorization: Extract<GatewayAuthorizationDecision, { allowed: true }>,
+	need: "read" | "write",
+	requiresGlobalAdmin = false,
+): Promise<void> {
+	if (resource?.type === "narrator") {
+		try {
+			await narratorService.getById(
+				resource.id,
+				context.invocation.kind === "user" && context.invocation.userId
+					? {
+							userId: context.invocation.userId,
+							isAdmin: context.invocation.userRole === "admin",
+							need,
+						}
+					: undefined,
+			);
+		} catch (error) {
+			if (error instanceof NotFoundError) {
+				throw new PluginPublicApiError("NOT_FOUND_OR_DENIED", "Narrator was not found or denied");
+			}
+			throw error;
+		}
+		return;
+	}
+	// A matching narrator/project/user grant can authorize a resource-less call when its
+	// invocation is scoped. Such a grant must never become authority over host defaults.
+	if (
+		authorization.grantScope?.type !== "global" ||
+		hasConfigurationResourceBinding(context) ||
+		((need === "write" || requiresGlobalAdmin) &&
+			context.invocation.kind === "user" &&
+			context.invocation.userRole !== "admin")
+	) {
+		throw new PluginPublicApiError(
+			"PERMISSION_DENIED",
+			"Host-wide configuration requires a global grant, no resource binding, and appropriate user authority",
+		);
+	}
+}
+
 export interface PluginListSource {
 	pluginId: string;
 	version?: string;
@@ -1782,14 +1843,22 @@ export const promptOverrideClearInputSchema = z
 		scope: z.enum(PROMPT_OVERRIDE_SCOPES),
 		target: z.string().trim().min(1).max(200).optional(),
 	})
-	.strict();
+	.strict()
+	.refine((value) => value.scope === "global" || Boolean(value.target), {
+		path: ["target"],
+		message: "A non-global scope requires target",
+	});
 
 export const promptOverrideStateInputSchema = z
 	.object({
 		scope: z.enum(PROMPT_OVERRIDE_SCOPES).optional(),
 		target: z.string().trim().min(1).max(200).optional(),
 	})
-	.strict();
+	.strict()
+	.refine((value) => !value.scope || value.scope === "global" || Boolean(value.target), {
+		path: ["target"],
+		message: "A non-global scope requires target",
+	});
 
 /**
  * Per-conversation plugin switch. `narratorId: null` targets the default a new conversation
@@ -2616,6 +2685,7 @@ export class PluginPublicApi {
 				commandId: "narrafork.prompt.override",
 				capability: "command.prompt.override",
 				inputSchema: promptOverrideWriteInputSchema,
+				configurationAccess: "write",
 				redaction: "user_scoped",
 				sideEffect: "non_idempotent",
 				idempotency: "optional",
@@ -2624,18 +2694,20 @@ export class PluginPublicApi {
 						? { type: "narrator", id: input.target }
 						: undefined,
 				handler: async (input, call) => ({
-					data: viewOf(
-						savePromptOverride(
-							{
-								scope: input.scope,
-								target: input.target ?? null,
-								mode: input.mode,
-								text: input.text,
-								suppress: input.suppress,
-							},
-							call.host.plugin.pluginId,
+					data: {
+						...viewOf(
+							savePromptOverride(
+								{
+									scope: input.scope,
+									target: input.target ?? null,
+									mode: input.mode,
+									text: input.text,
+									suppress: input.suppress,
+								},
+								call.host.plugin.pluginId,
+							),
 						),
-					),
+					},
 				}),
 			});
 		}
@@ -2644,6 +2716,7 @@ export class PluginPublicApi {
 				commandId: "narrafork.prompt.override.clear",
 				capability: "command.prompt.override",
 				inputSchema: promptOverrideClearInputSchema,
+				configurationAccess: "write",
 				redaction: "user_scoped",
 				sideEffect: "non_idempotent",
 				idempotency: "optional",
@@ -2661,10 +2734,20 @@ export class PluginPublicApi {
 				commandId: "narrafork.prompt.override.state",
 				capability: "command.prompt.override",
 				inputSchema: promptOverrideStateInputSchema,
+				configurationAccess: "read",
+				requiresGlobalAdmin: (input) => !input.scope,
 				redaction: "user_scoped",
 				sideEffect: "none",
-				handler: async (input) => {
-					const all = describePromptOverrides();
+				resource: (input) =>
+					input.scope === "session" && input.target
+						? { type: "narrator", id: input.target }
+						: undefined,
+				handler: async (input): Promise<CommandHandlerResponse> => {
+					const described = describePromptOverrides();
+					const all = {
+						...described,
+						overrides: described.overrides.map((entry) => ({ ...entry })),
+					};
 					if (!input.scope) return { data: all };
 					const override =
 						all.overrides.find(
@@ -2681,12 +2764,17 @@ export class PluginPublicApi {
 				commandId: "narrafork.plugin.session_scope.state",
 				capability: "command.plugin.session_scope",
 				inputSchema: pluginSessionScopeStateInputSchema,
+				configurationAccess: "read",
 				redaction: "user_scoped",
 				sideEffect: "none",
+				resource: (input) =>
+					input.narratorId ? { type: "narrator", id: input.narratorId } : undefined,
 				handler: async (input, call) => ({
-					data: readPluginSessionScopeFor(call.host.plugin.pluginId, {
-						narratorId: input.narratorId ?? null,
-					}),
+					data: {
+						...readPluginSessionScopeFor(call.host.plugin.pluginId, {
+							narratorId: input.narratorId ?? null,
+						}),
+					},
 				}),
 			});
 		}
@@ -2695,17 +2783,20 @@ export class PluginPublicApi {
 				commandId: "narrafork.plugin.session_scope.set",
 				capability: "command.plugin.session_scope",
 				inputSchema: pluginSessionScopeSetInputSchema,
+				configurationAccess: "write",
 				redaction: "user_scoped",
 				sideEffect: "non_idempotent",
 				idempotency: "optional",
 				resource: (input) =>
 					input.narratorId ? { type: "narrator", id: input.narratorId } : undefined,
 				handler: async (input, call) => ({
-					data: writePluginSessionScopeFor(
-						call.host.plugin.pluginId,
-						{ narratorId: input.narratorId ?? null, enabled: input.enabled },
-						call.host.plugin.pluginId,
-					),
+					data: {
+						...writePluginSessionScopeFor(
+							call.host.plugin.pluginId,
+							{ narratorId: input.narratorId ?? null, enabled: input.enabled },
+							call.host.plugin.pluginId,
+						),
+					},
 				}),
 			});
 		}
@@ -2714,14 +2805,18 @@ export class PluginPublicApi {
 				commandId: "narrafork.plugin.session_scope.clear",
 				capability: "command.plugin.session_scope",
 				inputSchema: pluginSessionScopeStateInputSchema,
+				configurationAccess: "write",
 				redaction: "user_scoped",
 				sideEffect: "non_idempotent",
 				idempotency: "optional",
-				handler: async (input, call) => ({
-					data: clearPluginSessionScopeFor(call.host.plugin.pluginId, {
+				resource: (input) =>
+					input.narratorId ? { type: "narrator", id: input.narratorId } : undefined,
+				handler: async (input, call) => {
+					const cleared = clearPluginSessionScopeFor(call.host.plugin.pluginId, {
 						narratorId: input.narratorId ?? null,
-					}),
-				}),
+					});
+					return { data: { ...cleared, scope: { ...cleared.scope } } };
+				},
 			});
 		}
 		if (!this.commands.has("narrafork.narrator.update_profile")) {
@@ -3103,6 +3198,7 @@ export class PluginPublicApi {
 			definition?.capability,
 			resource,
 			jsonBytes(request),
+			Boolean(definition?.configurationAccess) && !resource,
 		);
 		if (!authorization.allowed) {
 			const result = failedCommand(
@@ -3152,6 +3248,26 @@ export class PluginPublicApi {
 			);
 			await this.audit(context, definition, resource, result, startedAt, request, false);
 			return result;
+		}
+		if (definition.configurationAccess) {
+			try {
+				await requireConfigurationAccess(
+					context,
+					resource,
+					authorization,
+					definition.configurationAccess,
+					definition.requiresGlobalAdmin?.(parsedInput),
+				);
+			} catch (error) {
+				const result = this.commandErrorResult(
+					request,
+					definition,
+					error,
+					authorization.diagnostics,
+				);
+				await this.audit(context, definition, resource, result, startedAt, request, false);
+				return result;
+			}
 		}
 		if (definition.idempotency === "required" && !request.idempotencyKey) {
 			const result = failedCommand(
@@ -3394,18 +3510,26 @@ export class PluginPublicApi {
 		capability: Capability | undefined,
 		resource: PublicResource | undefined,
 		requestBytes: number,
+		globalConfiguration = false,
 	): Promise<GatewayAuthorizationDecision> {
 		try {
+			// UI userId is an authenticated identity, not the target of a global operation.
+			// Remove only that binding so an earlier user grant cannot shadow a global grant.
+			// Resource-bound contexts stay intact and the configuration gate checks the original.
+			const authorizationContext =
+				globalConfiguration && !hasConfigurationResourceBinding(context)
+					? { ...context, scope: {} }
+					: context;
 			const brokerResource: BrokerCapabilityResource | undefined =
 				resource && resource.type !== "plugin"
 					? { type: resource.type, id: resource.id }
 					: undefined;
 			const decision = await this.capabilityBroker.authorize({
-				context,
+				context: authorizationContext,
 				capability:
 					capability ?? (operation === "query" ? "query.read.host_settings" : "plugin.enable"),
 				methodId,
-				scope: context.scope,
+				scope: authorizationContext.scope,
 				resource: brokerResource,
 				constraints: resource?.type === "plugin" ? { resourceId: resource.id } : undefined,
 				requestBytes,
@@ -3415,6 +3539,7 @@ export class PluginPublicApi {
 				if ("grant" in decision) {
 					return {
 						allowed: true,
+						grantScope: decision.grant.scope,
 						diagnostics: decision.cacheHit
 							? [
 									{

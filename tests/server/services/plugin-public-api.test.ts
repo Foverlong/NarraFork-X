@@ -176,8 +176,14 @@ describe("PluginPublicApi", () => {
 			"narrafork.narrator.task_set_status",
 			"narrafork.narrator.tasks_read",
 			"narrafork.narrator.update_profile",
+			"narrafork.plugin.session_scope.clear",
+			"narrafork.plugin.session_scope.set",
+			"narrafork.plugin.session_scope.state",
 			"narrafork.plugins.disable",
 			"narrafork.plugins.enable",
+			"narrafork.prompt.override",
+			"narrafork.prompt.override.clear",
+			"narrafork.prompt.override.state",
 		]);
 
 		const queryContext = context();

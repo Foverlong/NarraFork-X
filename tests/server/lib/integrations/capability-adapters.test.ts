@@ -50,6 +50,25 @@ describe("integration capability adapter parity", () => {
 		).toBe(true);
 	});
 
+	test("describes session configuration commands without exposing them as OAuth scopes", () => {
+		for (const [sourceId, id, riskLevel] of [
+			["command.plugin.session_scope", "plugin.session_scope", "high"],
+			["command.prompt.override", "prompt.override", "critical"],
+		] as const) {
+			expect(adaptPluginCapability(sourceId)).toMatchObject({
+				id,
+				resourceType: "narrator",
+				riskLevel,
+				persistentResource: true,
+				visibility: "internal-only",
+			});
+			expect(adaptOAuthScope(id)).toBeUndefined();
+			expect(
+				Object.values(PLUGIN_CAPABILITY_ADAPTER).filter((entry) => entry.descriptorId === id),
+			).toHaveLength(1);
+		}
+	});
+
 	test("fails closed for unknown protocol strings", () => {
 		expect(adaptOAuthScope("project.write")).toBeUndefined();
 		expect(adaptPluginCapability("query.read.everything")).toBeUndefined();

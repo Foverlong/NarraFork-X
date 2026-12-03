@@ -83,6 +83,15 @@ export const PLUGIN_CAPABILITY_ADAPTER = {
 		descriptorId: "instructions.write",
 		visibility: "internal-only",
 	},
+	// Host configuration surfaces also accept global defaults; keep them out of OAuth exposure.
+	"command.plugin.session_scope": {
+		descriptorId: "plugin.session_scope",
+		visibility: "internal-only",
+	},
+	"command.prompt.override": {
+		descriptorId: "prompt.override",
+		visibility: "internal-only",
+	},
 	"event.subscribe.narrator": {
 		descriptorId: "event.narrator.subscribe",
 		visibility: "integration",

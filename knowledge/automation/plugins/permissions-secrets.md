@@ -11,6 +11,12 @@ anchors:
   - server/services/plugin-hardening.ts
   - server/services/plugin-manager.ts
   - server/lib/plugins/permissions.ts
+  - server/lib/integrations/capability-adapters.ts
+  - shared/integrations/capabilities.ts
+  - server/services/plugin-public-api.ts
+  - tests/server/services/plugin-public-api-configuration.test.ts
+  - tests/server/lib/integrations/capability-adapters.test.ts
+  - tests/shared/integrations/capabilities.test.ts
   - server/routes/plugins.ts
   - server/lib/plugin-credentials.ts
   - server/scripts/repair-plugin-authority.ts
@@ -37,7 +43,7 @@ keywords:
   - 授权
   - 密钥
 status: draft
-verified_at: cf135939ebf92132d5a03bc18cf391d612c36614
+verified_at: 9c95a6775a1ab42955d9d9f64b513e2b89277eeb
 ---
 # 插件授权与密钥
 
@@ -48,6 +54,7 @@ verified_at: cf135939ebf92132d5a03bc18cf391d612c36614
 - 安装时 `seedGrantsFromManifest` 把清单 `permissions.host` 里有规范适配器的能力写成初始授权；已有授权列表（含撤销）不再被改写。升级时新清单多出的能力不会自动授予，而是排成待审批请求（`requestUndeclaredManifestCapabilities`），旧授权继续有效。
 - `CapabilityBroker.authorize` 的判定顺序：上下文与绑定身份 → 生命周期（未启用 409、不兼容 409、`quarantine` 423、运行时非 active/degraded 503，`validateLifecycle`）→ 期限 → 插件被撤销 → 调用域（用户调用不得越权到别的 userId，`SCOPE_ESCALATION`）→ 授权列表里须有该能力的授权（没有就拒绝，并触发待审批请求；缺授权被当作“被收回”的状态信号）→ 过期与约束（路径、方法、字节数、速率）→ 内核授权（单例以 `kernelEnforcement: true` 构造）。`effectiveCapabilities` 只是报告，不再参与放行；结果缓存 1s，审计保留最近 1000 条。
 - 授权存储（`PluginPermissionStore`，`<narrafork-home>/plugins/permissions.json`）：按 pluginId + installationId（稳定 UUID，升级不变）存授权、待审批请求、永久拒绝；文件上限 4MiB，每安装各类条目 ≤512，每插件最多 32 个安装，待审批默认 ≤20；已决请求只留最近 100 条，防止触顶——加载时超限的文件会被当作损坏重置，连授权一并清空。
+- 会话开关与提示词覆盖命令的能力须同时登记在规范能力目录和插件适配器，均为 internal-only。会话读写绑定 narrator 资源并检查调用用户 ACL；默认值与跨会话配置需要显式 global grant，不能由绑定会话或项目的调用获得全局权限。修改全局配置的用户须为管理员，显式获全局授权的后台插件可初始化默认值。
 - 管理面（`routes/plugins.ts`，均要求管理员）：读写授权、撤销、待审批列表与批准/拒绝、永久拒绝移除、授权检查/修复/重置；安装与生命周期接口在插件系统关闭时返回 503 `PLUGINS_DISABLED`。
 - 密钥值保管（`PluginSecretVault`）：`<narrafork-home>/plugins/secrets.json`，创建即 0600、临时文件加 rename 原子写、不加密；值不进日志和错误；读失败当作“无密钥”。提供商声明过的密钥字段改存 `credentials.json`（见 [提供商插件](providers.md)）。
 - `PluginSecretBroker`（租约制：默认 30s、最长 5 分钟，绑定运行时代际与请求期限）在平台服务里以无 provider、无授权回调的方式构造，仓库内没有非测试代码调用 `acquireLease/readLease`，生产里只用到 `revokePlugin/restorePlugin`；也就是说租约读值路径目前未接线。

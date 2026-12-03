@@ -14,6 +14,7 @@ import {
 	MAX_PLUGIN_SESSION_SCOPE_NARRATORS,
 	MAX_PLUGIN_SESSION_SCOPE_PLUGINS,
 	PLUGIN_SESSION_SCOPE_ID_PATTERN,
+	PLUGIN_SESSION_SCOPE_NARRATOR_ID_PATTERN,
 	pluginSessionScopeFilePath,
 	type ResolvedPluginSessionScope,
 	resolvePluginSessionScope,
@@ -25,9 +26,13 @@ export interface PluginSessionScopeInput {
 	enabled?: boolean;
 }
 
-function requireId(value: string, label: string): string {
+function requireId(value: string, label: "pluginId" | "narratorId"): string {
 	const id = value.trim();
-	if (!PLUGIN_SESSION_SCOPE_ID_PATTERN.test(id)) {
+	const pattern =
+		label === "narratorId"
+			? PLUGIN_SESSION_SCOPE_NARRATOR_ID_PATTERN
+			: PLUGIN_SESSION_SCOPE_ID_PATTERN;
+	if (!pattern.test(id)) {
 		throw new ValidationError(`${label} is not a valid identifier`, "PLUGIN_SESSION_SCOPE_INVALID");
 	}
 	return id;

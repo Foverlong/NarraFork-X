@@ -1,12 +1,13 @@
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { testEnvironment } from "../../../tests/preload";
 import { getTestDb } from "../../../tests/setup";
 import * as relations from "../../db/relations";
 import * as schema from "../../db/schema";
-import { runReadTask, shutdownDbWorkerPool } from "../../lib/db-worker/pool";
+import { closeReadDatabase, runReadTask } from "../../lib/db-worker/pool";
 
 /** Per-file isolated schema; strict Worker reads observe committed WAL pages. */
 export function getNarratorWorkerTestDb() {
@@ -33,9 +34,11 @@ export function getNarratorWorkerTestDb() {
 		closing ??= (async () => {
 			// A failed probe still needs the same acknowledged handle cleanup.
 			await ready.catch(() => {});
-			await shutdownDbWorkerPool();
-			sqlite.close();
-			rmSync(directory, { recursive: true, force: true });
+			await closeReadDatabase(path, { timeoutMs: 5000 });
+			// Surface outstanding statements before attempting to remove a live database.
+			sqlite.close(true);
+			// Windows can briefly retain a closed file; persistent locks still fail cleanup.
+			await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 		})();
 		return closing;
 	}

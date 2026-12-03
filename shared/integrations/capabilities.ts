@@ -262,6 +262,10 @@ export const CANONICAL_CAPABILITY_DESCRIPTORS = {
 	 */
 	"instructions.read": capability("instructions.read", "settings", "read", "high", true),
 	"instructions.write": capability("instructions.write", "settings", "write", "critical", true),
+	// Session calls carry a concrete narrator resource; global defaults use the same capability
+	// under a global grant. The kernel requires this type to match the concrete session resource.
+	"plugin.session_scope": capability("plugin.session_scope", "narrator", "manage", "high", true),
+	"prompt.override": capability("prompt.override", "narrator", "write", "critical", true),
 	"event.subscribe": capability("event.subscribe", "event", "read", "medium", false, false, {
 		defaultRedaction: "sensitive",
 		defaultRateClass: "standard",

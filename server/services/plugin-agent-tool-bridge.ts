@@ -6,6 +6,7 @@ import {
 } from "@server/lib/agent/tool-registry";
 import type { ToolContext, ToolDefinition } from "@server/lib/agent/types";
 import { generateShortId } from "@server/lib/id";
+import { PLUGIN_SESSION_SCOPE_NARRATOR_ID_PATTERN } from "@server/lib/plugin-session-scope";
 import { z } from "zod/v4";
 import type { InvocationPrincipal, InvocationScope } from "./plugin-capability-broker";
 import type {
@@ -41,7 +42,7 @@ function clone<T>(value: T): T {
 }
 
 function validIdentifier(value: unknown): value is string {
-	return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(value);
+	return typeof value === "string" && PLUGIN_SESSION_SCOPE_NARRATOR_ID_PATTERN.test(value);
 }
 
 function boundedMessage(error: unknown): string {
@@ -296,20 +297,11 @@ export class PluginAgentToolBridge {
 
 		// Switch off here, not in the tool list: the provider advertises one list for every
 		// narrator, so this is the only place a per-conversation decision can be enforced.
-		const narratorId = validIdentifier(context.narratorId) ? context.narratorId : null;
-		if (
-			narratorId &&
-			this.sessionEnabledResolver &&
-			!this.sessionEnabledResolver(descriptor.pluginId, narratorId)
-		) {
-			throw new PluginAgentToolBridgeError(
-				"PLUGIN_DISABLED",
-				`Plugin ${descriptor.pluginId} is switched off in this conversation; turn it on from its panel or session command`,
-				true,
-			);
-		}
+		this.assertSessionEnabled(descriptor.pluginId, context.narratorId);
 
 		await this.ensureActivated(binding, context.signal);
+		// Activation can yield while the user switches this conversation off.
+		this.assertSessionEnabled(descriptor.pluginId, context.narratorId);
 		const invocation = invocationFromContext(context);
 		const scope = scopeFromContext(context);
 		const requestId = validIdentifier(context.currentToolUseId)
@@ -325,6 +317,23 @@ export class PluginAgentToolBridge {
 			correlationId: `agent_corr_${generateShortId(16)}`,
 		};
 		return this.pluginToolRegistry.invoke(fullId, input, options);
+	}
+
+	private assertSessionEnabled(pluginId: string, narratorId: unknown): void {
+		if (!this.sessionEnabledResolver) return;
+		if (!validIdentifier(narratorId)) {
+			throw new PluginAgentToolBridgeError(
+				"INVALID_PARAMS",
+				"A valid narrator ID is required for plugin Agent tools",
+			);
+		}
+		if (!this.sessionEnabledResolver(pluginId, narratorId)) {
+			throw new PluginAgentToolBridgeError(
+				"PLUGIN_DISABLED",
+				`Plugin ${pluginId} is switched off in this conversation; turn it on from its panel or session command`,
+				true,
+			);
+		}
 	}
 
 	private async ensureActivated(

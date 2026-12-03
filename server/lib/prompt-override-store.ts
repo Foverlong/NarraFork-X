@@ -164,15 +164,14 @@ export function readPromptOverrides(): PromptOverrideRecord[] {
 			: [];
 		cachedRecords = records;
 		if (records.length !== (Array.isArray(rawOverrides) ? rawOverrides.length : 0))
-			logger.warn(
-				`prompt-overrides: ignored malformed records in ${path}`,
-				"prompt_overrides_malformed",
-			);
+			logger.warn(`prompt-overrides: ignored malformed records in ${path}`, {
+				code: "prompt_overrides_malformed",
+			});
 	} catch (error) {
 		cachedRecords = [];
 		logger.warn(
 			`prompt-overrides: cannot parse ${path}: ${error instanceof Error ? error.message : String(error)}`,
-			"prompt_overrides_unreadable",
+			{ code: "prompt_overrides_unreadable" },
 		);
 	}
 	return cachedRecords;
@@ -188,10 +187,9 @@ function writeStore(records: PromptOverrideRecord[]): void {
 			// Preserve the unreadable bytes instead of overwriting the only copy.
 			const backup = `${path}.corrupt-${Date.now()}`;
 			renameSync(path, backup);
-			logger.warn(
-				`prompt-overrides: kept malformed file as ${backup}`,
-				"prompt_overrides_quarantined",
-			);
+			logger.warn(`prompt-overrides: kept malformed file as ${backup}`, {
+				code: "prompt_overrides_quarantined",
+			});
 		}
 	}
 	const payload: StoreFile = { version: STORE_VERSION, overrides: records };

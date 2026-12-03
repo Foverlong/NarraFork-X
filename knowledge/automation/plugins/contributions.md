@@ -9,6 +9,14 @@ anchors:
   - server/services/plugin-contribution-registry.ts
   - server/services/plugin-contribution-coordinator.ts
   - server/services/plugin-agent-tool-bridge.ts
+  - server/lib/plugin-session-scope.ts
+  - server/services/plugin-session-scope.ts
+  - server/routes/plugin-session-scope.ts
+  - server/routes/prompt-overrides.ts
+  - server/lib/prompt-override-store.ts
+  - server/services/__tests__/plugin-session-scope.test.ts
+  - server/routes/__tests__/plugin-session-scope.test.ts
+  - tests/server/services/plugin-agent-tool-bridge.test.ts
   - server/services/plugin-ui-host.ts
   - server/services/plugin-mcp-adapter.ts
   - server/routes/plugin-ui.ts
@@ -41,7 +49,7 @@ keywords:
   - narrafork.instructions.global.get
   - narrafork.workspace.describe
 status: draft
-verified_at: 9d795367ed8604d978f75cb80ce7f77865b4c618
+verified_at: 9c95a6775a1ab42955d9d9f64b513e2b89277eeb
 ---
 # 插件贡献点
 
@@ -50,6 +58,7 @@ verified_at: 9d795367ed8604d978f75cb80ce7f77865b4c618
 ## 关键规则
 - 种类：`providers、searchProviders、tools、commands、events、views、themes、configuration`。提供商见 [提供商插件](providers.md)。`activationEvents` 支持 `onStartup/onCommand/onView/onProvider/onTool/onEvent/onSchedule`，由 `ActivationIndex` 建立“事件 → 目标”索引（`plugin-contribution-registry.ts`）。
 - 工具（`PluginToolRegistry`）：清单里 `execution` 为 `server` 或 `ui`；只有 `server` 工具会被 `PluginAgentToolBridge` 作为名为 `plugin__<插件>__<贡献>` 的 Agent 工具暴露（点号折叠），首次调用才激活插件。调用走 RPC `tools.invoke`，默认 30s、最长 5 分钟，工具 schema 校验有 256KiB/深度 24/5000 节点的上限，调用经能力代理授权（`DEFAULT_AUTHORIZATION_CAPABILITY`）。`allowBackground` 默认 false。
+- 会话开关（`plugin-session-scope`）：按会话覆盖 → 插件默认值 → 开启解析，接受以 `-`、`_` 开头的宿主会话 ID。`PluginAgentToolBridge` 在调用和懒激活完成后检查开关；关闭时返回 `PLUGIN_DISABLED`，缺少有效会话标识时拒绝调用。存储达到 500 会话或每会话 40 插件时拒绝新增，保留已有决定；损坏文件写前保留原始字节，备份失败不覆盖。管理路由自身先认证会话再检查管理员角色。
 - 命令（`PluginCommandRegistry`）：`handler: "server"` 的命令才派发给插件后端，默认 30s、最长 120s，输入 ≤256KiB、输出 ≤2MiB；`handler: "ui"` 由插件界面自己处理。创建界面会话本身不启动进程，视图要懒启动后端须声明对应的 `onView:<视图>` 激活事件，否则 iframe 能加载但后端调用面对的是未激活运行时（`routes/plugin-ui.ts:activationEventForView`）。
 - 搜索源（`PluginSearchRegistry`）：必须挂在某个提供商贡献下（`providerId`），配置与凭证来自该提供商；`isUsable()` 只读已加载状态（生命周期、配置必填项 `requiresConfig`），不激活插件、不发 RPC，所以“可用”不代表凭证有效，失败后搜索路由会落到下一个渠道；`execute()` 不经能力代理。
 - 事件：`events[].topic` 必须是宿主公开主题（`PUBLIC_EVENT_TOPICS`，如 `narrafork.narrator.lifecycle`、`narrafork.project.changed`），`allowBackground` 与 `maxRatePerSecond`（1–10000）可选。

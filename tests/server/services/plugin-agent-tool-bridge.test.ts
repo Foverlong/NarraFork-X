@@ -170,4 +170,99 @@ describe("PluginAgentToolBridge", () => {
 		expect(agentRegistry.get(canonical)).toBeUndefined();
 		expect(bridge.getByCanonicalName(canonical)).toBeUndefined();
 	});
+	test("checks every Nano ID conversation before activation and preserves enabled neighbors", async () => {
+		const seen: string[] = [];
+		const invoked: string[] = [];
+		let activations = 0;
+		const registry = new PluginToolRegistry({
+			capabilityBroker: allowingBroker(),
+			handler: async (_input, call) => {
+				invoked.push(call.host.scope?.narratorId ?? "missing");
+				return { output: "ok" };
+			},
+		});
+		const [descriptor] = registry.registerManifest(parseManifest(toolManifest()), { principal });
+		const blocked = new Set(["narrator-1", "-chat123", "_chat123"]);
+		const bridge = new PluginAgentToolBridge({
+			pluginToolRegistry: registry,
+			agentToolRegistry: new ToolRegistry(),
+			activatePlugin: async () => {
+				activations += 1;
+			},
+			isSessionEnabled: (pluginId, narratorId) => {
+				expect(pluginId).toBe(principal.pluginId);
+				seen.push(narratorId);
+				return !blocked.has(narratorId);
+			},
+		});
+		bridge.sync();
+		for (const narratorId of blocked) {
+			await expect(
+				bridge.invokeFullId(descriptor.fullId, { text: "blocked" }, { ...context(), narratorId }),
+			).rejects.toMatchObject({ code: "PLUGIN_DISABLED" });
+		}
+		expect(seen).toEqual([...blocked]);
+		expect(activations).toBe(0);
+		expect(invoked).toEqual([]);
+		blocked.delete("-chat123");
+		await expect(
+			bridge.invokeFullId(
+				descriptor.fullId,
+				{ text: "allowed" },
+				{ ...context(), narratorId: "-chat123" },
+			),
+		).resolves.toMatchObject({ output: "ok" });
+		expect(invoked).toEqual(["-chat123"]);
+	});
+
+	test("rejects missing or malformed conversation identity when a session policy is installed", async () => {
+		let invoked = false;
+		const registry = new PluginToolRegistry({
+			capabilityBroker: allowingBroker(),
+			handler: async () => {
+				invoked = true;
+				return { output: "ok" };
+			},
+		});
+		const [descriptor] = registry.registerManifest(parseManifest(toolManifest()), { principal });
+		const bridge = new PluginAgentToolBridge({
+			pluginToolRegistry: registry,
+			agentToolRegistry: new ToolRegistry(),
+			isSessionEnabled: () => true,
+		});
+		bridge.sync();
+		for (const narratorId of ["", "bad id", "with\nnewline"]) {
+			await expect(
+				bridge.invokeFullId(descriptor.fullId, { text: "hello" }, { ...context(), narratorId }),
+			).rejects.toMatchObject({ code: "INVALID_PARAMS" });
+		}
+		expect(invoked).toBe(false);
+	});
+
+	test("a conversation switched off during activation does not dispatch the tool", async () => {
+		let enabled = true;
+		let invoked = false;
+		const registry = new PluginToolRegistry({
+			capabilityBroker: allowingBroker(),
+			handler: async () => {
+				invoked = true;
+				return { output: "ok" };
+			},
+		});
+		const [descriptor] = registry.registerManifest(parseManifest(toolManifest()), { principal });
+		const bridge = new PluginAgentToolBridge({
+			pluginToolRegistry: registry,
+			agentToolRegistry: new ToolRegistry(),
+			isRuntimeActive: () => false,
+			isSessionEnabled: () => enabled,
+			activatePlugin: async () => {
+				enabled = false;
+			},
+		});
+		bridge.sync();
+		await expect(
+			bridge.invokeFullId(descriptor.fullId, { text: "hello" }, context()),
+		).rejects.toMatchObject({ code: "PLUGIN_DISABLED" });
+		expect(invoked).toBe(false);
+	});
 });

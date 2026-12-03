@@ -10,7 +10,7 @@
  */
 
 import { Hono } from "hono";
-import { requireAdmin } from "../middleware/auth";
+import { requireAdmin, requireSessionAuth } from "../middleware/auth";
 import {
 	clearPluginSessionScopeFor,
 	describePluginSessionScopes,
@@ -19,7 +19,7 @@ import {
 
 const pluginSessionScopeRoutes = new Hono();
 
-pluginSessionScopeRoutes.use("*", requireAdmin);
+pluginSessionScopeRoutes.use("*", requireSessionAuth, requireAdmin);
 
 pluginSessionScopeRoutes.get("/", (c) => c.json(describePluginSessionScopes()));
 
@@ -33,6 +33,13 @@ pluginSessionScopeRoutes.put("/", async (c) => {
 	};
 	if (typeof input.pluginId !== "string" || typeof input.enabled !== "boolean") {
 		return c.json({ error: "pluginId (string) and enabled (boolean) are required" }, 400);
+	}
+	if (
+		input.narratorId !== undefined &&
+		input.narratorId !== null &&
+		(typeof input.narratorId !== "string" || !input.narratorId.trim())
+	) {
+		return c.json({ error: "narratorId must be a nonempty string or null" }, 400);
 	}
 	const result = writePluginSessionScopeFor(
 		input.pluginId,
@@ -49,6 +56,9 @@ pluginSessionScopeRoutes.delete("/", (c) => {
 	const pluginId = c.req.query("pluginId");
 	if (!pluginId) return c.json({ error: "pluginId is required" }, 400);
 	const narratorId = c.req.query("narratorId") ?? null;
+	if (narratorId !== null && !narratorId.trim()) {
+		return c.json({ error: "narratorId must be a nonempty string when provided" }, 400);
+	}
 	return c.json(clearPluginSessionScopeFor(pluginId, { narratorId }));
 });
 
