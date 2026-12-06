@@ -61,9 +61,16 @@ func darwinCaseVolume(t *testing.T, fs string, caseSensitive bool) string {
 		t.Fatalf("attach isolated %s volume: %v %s", fs, err, output)
 	}
 	t.Cleanup(func() {
-		if output, err := darwinCaseCommand("detach", "-quiet", "-force", mount); err != nil {
-			t.Errorf("detach own fixture mount: %v %s", err, output)
+		var output string
+		var err error
+		for attempt := 0; attempt < 5; attempt++ {
+			output, err = darwinCaseCommand("detach", "-quiet", "-force", mount)
+			if err == nil {
+				return
+			}
+			time.Sleep(time.Duration(attempt+1) * 300 * time.Millisecond)
 		}
+		t.Errorf("detach own fixture mount: %v %s", err, output)
 	})
 	probe := filepath.Join(mount, "CaseProbe")
 	if err := os.WriteFile(probe, []byte("probe"), 0600); err != nil {

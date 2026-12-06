@@ -176,7 +176,7 @@ export function RedactionSection({
 	});
 
 	const addRuleRow = () => {
-		edit(setRuleRows, (prev) => [
+		edit(setRuleRows, (prev): RuleRow[] => [
 			...prev,
 			{ id: `rule-${Date.now()}-${prev.length}`, kind: "CUSTOM", mode: "prefix", value: "" },
 		]);

@@ -36,7 +36,7 @@ mock.module("../../vscode-extension/src/external-uri", () => ({
 	originOf: (url: string) => new URL(url).origin,
 }));
 const { NarraForkPanel } = await import("../../vscode-extension/src/panel");
-const output = { appendLine() {} } as Parameters<typeof NarraForkPanel.createOrShow>[2];
+const output = { appendLine() {} } as unknown as Parameters<typeof NarraForkPanel.createOrShow>[2];
 const endpoint = (origin: string): BackendEndpoint => ({ origin, source: "configured" });
 const nonce = () => /const shellNonce = "([^"]+)"/.exec(webview.html)?.[1] ?? "";
 function store(read: (key: string) => Promise<string | undefined>) {
@@ -48,7 +48,7 @@ function store(read: (key: string) => Promise<string | undefined>) {
 		async delete(key: string) {
 			writes.push(key);
 		},
-	} as ConstructorParameters<typeof TokenStore>[0]);
+	} as unknown as ConstructorParameters<typeof TokenStore>[0]);
 }
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 beforeEach(() => {

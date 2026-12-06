@@ -15,7 +15,9 @@ interface Settings {
 		maxTurns: number;
 		subagentModels: Record<"explore" | "plan" | "search" | "review", string>;
 		subagentAllowedModels: { general: string[] };
-		subagentModelReasoningEfforts: Record<string, string>;
+		subagentModelReasoningEfforts: Partial<
+			Record<"explore" | "general" | "plan" | "review" | "search", Record<string, string>>
+		>;
 	};
 }
 let settings: Settings;
@@ -60,7 +62,7 @@ function makeSettings(prefix: string): Settings {
 				review: `${prefix}:review`,
 			},
 			subagentAllowedModels: { general: [`${prefix}:allowed`] },
-			subagentModelReasoningEfforts: { [`${prefix}:allowed`]: "high" },
+			subagentModelReasoningEfforts: { general: { [`${prefix}:allowed`]: "high" } },
 		},
 	};
 }
@@ -125,7 +127,7 @@ test("prefix migration rebases unchanged fields while keeping unrelated unsaved 
 	expect(state.subagentSearchModel).toBe("new:search");
 	expect(state.subagentReviewModel).toBe("new:review");
 	expect(state.subagentAllowedModels.general).toEqual(["new:allowed"]);
-	expect(state.subagentModelReasoningEfforts).toEqual({ "new:allowed": "high" });
+	expect(state.subagentModelReasoningEfforts).toEqual({ general: { "new:allowed": "high" } });
 	expect(state.brandName).toBe("unsaved brand");
 	expect(state.isDirty).toBe(true);
 	await flush(() => state.save());

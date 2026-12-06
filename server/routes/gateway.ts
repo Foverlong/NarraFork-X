@@ -69,6 +69,7 @@ gatewayRoutes.get("/sessions", requireAdmin, async (c) => {
 
 gatewayRoutes.delete("/sessions/:id", requireAdmin, async (c) => {
 	const id = c.req.param("id");
+	if (!id) return c.json({ error: "Missing session id" }, 400);
 	await db.delete(gatewaySessionMappings).where(eq(gatewaySessionMappings.id, id));
 	return c.json({ ok: true });
 });

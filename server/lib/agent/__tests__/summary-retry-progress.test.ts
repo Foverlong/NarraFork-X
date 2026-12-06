@@ -13,6 +13,7 @@
  */
 
 import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { DEFAULT_REDACTION_SETTINGS } from "@shared/redaction";
 import { settings } from "../../settings";
 import { generateWithFirstTokenTimeout } from "../generate-first-token-timeout";
 import type { GenerateOptions } from "../provider";
@@ -252,7 +253,12 @@ test("summary requests mask private input and system instructions before the ada
 		"../../redaction/worker-client"
 	);
 	await resetRedactionWorkersForTests();
-	settings.redaction = { ...settings.redaction, enabled: true, words: ["PRIVATE_SUMMARY_VALUE"] };
+	settings.redaction = {
+		...structuredClone(DEFAULT_REDACTION_SETTINGS),
+		...settings.redaction,
+		enabled: true,
+		words: ["PRIVATE_SUMMARY_VALUE"],
+	};
 	let visible = "";
 	generateImpl = async (options) => {
 		const last = generatedInputs.at(-1);

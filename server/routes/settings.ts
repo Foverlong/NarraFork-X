@@ -6,7 +6,11 @@ import {
 	proxyOverrideSchema,
 	proxyUrlSchema as webFetchProxyUrlSchema,
 } from "@shared/proxy-settings";
-import { normalizeRedactionSettings, REDACTION_LIMITS } from "@shared/redaction";
+import {
+	DEFAULT_REDACTION_SETTINGS,
+	normalizeRedactionSettings,
+	REDACTION_LIMITS,
+} from "@shared/redaction";
 import {
 	MAX_RECORDING_REQUEST_BYTES,
 	MAX_RECORDING_RESPONSE_BYTES,
@@ -1882,11 +1886,12 @@ settingsRoutes.patch("/", requireAdmin, async (c) => {
 				} as NarraForkSettings["vnet"];
 			} else if (key === "redaction" && val && typeof val === "object" && !Array.isArray(val)) {
 				const redactionPatch = val as Partial<NonNullable<NarraForkSettings["redaction"]>>;
+				const baseRedaction = current.redaction ?? DEFAULT_REDACTION_SETTINGS;
 				merged.redaction = {
-					...current.redaction,
+					...baseRedaction,
 					...redactionPatch,
 					personalKinds: {
-						...current.redaction.personalKinds,
+						...baseRedaction.personalKinds,
 						...redactionPatch.personalKinds,
 					},
 				};
@@ -1928,7 +1933,7 @@ settingsRoutes.patch("/", requireAdmin, async (c) => {
 			}
 		}
 
-		if (validated.redaction) {
+		if (validated.redaction && merged.redaction) {
 			const { validateRedactionWithWorker } = await import("../lib/redaction/worker-client");
 			await validateRedactionWithWorker(merged.redaction, { signal: c.req.raw.signal }).catch(
 				(error: unknown) => {
