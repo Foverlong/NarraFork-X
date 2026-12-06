@@ -191,14 +191,15 @@ test("snapshot publication failure rolls back session roots, contents and renewe
 	};
 	sqlite.run("DELETE FROM narrator_text_snapshots WHERE sha256 <> ?", [reused.sha256]);
 	const preview = await previewImport(bytes, "prefix.zip");
-	sqlite.run(`CREATE TEMP TRIGGER fail_snapshot_publication BEFORE UPDATE ON narrator_text_snapshots
+	// Use a schema trigger (not TEMP) so the isolated import worker connection fires it too.
+	sqlite.run(`CREATE TRIGGER fail_snapshot_publication BEFORE UPDATE ON narrator_text_snapshots
 		BEGIN SELECT RAISE(ABORT, 'snapshot publication failed'); END`);
 	try {
 		await expect(applyImport(preview.token, { include: selection })).rejects.toThrow(
 			"snapshot publication failed",
 		);
 	} finally {
-		sqlite.run("DROP TRIGGER fail_snapshot_publication");
+		sqlite.run("DROP TRIGGER IF EXISTS fail_snapshot_publication");
 	}
 	expect(count("narrators")).toBe(0);
 	expect(count("narrator_messages")).toBe(0);

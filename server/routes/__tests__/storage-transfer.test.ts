@@ -213,10 +213,12 @@ describe("storage import passphrase errors", () => {
 		expect((await response.json()).keysImported).toBe(1);
 		expect(applyImport).toHaveBeenCalledWith("preview-token", {
 			importingUserId: "admin-id",
+			requireAdministrator: true,
 			conflictDefault: "skip",
 			conflictById: undefined,
 			include: { providers: true },
 			passphrase: PASSPHRASE,
+			signal: expect.any(AbortSignal),
 		});
 	});
 });

@@ -253,6 +253,7 @@ async function createProject(label: string): Promise<string> {
 		name: `External v1 ${label}`,
 		description: `Project ${label} description`,
 		status: "active",
+		visibility: "public",
 		createdAt: now,
 		updatedAt: now,
 	});

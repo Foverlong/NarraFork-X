@@ -434,6 +434,18 @@ const SQLITE_ONLY_MODULES: ReadonlyMap<string, string> = new Map([
 		"server/services/data-portability.ts",
 		"固定表清单的导出与导入：子进程逐表复制后再压实，ATTACH 之后靠 `sqlite_master` 与 `rowid` 按列交集拷贝；PostgreSQL 侧要走 `pg_dump`/`COPY` 的另一套实现",
 	],
+	[
+		"server/services/data-import-core.ts",
+		"SQLite 导入合并核心：ATTACH + `PRAGMA table_info` + `rowid` + `INSERT OR IGNORE` 与 `json_each` 仅服务 SQLite 快照导入",
+	],
+	[
+		"server/services/data-import-worker.ts",
+		"SQLite 导入专用 Worker：通过 `openDatabase` 持有独立连接并在事务内执行快照合并",
+	],
+	[
+		"server/services/usage-daily-import.ts",
+		"SQLite 导入后按 `api_requests` 的 `rowid` 游标回填每日用量汇总",
+	],
 ]);
 
 /**
@@ -517,21 +529,17 @@ const DIALECT_INVENTORY: Readonly<Record<string, readonly string[]>> = {
 	"server/lib/db-worker/recall-tool-page.ts": ["driver"],
 	"server/lib/runtime-source.ts": ["json1"],
 	"server/routes/storage.ts": ["vacuum"],
-	// 固定表清单的导入/导出走的是 SQLite 专属路径：快照由 snapshot-builder-worker 子进程生成
-	// （复制后压实），ATTACH + 按列交集拷贝回库，`INSERT OR IGNORE` 跳过已存在的行，
-	// `SQLITE_BUSY` 之类的错误码决定重试；源库与目标库都按文件路径打开。
+	// 固定表清单的导入/导出走的是 SQLite 专属路径：快照由 snapshot-builder-worker 子进程生成，
+	// 合并事务拆入 data-import-worker + data-import-core，主文件保留路径打开、检查与表结构校验。
 	"server/services/data-portability.ts": [
 		"connectionModule",
 		"driver",
 		"handle",
 		"pragma",
 		"sqliteCatalog",
-		"rowid",
-		"insertOr",
-		"errorCode",
-		// Session model remap filters the imported ids with json_each over a JSON parameter.
-		"json1",
 	],
+	"server/services/data-import-core.ts": ["driver", "pragma", "rowid", "json1", "insertOr"],
+	"server/services/data-import-worker.ts": ["driver", "connectionModule", "pragma"],
 	// The per-narrator Spec projection and atomic patch use JSON1 to avoid loading
 	// the whole historical layout map. A PG port needs JSON operators, not a full-map read.
 	"server/routes/user-preferences.ts": ["handle", "json1"],
@@ -632,9 +640,9 @@ const DIALECT_INVENTORY: Readonly<Record<string, readonly string[]>> = {
 	// Same two-backend shape as migration-db.ts: dialect-bound column types in the plan phase.
 	"server/services/aggregation-migration-service.ts": ["drizzleDialect"],
 	"server/services/provider-prefix-migration-service.ts": ["drizzleDialect"],
-	// The usage ledger is fed from the api_requests rowid cursor after an import; the SQLite
-	// driver type is the function's parameter type.
-	"server/services/usage-daily.ts": ["driver", "rowid", "blobFn"],
+	// The usage ledger is fed from the api_requests rowid cursor after an import in the
+	// dedicated SQLite import helper; usage-daily.ts itself stays dialect-agnostic.
+	"server/services/usage-daily-import.ts": ["driver", "rowid", "blobFn"],
 	// The block backfill is SQLite-only like block storage: rowid cursor, worker reads.
 	"server/services/narrator-block-backfill.ts": [
 		"handle",

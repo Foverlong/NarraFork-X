@@ -1,5 +1,8 @@
 import { afterAll, describe, expect, mock, spyOn, test } from "bun:test";
+import { eventBus } from "@server/lib/event-bus";
+import { controllerOf, type RuntimeSourceRow } from "@server/lib/runtime-source";
 import { delegationRegistration } from "@server/lib/validators/runtime-registration";
+import { getRunHold } from "@server/services/agent-runtime/ownership";
 import {
 	compileDelegationPolicy,
 	resolveRuntimePolicy,
@@ -60,6 +63,9 @@ const realNarratorSubagentModule = {
 };
 const realAgentRuntimeRunModule = {
 	...(await import("@server/services/agent-runtime/run")),
+};
+const realNarratorControlModule = {
+	...(await import("@server/services/narrator-control")),
 };
 
 const fakeBackgroundTaskService = {
@@ -325,6 +331,55 @@ mock.module("@server/services/narrator-service", () => ({
 	narratorService: fakeNarratorService,
 }));
 
+// Mirror the real SQLite dispatch fence against the in-memory narrator fixtures while
+// keeping authorizeAgentControl itself untouched so control-denial cases test real logic.
+mock.module("@server/services/narrator-control", () => ({
+	...realNarratorControlModule,
+	observeAgentControl(request: {
+		callerNarratorId: string;
+		targetNarratorId: string;
+		action: "stop" | "archive" | "steer";
+	}) {
+		let changed = false;
+		const invalidate = (event: { narratorId: string }) => {
+			if (event.narratorId === request.targetNarratorId) changed = true;
+		};
+		eventBus.on("narrator:execution_principal_changed", invalidate);
+		eventBus.on("narrator:deleted", invalidate);
+		return {
+			assertStillCurrent(_observed: RuntimeSourceRow): void {
+				if (changed) {
+					throw new realNarratorControlModule.AgentControlDeniedError(
+						"Agent control authorization changed before cancellation.",
+					);
+				}
+				const current = narrators.get(request.targetNarratorId);
+				const grant = current && controllerOf(current as RuntimeSourceRow);
+				if (
+					grant?.narratorId !== request.callerNarratorId ||
+					!grant.actions.includes(request.action)
+				) {
+					throw new realNarratorControlModule.AgentControlDeniedError(
+						`Agent ${request.targetNarratorId} is not a direct child subagent of this narrator.`,
+					);
+				}
+				if (
+					(request.action === "stop" || request.action === "archive") &&
+					getRunHold(request.targetNarratorId)
+				) {
+					throw new realNarratorControlModule.AgentControlDeniedError(
+						`Agent ${request.targetNarratorId} is taken over by the user; it cannot be interrupted now.`,
+					);
+				}
+			},
+			dispose(): void {
+				eventBus.off("narrator:execution_principal_changed", invalidate);
+				eventBus.off("narrator:deleted", invalidate);
+			},
+		};
+	},
+}));
+
 // --- Team collaboration stub (drives file-change and message assertions) ---
 
 type DeliveredMessage = {
@@ -411,6 +466,7 @@ const ceilingSpy = spyOn(traitLayers, "resolveNarratorRuntimePolicy").mockResolv
 afterAll(() => {
 	mock.module("@server/services/background-task-service", () => realBackgroundTaskServiceModule);
 	mock.module("@server/services/narrator-service", () => realNarratorServiceModule);
+	mock.module("@server/services/narrator-control", () => realNarratorControlModule);
 	mock.module("@server/services/narrator-subagent", () => realNarratorSubagentModule);
 	mock.module("@server/services/agent-runtime/run", () => realAgentRuntimeRunModule);
 	mock.module("@server/services/agent-communication", () => realAgentCommunicationModule);

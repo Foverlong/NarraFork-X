@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -24,16 +25,41 @@ func (b *darwinCaseOutput) Write(p []byte) (int, error) {
 	}
 	return b.Buffer.Write(p)
 }
-func darwinCaseCommand(args ...string) (string, error) {
+func darwinCaseExec(bin string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/usr/bin/hdiutil", args...)
+	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.WaitDelay = time.Second
 	var output darwinCaseOutput
 	cmd.Stdout = &output
 	cmd.Stderr = &output
 	err := cmd.Run()
 	return output.String(), err
+}
+func darwinCaseCommand(args ...string) (string, error) {
+	return darwinCaseExec("/usr/bin/hdiutil", args...)
+}
+func darwinAttachedDisk(attachOutput string) string {
+	for _, line := range strings.Split(attachOutput, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 0 && strings.HasPrefix(fields[0], "/dev/disk") {
+			return fields[0]
+		}
+	}
+	return ""
+}
+func darwinMountActive(base, mount string) bool {
+	baseInfo, baseErr := os.Stat(base)
+	mountInfo, mountErr := os.Stat(mount)
+	if baseErr != nil || mountErr != nil {
+		return false
+	}
+	baseStat, okBase := baseInfo.Sys().(*syscall.Stat_t)
+	mountStat, okMount := mountInfo.Sys().(*syscall.Stat_t)
+	if !okBase || !okMount {
+		return true
+	}
+	return baseStat.Dev != mountStat.Dev
 }
 
 // Each case owns its image/mount. These tests require an actual macOS host that
@@ -57,20 +83,44 @@ func darwinCaseVolume(t *testing.T, fs string, caseSensitive bool) string {
 	if output, err := darwinCaseCommand(args...); err != nil {
 		t.Fatalf("create isolated %s volume with %q: %v %s", fs, args, err, output)
 	}
-	if output, err := darwinCaseCommand("attach", "-quiet", "-nobrowse", "-mountpoint", mount, image); err != nil {
-		t.Fatalf("attach isolated %s volume: %v %s", fs, err, output)
+	attachOutput, err := darwinCaseCommand("attach", "-nobrowse", "-mountpoint", mount, image)
+	if err != nil {
+		t.Fatalf("attach isolated %s volume: %v %s", fs, err, attachOutput)
 	}
+	attachedDisk := darwinAttachedDisk(attachOutput)
 	t.Cleanup(func() {
+		targets := []string{mount}
+		if attachedDisk != "" {
+			targets = append(targets, attachedDisk)
+		}
 		var output string
-		var err error
-		for attempt := 0; attempt < 5; attempt++ {
-			output, err = darwinCaseCommand("detach", "-quiet", "-force", mount)
-			if err == nil {
+		var detachErr error
+		for attempt := 0; attempt < 8; attempt++ {
+			for _, target := range targets {
+				output, detachErr = darwinCaseCommand("detach", "-force", target)
+				if detachErr == nil && !darwinMountActive(base, mount) {
+					return
+				}
+			}
+			if !darwinMountActive(base, mount) {
+				if attachedDisk != "" {
+					_, _ = darwinCaseCommand("detach", "-force", attachedDisk)
+				}
 				return
 			}
-			time.Sleep(time.Duration(attempt+1) * 300 * time.Millisecond)
+			if attempt >= 2 && attachedDisk != "" {
+				_, _ = darwinCaseExec("/usr/sbin/diskutil", "unmountDisk", "force", attachedDisk)
+				if !darwinMountActive(base, mount) {
+					_, _ = darwinCaseCommand("detach", "-force", attachedDisk)
+					return
+				}
+			}
+			time.Sleep(time.Duration(attempt+1) * 400 * time.Millisecond)
 		}
-		t.Errorf("detach own fixture mount: %v %s", err, output)
+		if !darwinMountActive(base, mount) {
+			return
+		}
+		t.Errorf("detach own fixture mount (disk=%q): %v %s", attachedDisk, detachErr, output)
 	})
 	probe := filepath.Join(mount, "CaseProbe")
 	if err := os.WriteFile(probe, []byte("probe"), 0600); err != nil {

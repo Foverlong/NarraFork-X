@@ -1,19 +1,49 @@
-import { notifyManager, type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { QueryClient } from "@tanstack/react-query";
+import * as reactQuery from "@tanstack/react-query";
 import { useEffect, useSyncExternalStore } from "react";
 import { api } from "../lib/api";
 import { type ApiError, getAuthSnapshot, subscribeAuth } from "../lib/api/client";
 import { clearCurrentUserCache, readCurrentUserCache } from "../lib/current-user-cache";
 
+type CacheQuery = ReturnType<ReturnType<QueryClient["getQueryCache"]>["getAll"]>[number];
+type CacheObserver = CacheQuery["observers"][number];
+type SuspendedObserver = {
+	options: CacheObserver["options"];
+	enabled: CacheObserver["options"]["enabled"];
+};
+
 const meFilter = { queryKey: ["auth", "me"], exact: true };
 const clients = new WeakMap<
 	QueryClient,
-	{ generation: number; count: number; stop?: () => void }
+	{
+		generation: number;
+		count: number;
+		stop?: () => void;
+		suspended: Map<CacheObserver, SuspendedObserver>;
+	}
 >();
+
+function runBatched(fn: () => void): void {
+	if (typeof reactQuery.notifyManager?.batch === "function") {
+		reactQuery.notifyManager.batch(fn);
+		return;
+	}
+	fn();
+}
+
+function isMeQueryKey(queryKey: unknown): boolean {
+	return (
+		Array.isArray(queryKey) &&
+		queryKey.length === 2 &&
+		queryKey[0] === "auth" &&
+		queryKey[1] === "me"
+	);
+}
 
 function getClientState(qc: QueryClient, generation: number) {
 	let state = clients.get(qc);
 	if (!state) {
-		state = { generation, count: 0 };
+		state = { generation, count: 0, suspended: new Map() };
 		clients.set(qc, state);
 	}
 	return state;
@@ -25,38 +55,72 @@ export function prepareSessionCache(qc: QueryClient): void {
 }
 
 function refreshSessionQueries(qc: QueryClient): void {
-	const { generation, hasToken } = getAuthSnapshot();
+	const { generation, hasToken, userId } = getAuthSnapshot();
 	const state = getClientState(qc, generation);
-	if (state.generation === generation) return;
-	state.generation = generation;
-	notifyManager.batch(() => {
-		const queries = qc.getQueryCache().getAll();
-		const observers = queries.flatMap((query) => [...query.observers]);
-		for (const query of queries) {
-			// Cancel even transports that ignore AbortSignal, and erase the old query's
-			// data before reattaching observers (including keepPreviousData observers).
-			query.destroy();
-			query.setState({
-				data: undefined,
-				dataUpdatedAt: 0,
-				error: null,
-				errorUpdatedAt: 0,
-				status: "pending",
-				fetchStatus: "idle",
-			});
-		}
-		qc.getQueryCache().clear();
-		// Removing alone leaves mounted observers attached to retired queries. Rebind
-		// them to new queries so no old initialData/reset state can survive a switch.
-		for (const observer of observers) {
-			observer.setOptions({
-				...observer.options,
-				initialData: undefined,
-				placeholderData: undefined,
-				enabled: hasToken ? observer.options.enabled : false,
-			});
-		}
-	});
+	if (state.generation !== generation) {
+		state.generation = generation;
+		state.suspended.clear();
+		runBatched(() => {
+			const queries = qc.getQueryCache().getAll();
+			const observers = queries.flatMap((query) => [...query.observers]);
+			for (const query of queries) {
+				// Cancel even transports that ignore AbortSignal, and erase the old query's
+				// data before reattaching observers (including keepPreviousData observers).
+				query.destroy();
+				query.setState({
+					data: undefined,
+					dataUpdatedAt: 0,
+					error: null,
+					errorUpdatedAt: 0,
+					status: "pending",
+					fetchStatus: "idle",
+				});
+			}
+			qc.getQueryCache().clear();
+			// Removing alone leaves mounted observers attached to retired queries. Rebind
+			// them to new queries without letting the previous account's `enabled: true`
+			// fire requests before the replacement identity is confirmed.
+			for (const observer of observers) {
+				if (isMeQueryKey(observer.options.queryKey)) {
+					observer.setOptions({
+						...observer.options,
+						initialData: undefined,
+						placeholderData: undefined,
+						enabled: hasToken,
+					});
+					continue;
+				}
+				const previousEnabled = observer.options.enabled;
+				observer.setOptions({
+					...observer.options,
+					initialData: undefined,
+					placeholderData: undefined,
+					enabled: false,
+				});
+				if (hasToken && previousEnabled !== false) {
+					state.suspended.set(observer, {
+						options: observer.options,
+						enabled: previousEnabled,
+					});
+				}
+			}
+		});
+	}
+	if (hasToken && userId !== null && state.suspended.size > 0) {
+		const pending = [...state.suspended.entries()];
+		state.suspended.clear();
+		runBatched(() => {
+			for (const [observer, entry] of pending) {
+				// If React already re-rendered and reconfigured this observer for the new
+				// user, its options object changed and must not be overwritten.
+				if (observer.options !== entry.options) continue;
+				observer.setOptions({
+					...observer.options,
+					enabled: entry.enabled,
+				});
+			}
+		});
+	}
 }
 
 function observeCurrentUser(qc: QueryClient) {
@@ -87,10 +151,10 @@ export function seedCurrentUser(
 
 /** Read-only identity query: no login flows or language initialization dependencies. */
 export function useCurrentUser() {
-	const qc = useQueryClient();
+	const qc = reactQuery.useQueryClient();
 	prepareSessionCache(qc);
 	const auth = useSyncExternalStore(subscribeAuth, getAuthSnapshot, getAuthSnapshot);
-	const query = useQuery({
+	const query = reactQuery.useQuery({
 		queryKey: meFilter.queryKey,
 		queryFn: async ({ signal }) => {
 			const { generation } = getAuthSnapshot();

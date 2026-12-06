@@ -897,7 +897,8 @@ describe("first GitHub check mirror prompt", () => {
 		await settle();
 		expect(signal?.aborted).toBe(true);
 		expect(queryClient?.getQueryData(runtimeSettingsQueryOptions().queryKey)).toBeUndefined();
-		expect(queryClient?.getQueryData(["settings"])).toEqual(complete);
+		// Replacing the credential retires the previous administrator's full settings cache too.
+		expect(queryClient?.getQueryData(["settings"])).toBeUndefined();
 		expect(promptState?.opened).toBe(false);
 	});
 	test("confirmation patches only mirror fields, refreshes checks and preserves prepared state", async () => {
