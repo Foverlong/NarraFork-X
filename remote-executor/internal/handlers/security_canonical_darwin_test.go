@@ -126,7 +126,7 @@ func darwinCaseVolume(t *testing.T, fs string, caseSensitive bool) string {
 	if err := os.WriteFile(probe, []byte("probe"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := os.Stat(filepath.Join(mount, "cASEpROBE"))
+	_, err = os.Stat(filepath.Join(mount, "cASEpROBE"))
 	if caseSensitive && !errors.Is(err, os.ErrNotExist) || !caseSensitive && err != nil {
 		t.Fatalf("fixture did not provide requested case semantics: %s sensitive=%v err=%v", fs, caseSensitive, err)
 	}
