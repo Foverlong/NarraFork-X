@@ -355,6 +355,11 @@ function addConnection(ws: NarratorWS): void {
 }
 
 function removeConnection(ws: NarratorWS): void {
+	narratorSubscriptionStates.delete(ws);
+	ws.data.subscribedNarrators.clear();
+	ws.data.activityOnlyNarrators?.clear();
+	ws.data.catchingUpNarrators.clear();
+	ws.data.catchUpBuffers.clear();
 	releaseTranslationDemand(ws);
 	toolInputLaneSender.close(ws);
 	ws.data.publicShareConnectionLease?.release();
@@ -740,9 +745,9 @@ export async function revalidateQueuedToolInputFrame(
 	identity: ToolInputFrameIdentity,
 ): Promise<boolean> {
 	const ws = socket as NarratorWS;
+	const subscribed = subscriptionCurrent(ws, identity.narratorId);
 	const current = () =>
-		connections.has(ws) &&
-		ws.data.subscribedNarrators.has(identity.narratorId) &&
+		subscribed() &&
 		toolInputStreamSource.isCurrentInputLane(identity.narratorId, identity.refId, identity.epoch);
 	if (!current()) return false;
 	if (ws.data.publicShare) {
@@ -827,7 +832,11 @@ export function broadcastToNarrator(narratorId: string, message: NarratorServerM
 		let opened: string | null | undefined;
 		for (const ws of connections) {
 			if (ws.data.publicShare && ws.data.publicShare.narratorId !== narratorId) continue;
-			if (!ws.data.subscribedNarrators.has(narratorId)) continue;
+			if (
+				!ws.data.subscribedNarrators.has(narratorId) ||
+				narratorSubscriptionStates.get(ws)?.paused
+			)
+				continue;
 			if (ws.data.activityOnlyNarrators?.has(narratorId)) continue;
 			if (ws.data.publicShare && !projectPublicNarratorEvent(narratorId, message)) continue;
 			if (opened === undefined) {
@@ -864,7 +873,8 @@ export function broadcastToNarrator(narratorId: string, message: NarratorServerM
 	};
 	for (const ws of connections) {
 		if (ws.data.publicShare && ws.data.publicShare.narratorId !== narratorId) continue;
-		if (!ws.data.subscribedNarrators.has(narratorId)) continue;
+		if (!ws.data.subscribedNarrators.has(narratorId) || narratorSubscriptionStates.get(ws)?.paused)
+			continue;
 		if (ws.data.activityOnlyNarrators?.has(narratorId)) {
 			if (activityMessage === undefined) activityMessage = projectNarratorActivityEvent(message);
 			if (!activityMessage) continue;
@@ -1008,7 +1018,8 @@ async function broadcastBufferQueueForNarrator(narratorId: string): Promise<void
 async function authorizeReadableNarrators(
 	ws: NarratorWS,
 	narratorIds: string[],
-	requestId?: string,
+	requestId: string | undefined,
+	isCurrent: (id: string) => boolean,
 ): Promise<string[]> {
 	const userId = ws.data.userId;
 	if (!userId) {
@@ -1036,8 +1047,7 @@ async function authorizeReadableNarrators(
 			if (narratorId === liveShare.narratorId) {
 				allowed.push(narratorId);
 			} else {
-				ws.data.subscribedNarrators.delete(narratorId);
-				toolInputLaneSender.clearNarrator(ws, narratorId);
+				removeNarratorSubscription(ws, narratorId);
 				safeSend(ws, { type: "subscribe_denied", narratorId, requestId });
 			}
 		}
@@ -1046,6 +1056,7 @@ async function authorizeReadableNarrators(
 	const principal = { userId, isAdmin: ws.data.userRole === "admin" };
 	const allowed: string[] = [];
 	for (const narratorId of new Set(narratorIds)) {
+		if (!isCurrent(narratorId)) continue;
 		let ok = false;
 		try {
 			const row = await db.query.narrators.findFirst({
@@ -1060,11 +1071,11 @@ async function authorizeReadableNarrators(
 			});
 			ok = false;
 		}
+		if (!isCurrent(narratorId)) continue;
 		if (ok) {
 			allowed.push(narratorId);
 		} else {
-			ws.data.subscribedNarrators.delete(narratorId);
-			toolInputLaneSender.clearNarrator(ws, narratorId);
+			removeNarratorSubscription(ws, narratorId);
 			safeSend(ws, { type: "subscribe_denied", narratorId, requestId });
 		}
 	}
@@ -1166,25 +1177,168 @@ async function authorizeNarratorId(
 		: await canReadNarrator(row, principal);
 }
 
-function canAddSubscriptions(ws: NarratorWS, narratorIds: string[]): boolean {
-	let additions = 0;
-	for (const narratorId of new Set(narratorIds)) {
-		if (!ws.data.subscribedNarrators.has(narratorId)) additions += 1;
+interface NarratorSubscriptionGeneration {
+	pending: number;
+}
+interface NarratorSubscriptionState {
+	epoch: symbol;
+	paused: boolean;
+	generations: Map<string, NarratorSubscriptionGeneration>;
+}
+const narratorSubscriptionStates = hotSafe(
+	"narrafork.narratorSubscriptionStates",
+	() => new WeakMap<NarratorWS, NarratorSubscriptionState>(),
+);
+function subscriptionState(ws: NarratorWS): NarratorSubscriptionState {
+	let state = narratorSubscriptionStates.get(ws);
+	if (!state) {
+		state = { epoch: Symbol(), paused: false, generations: new Map() };
+		narratorSubscriptionStates.set(ws, state);
 	}
-	if (
-		ws.data.subscribedNarrators.size + additions <=
-		NARRATOR_WS_MAX_SUBSCRIPTIONS_PER_CONNECTION
-	) {
-		return true;
+	return state;
+}
+function subscriptionGeneration(ws: NarratorWS, id: string): NarratorSubscriptionGeneration {
+	const state = subscriptionState(ws);
+	let generation = state.generations.get(id);
+	if (!generation) {
+		generation = { pending: 0 };
+		state.generations.set(id, generation);
 	}
-	const error = {
-		type: "error",
-		code: NARRATOR_WS_SUBSCRIPTION_LIMIT_ERROR_CODE,
-		message: `Narrator subscription limit exceeded (${NARRATOR_WS_MAX_SUBSCRIPTIONS_PER_CONNECTION})`,
-		maxSubscriptions: NARRATOR_WS_MAX_SUBSCRIPTIONS_PER_CONNECTION,
-	} satisfies NarratorWsSubscriptionLimitError;
-	safeSend(ws, error);
-	return false;
+	return generation;
+}
+
+/** Pin identity and authorization epoch across every async subscription read. */
+function subscriptionIdentityCurrent(ws: NarratorWS): () => boolean {
+	const data = ws.data;
+	const state = subscriptionState(ws);
+	const epoch = state.epoch;
+	const { userId, userRole, sessionId, sessionUserId } = data;
+	return () =>
+		connections.has(ws) &&
+		ws.data === data &&
+		narratorSubscriptionStates.get(ws) === state &&
+		state.epoch === epoch &&
+		data.userId === userId &&
+		data.userRole === userRole &&
+		data.sessionId === sessionId &&
+		data.sessionUserId === sessionUserId;
+}
+function subscriptionCurrent(ws: NarratorWS, id: string): () => boolean {
+	const state = subscriptionState(ws);
+	const generation = ws.data.subscribedNarrators.has(id)
+		? subscriptionGeneration(ws, id)
+		: undefined;
+	const identityCurrent = subscriptionIdentityCurrent(ws);
+	return () =>
+		generation !== undefined &&
+		identityCurrent() &&
+		!state.paused &&
+		state.generations.get(id) === generation &&
+		ws.data.subscribedNarrators.has(id);
+}
+
+/** Reserve pending ids as well as live ids before yielding to ACL queries. */
+function reserveNarratorSubscriptions(ws: NarratorWS, ids: string[]) {
+	const state = subscriptionState(ws);
+	if (!connections.has(ws) || state.paused) return null;
+	const occupied = new Set([...ws.data.subscribedNarrators, ...state.generations.keys(), ...ids]);
+	if (occupied.size > NARRATOR_WS_MAX_SUBSCRIPTIONS_PER_CONNECTION) {
+		const error = {
+			type: "error",
+			code: NARRATOR_WS_SUBSCRIPTION_LIMIT_ERROR_CODE,
+			message: `Narrator subscription limit exceeded (${NARRATOR_WS_MAX_SUBSCRIPTIONS_PER_CONNECTION})`,
+			maxSubscriptions: NARRATOR_WS_MAX_SUBSCRIPTIONS_PER_CONNECTION,
+		} satisfies NarratorWsSubscriptionLimitError;
+		safeSend(ws, error);
+		return null;
+	}
+	const generations = new Map(
+		[...new Set(ids)].map((id) => {
+			const generation = subscriptionGeneration(ws, id);
+			generation.pending++;
+			return [id, generation] as const;
+		}),
+	);
+	const identityCurrent = subscriptionIdentityCurrent(ws);
+	return {
+		current: (id: string) =>
+			identityCurrent() && !state.paused && generations.get(id) === state.generations.get(id),
+		release() {
+			for (const [id, generation] of generations) {
+				if (state.generations.get(id) !== generation) continue;
+				generation.pending--;
+				if (generation.pending === 0 && !ws.data.subscribedNarrators.has(id))
+					state.generations.delete(id);
+			}
+		},
+	};
+}
+
+function removeNarratorSubscription(ws: NarratorWS, narratorId: string): void {
+	narratorSubscriptionStates.get(ws)?.generations.delete(narratorId);
+	releaseTranslationDemand(ws, narratorId);
+	ws.data.subscribedNarrators.delete(narratorId);
+	ws.data.activityOnlyNarrators?.delete(narratorId);
+	ws.data.catchingUpNarrators.delete(narratorId);
+	ws.data.catchUpBuffers.delete(narratorId);
+	toolInputLaneSender.clearNarrator(ws, narratorId);
+	removePresence(ws, narratorId);
+}
+
+/** Stop output immediately, before the trusted session lookup has completed. */
+export function pauseNarratorSubscriptions(ws: NarratorWS, invalidate = false): void {
+	if (ws.data.publicShare || !connections.has(ws)) return;
+	const state = subscriptionState(ws);
+	if (state.paused && !invalidate) return;
+	state.epoch = Symbol();
+	state.paused = true;
+	for (const id of state.generations.keys()) {
+		if (!ws.data.subscribedNarrators.has(id)) {
+			state.generations.delete(id);
+			safeSend(ws, { type: "subscribe_denied", narratorId: id });
+		}
+	}
+	for (const id of ws.data.subscribedNarrators) state.generations.set(id, { pending: 0 });
+	ws.data.catchingUpNarrators.clear();
+	ws.data.catchUpBuffers.clear();
+	toolInputLaneSender.close(ws);
+	releaseTranslationDemand(ws);
+}
+
+/** Called only after the session reader applied a trusted current identity. */
+export async function revalidateNarratorSubscriptions(
+	ws: NarratorWS,
+	isCurrent: () => boolean,
+): Promise<void> {
+	if (ws.data.publicShare || !isCurrent() || !connections.has(ws)) return;
+	pauseNarratorSubscriptions(ws);
+	const state = subscriptionState(ws);
+	const identityCurrent = subscriptionIdentityCurrent(ws);
+	const current = () => isCurrent() && identityCurrent();
+	const principal = { userId: ws.data.userId ?? "", isAdmin: ws.data.userRole === "admin" };
+	for (const id of [...ws.data.subscribedNarrators]) {
+		const generation = subscriptionGeneration(ws, id);
+		let allowed = false;
+		try {
+			allowed = !!principal.userId && (await authorizeNarratorId(id, principal, "read"));
+		} catch (error) {
+			logger.warn("Narrator subscription revalidation failed", {
+				narratorId: id,
+				error: String(error),
+			});
+		}
+		if (!current()) return;
+		if (state.generations.get(id) !== generation || !ws.data.subscribedNarrators.has(id)) continue;
+		if (!allowed) {
+			removeNarratorSubscription(ws, id);
+			safeSend(ws, { type: "subscribe_denied", narratorId: id });
+		}
+	}
+	if (!current()) return;
+	state.paused = false;
+	// Output was paused and old catch-up tasks were invalidated; allowed readers reconcile.
+	for (const id of ws.data.subscribedNarrators)
+		safeSend(ws, { type: "full_reload", narratorId: id });
 }
 
 type NarratorStatusRow = {
@@ -1224,6 +1378,7 @@ function toListStateSnapshotItem(row: NarratorStatusRow): NarratorListStateSnaps
 // Panel snapshots retain the existing per-narrator status_change behavior.
 async function sendStatusSnapshot(ws: NarratorWS, narratorIds: string[]): Promise<void> {
 	if (narratorIds.length === 0) return;
+	const current = new Map(narratorIds.map((id) => [id, subscriptionCurrent(ws, id)]));
 	// Allocate before the synchronous read, never after the occupancy await below.
 	const version = nextNarratorStatusVersion();
 	// Panel-only detail columns: high-cardinality list snapshots must stay lightweight.
@@ -1256,6 +1411,8 @@ async function sendStatusSnapshot(ws: NarratorWS, narratorIds: string[]): Promis
 	}
 	for (const row of rows) {
 		if (!connections.has(ws)) return;
+		const patch = await committedNarratorStatusPatch(row.id, row);
+		if (!current.get(row.id)?.()) continue;
 		const item = toListStateSnapshotItem(row);
 		const backgroundWorkActive =
 			item.status === "idle" &&
@@ -1265,7 +1422,7 @@ async function sendStatusSnapshot(ws: NarratorWS, narratorIds: string[]): Promis
 			!safeSend(ws, {
 				type: "status_change",
 				...item,
-				...(await committedNarratorStatusPatch(row.id, row)),
+				...patch,
 				...(backgroundWorkActive ? { backgroundWorkActive } : {}),
 			})
 		)
@@ -1284,6 +1441,7 @@ async function sendActivitySnapshot(
 	narratorIds: string[],
 	requestId?: string,
 ): Promise<void> {
+	const current = new Map(narratorIds.map((id) => [id, subscriptionCurrent(ws, id)]));
 	for (let offset = 0; offset < narratorIds.length; offset += RECENT_TABS_WS_BATCH_SIZE) {
 		if (!connections.has(ws)) return;
 		const batchIds = narratorIds.slice(offset, offset + RECENT_TABS_WS_BATCH_SIZE);
@@ -1301,8 +1459,8 @@ async function sendActivitySnapshot(
 			return;
 		}
 		for (const narratorId of batchIds) {
-			// Unsubscribed while the query ran: nobody is listening for it any more.
-			if (!ws.data.subscribedNarrators.has(narratorId)) continue;
+			// Unsubscribe/re-subscribe and auth changes invalidate the old snapshot.
+			if (!current.get(narratorId)?.()) continue;
 			safeSend(
 				ws,
 				withSubscriptionRequestId(
@@ -1325,6 +1483,7 @@ async function sendActivitySnapshot(
 }
 
 async function sendListStateSnapshot(ws: NarratorWS, narratorIds: string[]): Promise<void> {
+	const current = new Map(narratorIds.map((id) => [id, subscriptionCurrent(ws, id)]));
 	for (let offset = 0; offset < narratorIds.length; offset += RECENT_TABS_WS_BATCH_SIZE) {
 		if (!connections.has(ws)) return;
 		const batchIds = narratorIds.slice(offset, offset + RECENT_TABS_WS_BATCH_SIZE);
@@ -1367,6 +1526,7 @@ async function sendListStateSnapshot(ws: NarratorWS, narratorIds: string[]): Pro
 		if (!connections.has(ws)) return;
 		const rowsById = new Map(rows.map((row) => [row.id, row]));
 		const items = batchIds.flatMap((id) => {
+			if (!current.get(id)?.()) return [];
 			const row = rowsById.get(id);
 			if (!row) return [];
 			const item = toListStateSnapshotItem(row);
@@ -1397,7 +1557,7 @@ async function sendListStateSnapshot(ws: NarratorWS, narratorIds: string[]): Pro
 				},
 			];
 		});
-		if (!safeSend(ws, { type: "list_state_snapshot", items })) return;
+		if (items.length > 0 && !safeSend(ws, { type: "list_state_snapshot", items })) return;
 	}
 }
 
@@ -1580,7 +1740,10 @@ export async function drainNarratorWsReadTasks(options: {
 function sendCatchUpForAnchor(
 	...args: Parameters<typeof sendCatchUpForAnchorUntracked>
 ): ReturnType<typeof sendCatchUpForAnchorUntracked> {
-	return trackNarratorWsRead(() => sendCatchUpForAnchorUntracked(...args));
+	const current = subscriptionCurrent(args[0], args[1]);
+	return trackNarratorWsRead(() =>
+		current() ? sendCatchUpForAnchorUntracked(...args) : Promise.resolve(),
+	);
 }
 
 async function sendCatchUpForAnchorUntracked(
@@ -1590,23 +1753,16 @@ async function sendCatchUpForAnchorUntracked(
 	requestId?: string,
 	opts: { emptyResult: "sync_ok" | "full_reload" } = { emptyResult: "sync_ok" },
 ): Promise<void> {
-	// Mark subscribed before the DB query starts so realtime broadcasts that happen
-	// during catch-up are buffered and replayed after the historical frame.
-	ws.data.subscribedNarrators.add(narratorId);
+	// The caller already committed this subscription. A late query never recreates it.
+	const current = subscriptionCurrent(ws, narratorId);
+	if (!current()) return;
 	beginCatchUp(ws, narratorId);
 	try {
 		const [catchUpResult, version] = await Promise.all([
 			narratorService.getMessagesAfter(narratorId, anchor),
 			narratorService.getMessageVersion(narratorId),
 		]);
-		if (!connections.has(ws)) {
-			endCatchUp(ws, narratorId, requestId);
-			return;
-		}
-		if (!ws.data.subscribedNarrators.has(narratorId)) {
-			endCatchUp(ws, narratorId, requestId);
-			return;
-		}
+		if (!current()) return;
 
 		const { topLevel, orphanChildren, subagentActivities, hitLimit, cursor } = catchUpResult;
 		if (hitLimit) {
@@ -1648,9 +1804,9 @@ async function sendCatchUpForAnchorUntracked(
 
 		try {
 			const latestVersion = await narratorService.getMessageVersion(narratorId);
-			if (connections.has(ws) && latestVersion !== version && cursor) {
+			if (current() && latestVersion !== version && cursor) {
 				const delta = await narratorService.getMessagesAfter(narratorId, cursor);
-				if (connections.has(ws)) {
+				if (current()) {
 					if (delta.hitLimit) {
 						markCatchUpOverflow(ws, narratorId);
 					} else if (
@@ -1685,9 +1841,9 @@ async function sendCatchUpForAnchorUntracked(
 			// Non-critical — buffered realtime frames and future sync_check will reconcile.
 		}
 
-		endCatchUp(ws, narratorId, requestId);
+		if (current()) endCatchUp(ws, narratorId, requestId);
 	} catch (err) {
-		endCatchUp(ws, narratorId, requestId);
+		if (current()) endCatchUp(ws, narratorId, requestId);
 		logger.warn("Failed to send catch-up messages", { error: String(err) });
 	}
 }
@@ -1716,7 +1872,8 @@ export async function dropNarratorSubscriptionsForUnauthorizedUsers(
 
 	const verdicts = new Map<string, boolean>();
 	for (const ws of connections) {
-		if (!ws.data.subscribedNarrators.has(narratorId)) continue;
+		if (!ws.data.subscribedNarrators.has(narratorId) || narratorSubscriptionStates.get(ws)?.paused)
+			continue;
 		const userId = ws.data.userId;
 		const cacheKey = `${userId ?? ""}:${ws.data.userRole ?? ""}`;
 		let allowed = verdicts.get(cacheKey);
@@ -1728,9 +1885,7 @@ export async function dropNarratorSubscriptionsForUnauthorizedUsers(
 			verdicts.set(cacheKey, allowed);
 		}
 		if (allowed) continue;
-		releaseTranslationDemand(ws, narratorId);
-		ws.data.subscribedNarrators.delete(narratorId);
-		toolInputLaneSender.clearNarrator(ws, narratorId);
+		removeNarratorSubscription(ws, narratorId);
 		safeSend(ws, { type: "subscribe_denied", narratorId });
 	}
 }
@@ -1922,7 +2077,12 @@ if (hotOnce("narrafork.fastModeWs.listenersRegistered")) {
 export function broadcastToAdmins(message: Record<string, unknown>): void {
 	const payload = JSON.stringify(message);
 	for (const ws of connections) {
-		if (ws.data.publicShare || ws.data.userRole !== "admin") continue;
+		if (
+			ws.data.publicShare ||
+			ws.data.userRole !== "admin" ||
+			narratorSubscriptionStates.get(ws)?.paused
+		)
+			continue;
 		try {
 			ws.send(payload);
 		} catch {
@@ -2218,102 +2378,104 @@ export const handleNarratorWS = {
 				const kind =
 					msg.kind === "activity" && ws.data.publicShare ? "list" : (msg.kind ?? "messages");
 				const requestId = msg.requestId;
-				if (!canAddSubscriptions(ws, msg.narratorIds)) break;
+				const reservation = reserveNarratorSubscriptions(ws, msg.narratorIds);
+				if (!reservation) break;
+				try {
+					// Authorize BEFORE anything is added to the subscription set. This socket
+					// carries a user identity but the ids come from the client, so without this
+					// any authenticated user could stream a private narrator's whole timeline by
+					// guessing (or observing) its id — the catch-up path below happily replays
+					// history to whoever is subscribed.
+					const allowedIds = (
+						await authorizeReadableNarrators(ws, msg.narratorIds, requestId, reservation.current)
+					).filter(reservation.current);
+					if (allowedIds.length === 0) break;
 
-				// Authorize BEFORE anything is added to the subscription set. This socket
-				// carries a user identity but the ids come from the client, so without this
-				// any authenticated user could stream a private narrator's whole timeline by
-				// guessing (or observing) its id — the catch-up path below happily replays
-				// history to whoever is subscribed.
-				const allowedIds = await authorizeReadableNarrators(ws, msg.narratorIds, requestId);
-				if (allowedIds.length === 0) break;
+					const messageNarratorId =
+						kind === "messages" && allowedIds.length === 1 ? allowedIds[0] : undefined;
+					const catchUpAnchor = messageNarratorId ? msg.catchUpCursor : undefined;
 
-				const messageNarratorId =
-					kind === "messages" && allowedIds.length === 1 ? allowedIds[0] : undefined;
-				const catchUpAnchor = messageNarratorId ? msg.catchUpCursor : undefined;
-
-				// An activity frame lowers only what it newly subscribes, or what the client
-				// explicitly downgrades after its last full handle went away; otherwise it
-				// just asks for the activity snapshot of a narrator streamed in full.
-				const activityLevelIds =
-					kind === "activity"
-						? allowedIds.filter(
-								(id) => msg.downgrade === true || !ws.data.subscribedNarrators.has(id),
-							)
-						: [];
-				// Reserve the full accepted set before any async snapshot/version work so
-				// concurrent subscribe frames cannot race past the per-connection limit.
-				for (const id of allowedIds) ws.data.subscribedNarrators.add(id);
-				if (kind === "activity") {
-					ws.data.activityOnlyNarrators ??= new Set();
-					for (const id of activityLevelIds) {
-						releaseTranslationDemand(ws, id);
-						ws.data.activityOnlyNarrators.add(id);
+					// An activity frame lowers only what it newly subscribes, or what the client
+					// explicitly downgrades after its last full handle went away; otherwise it
+					// just asks for the activity snapshot of a narrator streamed in full.
+					const activityLevelIds =
+						kind === "activity"
+							? allowedIds.filter(
+									(id) => msg.downgrade === true || !ws.data.subscribedNarrators.has(id),
+								)
+							: [];
+					// Reserve the full accepted set before any async snapshot/version work so
+					// concurrent subscribe frames cannot race past the per-connection limit.
+					for (const id of allowedIds) ws.data.subscribedNarrators.add(id);
+					if (kind === "activity") {
+						ws.data.activityOnlyNarrators ??= new Set();
+						for (const id of activityLevelIds) {
+							releaseTranslationDemand(ws, id);
+							ws.data.activityOnlyNarrators.add(id);
+						}
+					} else {
+						for (const id of allowedIds) ws.data.activityOnlyNarrators?.delete(id);
 					}
-				} else {
-					for (const id of allowedIds) ws.data.activityOnlyNarrators?.delete(id);
-				}
 
-				if (kind === "activity") {
-					await sendListStateSnapshot(ws, allowedIds);
-					await sendActivitySnapshot(ws, allowedIds, requestId);
-					break;
-				}
-
-				if (kind === "list") {
-					await sendListStateSnapshot(ws, allowedIds);
-				}
-				if (kind === "panel") {
-					await sendStatusSnapshot(ws, allowedIds);
-					sendRuntimeSnapshot(ws, allowedIds, requestId);
-				}
-				if (kind === "messages") sendStreamingSnapshot(ws, allowedIds, requestId);
-
-				if (messageNarratorId && msg.version != null) {
-					// The version belongs to the REST snapshot used by THIS subscription,
-					// not necessarily the shared connection's latest optimistic state. Check
-					// it even for an empty snapshot with no cursor: if the first message
-					// landed between REST and subscribe, the body must reload rather than
-					// accepting a misleading sync_ok.
-					const serverVersion = await narratorService
-						.getMessageVersion(messageNarratorId)
-						.catch(() => null);
-					if (serverVersion != null && serverVersion === msg.version) {
-						safeSend(
-							ws,
-							withSubscriptionRequestId(
-								{ type: "sync_ok", narratorId: messageNarratorId, version: serverVersion },
-								requestId,
-							),
-						);
+					if (kind === "activity") {
+						await sendListStateSnapshot(ws, allowedIds);
+						await sendActivitySnapshot(ws, allowedIds.filter(reservation.current), requestId);
 						break;
 					}
-					if (!catchUpAnchor) {
-						safeSend(
-							ws,
-							withSubscriptionRequestId(
-								{ type: "full_reload", narratorId: messageNarratorId },
-								requestId,
-							),
-						);
-						break;
-					}
-				}
 
-				if (messageNarratorId && catchUpAnchor) {
-					sendCatchUpForAnchor(ws, messageNarratorId, catchUpAnchor, requestId).catch((err) => {
-						logger.warn("Failed to send catch-up messages", { error: String(err) });
-					});
+					if (kind === "list") {
+						await sendListStateSnapshot(ws, allowedIds);
+					}
+					if (kind === "panel") {
+						await sendStatusSnapshot(ws, allowedIds);
+						sendRuntimeSnapshot(ws, allowedIds.filter(reservation.current), requestId);
+					}
+					if (kind === "messages") sendStreamingSnapshot(ws, allowedIds, requestId);
+
+					if (messageNarratorId && msg.version != null) {
+						// The version belongs to the REST snapshot used by THIS subscription,
+						// not necessarily the shared connection's latest optimistic state. Check
+						// it even for an empty snapshot with no cursor: if the first message
+						// landed between REST and subscribe, the body must reload rather than
+						// accepting a misleading sync_ok.
+						const serverVersion = await narratorService
+							.getMessageVersion(messageNarratorId)
+							.catch(() => null);
+						if (!reservation.current(messageNarratorId)) break;
+						if (serverVersion != null && serverVersion === msg.version) {
+							safeSend(
+								ws,
+								withSubscriptionRequestId(
+									{ type: "sync_ok", narratorId: messageNarratorId, version: serverVersion },
+									requestId,
+								),
+							);
+							break;
+						}
+						if (!catchUpAnchor) {
+							safeSend(
+								ws,
+								withSubscriptionRequestId(
+									{ type: "full_reload", narratorId: messageNarratorId },
+									requestId,
+								),
+							);
+							break;
+						}
+					}
+
+					if (messageNarratorId && catchUpAnchor) {
+						sendCatchUpForAnchor(ws, messageNarratorId, catchUpAnchor, requestId).catch((err) => {
+							logger.warn("Failed to send catch-up messages", { error: String(err) });
+						});
+					}
+				} finally {
+					reservation.release();
 				}
 				break;
 			}
 			case "unsubscribe": {
-				for (const id of msg.narratorIds) {
-					releaseTranslationDemand(ws, id);
-					ws.data.subscribedNarrators.delete(id);
-					ws.data.activityOnlyNarrators?.delete(id);
-					toolInputLaneSender.clearNarrator(ws, id);
-				}
+				for (const id of msg.narratorIds) removeNarratorSubscription(ws, id);
 				break;
 			}
 			case "permission_decision": {
@@ -2659,6 +2821,8 @@ export const handleNarratorWS = {
 			}
 			case "sync_check": {
 				const narratorId = msg.narratorId;
+				const current = subscriptionCurrent(ws, narratorId);
+				if (!current()) break;
 				const requestId = msg.requestId;
 				const serverVersion = await narratorService
 					.getMessageVersion(narratorId)
@@ -2666,8 +2830,7 @@ export const handleNarratorWS = {
 						logger.warn("sync_check failed", { error: String(err) });
 						return null;
 					});
-				if (serverVersion == null || !connections.has(ws)) return;
-				if (!ws.data.subscribedNarrators.has(narratorId)) break;
+				if (serverVersion == null || !current()) return;
 				if (serverVersion === msg.version) {
 					safeSend(
 						ws,

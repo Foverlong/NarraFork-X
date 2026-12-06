@@ -12,7 +12,15 @@ import type {
 	SubagentModelReasoningEfforts,
 } from "@shared/subagent-model-policy";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import {
+	createContext,
+	useCallback,
+	useContext,
+	useEffect,
+	useMemo,
+	useRef,
+	useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { ensurePrefix } from "../components/providers/types";
 import { api } from "../lib/api";
@@ -297,6 +305,41 @@ function makeDefaults(): InstanceSettingsState {
 	};
 }
 
+/** Rebase unchanged leaves; arrays are edited as a whole by the form controls. */
+function rebaseSettingsValue(draft: unknown, previous: unknown, latest: unknown): unknown {
+	if (JSON.stringify(draft) === JSON.stringify(previous)) return latest;
+	if (
+		draft &&
+		previous &&
+		latest &&
+		typeof draft === "object" &&
+		typeof previous === "object" &&
+		typeof latest === "object" &&
+		!Array.isArray(draft) &&
+		!Array.isArray(previous) &&
+		!Array.isArray(latest)
+	) {
+		const current = draft as Record<string, unknown>;
+		const base = previous as Record<string, unknown>;
+		const incoming = latest as Record<string, unknown>;
+		return Object.fromEntries(
+			[...new Set([...Object.keys(current), ...Object.keys(incoming)])].map((key) => [
+				key,
+				rebaseSettingsValue(current[key], base[key], incoming[key]),
+			]),
+		);
+	}
+	return draft;
+}
+
+function rebaseInstanceSettings(
+	draft: InstanceSettingsState,
+	previous: InstanceSettingsState,
+	latest: InstanceSettingsState,
+): InstanceSettingsState {
+	return rebaseSettingsValue(draft, previous, latest) as InstanceSettingsState;
+}
+
 export function useInstanceSettings(): UseInstanceSettingsReturn {
 	const { t } = useTranslation("settings");
 	const { data: settings, isLoading } = useQuery({
@@ -305,7 +348,10 @@ export function useInstanceSettings(): UseInstanceSettingsReturn {
 	});
 	const qc = useQueryClient();
 	const updateSettings = useMutation({
-		mutationFn: api.updateSettings,
+		mutationFn: async (patch: Parameters<typeof api.updateSettings>[0]) => {
+			await qc.cancelQueries({ queryKey: ["settings"] });
+			return api.updateSettings(patch);
+		},
 		onSuccess: (data) => {
 			// Use setQueryData to synchronously update the cache instead of
 			// invalidateQueries which triggers cascading refetches.
@@ -323,8 +369,8 @@ export function useInstanceSettings(): UseInstanceSettingsReturn {
 	const prevDirty = useRef(false);
 	const serverSnapshot = useRef<InstanceSettingsState>(makeDefaults());
 
-	useEffect(() => {
-		if (settings && !initialized) {
+	const readSettingsState = useCallback(
+		(settings: Awaited<ReturnType<typeof api.getSettings>>): InstanceSettingsState => {
 			const snap: InstanceSettingsState = {
 				port: settings.server?.port ?? 7778,
 				host: settings.server?.host ?? "localhost",
@@ -407,11 +453,19 @@ export function useInstanceSettings(): UseInstanceSettingsReturn {
 				),
 				treeSnapshots: settings.workspace?.treeSnapshotsEnabled ?? true,
 			};
-			serverSnapshot.current = snap;
-			setState(snap);
-			setInitialized(true);
-		}
-	}, [settings, initialized]);
+			return snap;
+		},
+		[],
+	);
+
+	useEffect(() => {
+		if (!settings) return;
+		const snap = readSettingsState(settings);
+		const previous = serverSnapshot.current;
+		serverSnapshot.current = snap;
+		setState((draft) => (initialized ? rebaseInstanceSettings(draft, previous, snap) : snap));
+		setInitialized(true);
+	}, [settings, initialized, readSettingsState]);
 
 	const isDirty = useMemo(() => {
 		if (!initialized) return false;
@@ -429,15 +483,15 @@ export function useInstanceSettings(): UseInstanceSettingsReturn {
 		prevDirty.current = isDirty;
 	}, [isDirty]);
 
+	const currentDraft = state;
 	const save = () => {
-		if (!initialized) return;
+		if (!initialized || updateSettings.isPending) return;
+		// A cache migration and a click can happen before the rebase effect renders.
+		const latest = qc.getQueryData<Awaited<ReturnType<typeof api.getSettings>>>(["settings"]);
+		const state = latest
+			? rebaseInstanceSettings(currentDraft, serverSnapshot.current, readSettingsState(latest))
+			: currentDraft;
 		const normalizedUpdateServerUrl = normalizeUrlProtocol(state.updateServerUrl) ?? "";
-		const normalizedState = {
-			...state,
-			dangerReflectionEnabled: state.dangerReflectionLevel !== "off",
-			updateServerUrl: normalizedUpdateServerUrl,
-			updateGithubRepository: state.updateGithubRepository.trim(),
-		};
 		updateSettings.mutate(
 			{
 				server: {
@@ -551,8 +605,9 @@ export function useInstanceSettings(): UseInstanceSettingsReturn {
 			},
 			{
 				onSuccess: (data) => {
-					serverSnapshot.current = normalizedState;
-					setState(normalizedState);
+					const saved = readSettingsState(data);
+					serverSnapshot.current = saved;
+					setState((draft) => rebaseInstanceSettings(draft, currentDraft, saved));
 					// Branding is served by its own public endpoint with a long staleTime,
 					// so the tab title / favicon / header would keep the previous values
 					// until the next full page load without an explicit invalidation.

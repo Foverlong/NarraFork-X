@@ -80,3 +80,61 @@ describe("canReview", () => {
 		expect(canReview(caps({ reviewTagIds: new Set(["t1", "t2"]) }), e)).toBe(true);
 	});
 });
+
+describe("getEntryAccessibleUsers", () => {
+	test("does not list entry owner when collection classification denies them", async () => {
+		const { db } = await import("@server/db");
+		const { knowledgeCollections, knowledgeEntries, knowledgeLevels, users } = await import(
+			"@server/db/schema"
+		);
+		const { eq } = await import("drizzle-orm");
+		const { knowledgeAcl } = await import("../knowledge-acl");
+		const now = new Date().toISOString();
+		const uid = "acl-owner-denied-user";
+		const colId = "acl-owner-denied-col";
+		const entryId = "acl-owner-denied-entry";
+		const lvlId = "acl-owner-denied-level";
+		await db.insert(users).values({
+			id: uid,
+			username: uid,
+			passwordHash: "unused",
+			role: "user",
+			createdAt: now,
+		});
+		await db.insert(knowledgeLevels).values({
+			id: lvlId,
+			name: "top-secret-test",
+			rank: 99,
+			createdAt: now,
+		});
+		await db.insert(knowledgeCollections).values({
+			id: colId,
+			name: colId,
+			slug: colId,
+			classificationLevel: "top-secret-test",
+			createdAt: now,
+			updatedAt: now,
+		});
+		await db.insert(knowledgeEntries).values({
+			id: entryId,
+			collectionId: colId,
+			slug: entryId,
+			title: "owned entry",
+			currentContent: "secret",
+			ownerUserId: uid,
+			createdAt: now,
+			updatedAt: now,
+		});
+		try {
+			knowledgeAcl.invalidateLevelCache();
+			const accessible = await knowledgeAcl.getEntryAccessibleUsers(entryId);
+			expect(accessible.some((u) => u.userId === uid)).toBe(false);
+		} finally {
+			await db.delete(knowledgeEntries).where(eq(knowledgeEntries.id, entryId));
+			await db.delete(knowledgeCollections).where(eq(knowledgeCollections.id, colId));
+			await db.delete(knowledgeLevels).where(eq(knowledgeLevels.id, lvlId));
+			await db.delete(users).where(eq(users.id, uid));
+			knowledgeAcl.invalidateLevelCache();
+		}
+	});
+});

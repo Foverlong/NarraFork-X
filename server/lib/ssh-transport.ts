@@ -402,49 +402,71 @@ export async function openSshSession(
 			const timeoutMs = execOptions.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS;
 			const maxBytes = execOptions.maxBytes ?? DEFAULT_MAX_BYTES;
 			return new Promise<SshExecResult>((resolve, reject) => {
-				try {
-					ensureOpen();
-				} catch (error) {
-					reject(error);
-					return;
-				}
-				client.exec(command, (error, stream) => {
+				let channel: ClientChannel | undefined;
+				let settled = false;
+				const stdout: Buffer[] = [];
+				const stderr: Buffer[] = [];
+				let bytes = 0;
+				const onData = (target: Buffer[], chunk: Buffer) => {
+					bytes += chunk.length;
+					if (bytes <= maxBytes) target.push(chunk);
+				};
+				const out = (chunk: Buffer) => onData(stdout, chunk);
+				const err = (chunk: Buffer) => onData(stderr, chunk);
+				const finish = (error?: SshFailure, code: number | null = null) => {
+					if (settled) return;
+					settled = true;
+					clearTimeout(timer);
+					pendingShells.delete(cancel);
+					channel?.off("data", out);
+					channel?.stderr.off("data", err);
+					channel?.off("close", onClose);
 					if (error) {
-						reject(failureFor(error));
-						return;
-					}
-					const stdout: Buffer[] = [];
-					const stderr: Buffer[] = [];
-					let bytes = 0;
-					let timedOut = false;
-					const timer = setTimeout(() => {
-						timedOut = true;
-						stream.destroy();
-					}, timeoutMs);
-					stream.on("data", (chunk: Buffer) => {
-						bytes += chunk.length;
-						if (bytes <= maxBytes) stdout.push(chunk);
-					});
-					stream.stderr.on("data", (chunk: Buffer) => {
-						if (bytes <= maxBytes) stderr.push(chunk);
-					});
-					stream.on("error", (streamError: Error) => {
-						clearTimeout(timer);
-						reject(failureFor(streamError));
-					});
-					stream.on("close", (code: number | null) => {
-						clearTimeout(timer);
-						if (timedOut) {
-							reject(new SshFailure("timeout", `Remote command timed out after ${timeoutMs} ms`));
-							return;
-						}
+						channel?.destroy();
+						reject(error);
+					} else
 						resolve({
-							code: code ?? null,
+							code,
 							stdout: Buffer.concat(stdout).toString("utf8"),
 							stderr: Buffer.concat(stderr).toString("utf8"),
 						});
+				};
+				const cancel = (error: SshFailure) => finish(error);
+				const onClose = (code: number | null) => finish(undefined, code ?? null);
+				const timer = setTimeout(() => {
+					const failure = new SshFailure(
+						"timeout",
+						`Remote command timed out after ${timeoutMs} ms`,
+					);
+					const opening = !channel;
+					finish(failure);
+					// A pending channel request has no separate cancellation handle.
+					if (opening) closeConnection(failure);
+				}, timeoutMs);
+				pendingShells.add(cancel);
+				try {
+					ensureOpen();
+					client.exec(command, (error, stream) => {
+						if (error) {
+							finish(failureFor(error));
+							return;
+						}
+						// Retain error consumers after completion for late transport errors.
+						stream.on("error", (streamError: Error) => finish(failureFor(streamError)));
+						stream.stderr.on("error", (streamError: Error) => finish(failureFor(streamError)));
+						if (settled || closed) {
+							stream.destroy();
+							finish(connectionFailure ?? connectionClosed());
+							return;
+						}
+						channel = stream;
+						stream.on("data", out);
+						stream.stderr.on("data", err);
+						stream.once("close", onClose);
 					});
-				});
+				} catch (error) {
+					finish(failureFor(error));
+				}
 			});
 		},
 

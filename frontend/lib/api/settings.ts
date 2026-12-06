@@ -12,6 +12,7 @@ import type {
 	RecentTabsRuntimeResult,
 	RecentTabsSection,
 } from "@shared/recent-tabs";
+import type { RedactionSettings } from "@shared/redaction";
 import type { RuntimeSettings } from "@shared/settings-runtime";
 import type { GitIdentity } from "./auth";
 import {
@@ -265,6 +266,16 @@ export const settingsApi = {
 			method: "PATCH",
 			body: JSON.stringify(data),
 			...pickRequestOptions(options),
+		}),
+	testRedaction: (input: { text: string; config?: RedactionSettings }) =>
+		request<{
+			masked: string;
+			restored: string;
+			roundtripOk: boolean;
+			hits: Array<{ kind: string; placeholder: string; length: number; preview: string }>;
+		}>("/redaction/test", {
+			method: "POST",
+			body: JSON.stringify(input),
 		}),
 	generateTlsCert: () =>
 		request<{

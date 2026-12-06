@@ -59,6 +59,19 @@ export const mantineTheme = createTheme({
 		],
 	},
 	components: {
+		Card: {
+			defaultProps: {
+				radius: "md",
+			},
+			classNames: {
+				root: "nf-surface-card",
+			},
+		},
+		Paper: {
+			defaultProps: {
+				radius: "md",
+			},
+		},
 		NavLink: {
 			styles: {
 				root: {

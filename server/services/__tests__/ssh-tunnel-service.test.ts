@@ -197,6 +197,8 @@ describe("starting a tunnel", () => {
 			startSshTunnel(host.id, { remoteHost: "b", remotePort: 2, listenPort: first.listenPort }),
 		).rejects.toThrow(/Cannot listen on 127\.0\.0\.1/);
 		// The failed attempt must not leave a phantom entry that counts against the limit.
+		expect(activeSshTunnelCount()).toBe(1);
+		expect(listSshTunnels()).toHaveLength(1);
 		expect(listSshTunnels().filter((tunnel) => tunnel.status === "running")).toHaveLength(1);
 	});
 });
@@ -277,7 +279,38 @@ describe("limits and lifecycle", () => {
 		}
 	});
 
-	test("an unknown tunnel id is reported as missing", () => {
-		expect(() => getSshTunnel("missing")).toThrow();
+	test("closes the socket instead of truncating when pending data exceeds 64 KiB before forwardOut", async () => {
+		let resolveForward!: (channel: FakeChannel) => void;
+		let openedChannel: FakeChannel | null = null;
+		setSshTunnelTransportForTests({
+			connect: async () =>
+				fakeSession({
+					forwardOut: () =>
+						new Promise((resolve) => {
+							resolveForward = (channel) => {
+								openedChannel = channel;
+								resolve(channel as never);
+							};
+						}),
+				}),
+		});
+		const host = createProfile();
+		const tunnel = await startSshTunnel(host.id, { remoteHost: "db", remotePort: 5432 });
+		const client = await connectLocal(tunnel.listenPort);
+		let closed = false;
+		client.socket.on("close", () => {
+			closed = true;
+		});
+		await waitFor(() => typeof resolveForward === "function");
+		client.socket.write("x".repeat(65 * 1024));
+		await waitFor(() => closed);
+		expect(getSshTunnel(tunnel.id).detail).toContain("64 KiB");
+		resolveForward(new FakeChannel({ host: "db", port: 5432 }));
+		await Bun.sleep(20);
+		expect((openedChannel as FakeChannel | null)?.written ?? []).toHaveLength(0);
 	});
+});
+
+test("an unknown tunnel id is reported as missing", () => {
+	expect(() => getSshTunnel("missing")).toThrow();
 });

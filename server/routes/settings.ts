@@ -6,6 +6,7 @@ import {
 	proxyOverrideSchema,
 	proxyUrlSchema as webFetchProxyUrlSchema,
 } from "@shared/proxy-settings";
+import { normalizeRedactionSettings, REDACTION_LIMITS } from "@shared/redaction";
 import {
 	MAX_RECORDING_REQUEST_BYTES,
 	MAX_RECORDING_RESPONSE_BYTES,
@@ -31,7 +32,7 @@ import {
 	refreshAllDeepSeekBalances,
 	syncDeepSeekBalanceCache,
 } from "../lib/deepseek-balance-cache";
-import { ValidationError } from "../lib/errors";
+import { AppError, ValidationError } from "../lib/errors";
 import { generateShortId } from "../lib/id";
 import { purgeKimiUsageCache, refreshAllKimiUsages } from "../lib/kimi-usage-cache";
 import { logger } from "../lib/logger";
@@ -815,6 +816,35 @@ export const updateSettingsSchema = z
 		 */
 		devices: z
 			.object({ allowPlaintextEnrollmentOnPrivateNetwork: z.boolean() })
+			.partial()
+			.optional(),
+		redaction: z
+			.object({
+				enabled: z.boolean(),
+				secrets: z.boolean(),
+				personal: z.boolean(),
+				personalKinds: z
+					.object({
+						EMAIL: z.boolean(),
+						PHONE: z.boolean(),
+						ID_CARD: z.boolean(),
+						BANK_CARD: z.boolean(),
+					})
+					.partial(),
+				words: z.array(z.string()).max(REDACTION_LIMITS.maxWords),
+				wordsAnyCase: z.boolean(),
+				wordsWhole: z.boolean(),
+				rules: z
+					.array(
+						z.object({
+							kind: z.string(),
+							prefix: z.string().optional(),
+							regex: z.string().optional(),
+						}),
+					)
+					.max(REDACTION_LIMITS.maxRules),
+				allow: z.array(z.string()).max(REDACTION_LIMITS.maxAllow),
+			})
 			.partial()
 			.optional(),
 	})
@@ -1850,6 +1880,16 @@ settingsRoutes.patch("/", requireAdmin, async (c) => {
 					...vnetPatch,
 					udp: vnetPatch.udp ? { ...current.vnet?.udp, ...vnetPatch.udp } : current.vnet?.udp,
 				} as NarraForkSettings["vnet"];
+			} else if (key === "redaction" && val && typeof val === "object" && !Array.isArray(val)) {
+				const redactionPatch = val as Partial<NonNullable<NarraForkSettings["redaction"]>>;
+				merged.redaction = {
+					...current.redaction,
+					...redactionPatch,
+					personalKinds: {
+						...current.redaction.personalKinds,
+						...redactionPatch.personalKinds,
+					},
+				};
 			} else if (key === "oauth" && val && typeof val === "object" && !Array.isArray(val)) {
 				const oauthPatch = val as NonNullable<NarraForkSettings["oauth"]>;
 				merged.oauth = {
@@ -1878,6 +1918,40 @@ settingsRoutes.patch("/", requireAdmin, async (c) => {
 		normalizeCustomApiProviderSettings(merged);
 		normalizeSearchSettings(merged);
 		normalizeBrandingSettings(merged);
+		if (merged.redaction !== undefined) {
+			try {
+				merged.redaction = normalizeRedactionSettings(merged.redaction);
+			} catch (err) {
+				throw new ValidationError(
+					err instanceof Error ? err.message : "Invalid redaction settings",
+				);
+			}
+		}
+
+		if (validated.redaction) {
+			const { validateRedactionWithWorker } = await import("../lib/redaction/worker-client");
+			await validateRedactionWithWorker(merged.redaction, { signal: c.req.raw.signal }).catch(
+				(error: unknown) => {
+					c.req.raw.signal.throwIfAborted();
+					if (
+						error &&
+						typeof error === "object" &&
+						"code" in error &&
+						error.code === "REDACTION_INVALID_CONFIG"
+					) {
+						throw new ValidationError(
+							error instanceof Error ? error.message : "Invalid redaction settings",
+						);
+					}
+					throw new AppError(
+						"Redaction validation could not complete; settings were not saved",
+						503,
+						"REDACTION_UNAVAILABLE",
+					);
+				},
+			);
+			c.req.raw.signal.throwIfAborted();
+		}
 
 		const prefixChanges = getProviderPrefixChanges(
 			[currentCustomApiProviders, current.nugProviders],

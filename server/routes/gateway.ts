@@ -22,6 +22,7 @@ import { GATEWAY_PLATFORMS } from "../gateway/types";
 import { generateId } from "../lib/id";
 import { resolveInitialRelaxedPlan } from "../lib/permission-modes";
 import { FOLLOW_DEFAULT_MODEL, settings } from "../lib/settings";
+import { requireAdmin } from "../middleware/auth";
 import { sendMessage } from "../services/narrator-session";
 import { defaultTaskBackendForNewSession } from "../services/task-source";
 import { teamIdOfNarrator } from "../services/teams/team-membership";
@@ -40,7 +41,7 @@ gatewayRoutes.get("/status", (c) => {
 // POST /reload — Reload gateway (optionally specific platforms)
 // ---------------------------------------------------------------------------
 
-gatewayRoutes.post("/reload", async (c) => {
+gatewayRoutes.post("/reload", requireAdmin, async (c) => {
 	const body = await c.req.json().catch(() => ({}));
 	const validSet = new Set<string>(GATEWAY_PLATFORMS);
 	const platforms = Array.isArray(body.platforms)
@@ -54,7 +55,7 @@ gatewayRoutes.post("/reload", async (c) => {
 // GET /sessions — List active IM session mappings
 // ---------------------------------------------------------------------------
 
-gatewayRoutes.get("/sessions", async (c) => {
+gatewayRoutes.get("/sessions", requireAdmin, async (c) => {
 	const sessions = await readQuery(db.select().from(gatewaySessionMappings), {
 		executionPolicy: "worker-required",
 		signal: c.req.raw.signal,
@@ -66,7 +67,7 @@ gatewayRoutes.get("/sessions", async (c) => {
 // DELETE /sessions/:id — Remove a session mapping
 // ---------------------------------------------------------------------------
 
-gatewayRoutes.delete("/sessions/:id", async (c) => {
+gatewayRoutes.delete("/sessions/:id", requireAdmin, async (c) => {
 	const id = c.req.param("id");
 	await db.delete(gatewaySessionMappings).where(eq(gatewaySessionMappings.id, id));
 	return c.json({ ok: true });

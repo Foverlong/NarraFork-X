@@ -3,6 +3,7 @@
  * Extracted from the monolithic settings/index.ts.
  */
 import { cloneDefaultContextThresholds } from "@shared/context-thresholds";
+import { DEFAULT_REDACTION_SETTINGS } from "@shared/redaction";
 import {
 	DEFAULT_RECORDING_REQUEST_BYTES,
 	DEFAULT_RECORDING_RESPONSE_BYTES,
@@ -134,6 +135,13 @@ export const DEFAULTS: NarraForkSettings = {
 	},
 	workspace: {
 		treeSnapshotsEnabled: false,
+	},
+	redaction: {
+		...DEFAULT_REDACTION_SETTINGS,
+		personalKinds: { ...DEFAULT_REDACTION_SETTINGS.personalKinds },
+		words: [],
+		rules: [],
+		allow: [],
 	},
 	narratorBlocks: {
 		write: true,
@@ -290,6 +298,27 @@ export const SETTING_DOCS: Record<string, FieldDoc> = {
 		desc: "拒绝文件写入和不透明命令的剩余空间阈值（MiB），默认 256。",
 		type: "number",
 	},
+	"redaction.enabled": {
+		desc: "启用类似 Magpie 的出站隐私脱敏与流式还原（默认关闭）。",
+		type: "boolean",
+	},
+	"redaction.secrets": {
+		desc: "自动识别并替换 API Key、私钥、Token、URL 密码等秘密信息。",
+		type: "boolean",
+	},
+	"redaction.personal": {
+		desc: "启用个人隐私信息脱敏（邮箱、手机号、身份证号、银行卡号）。",
+		type: "boolean",
+	},
+	"redaction.personalKinds.EMAIL": { desc: "脱敏邮箱地址。", type: "boolean" },
+	"redaction.personalKinds.PHONE": { desc: "脱敏手机号。", type: "boolean" },
+	"redaction.personalKinds.ID_CARD": { desc: "脱敏 18 位身份证号。", type: "boolean" },
+	"redaction.personalKinds.BANK_CARD": { desc: "脱敏银行卡号。", type: "boolean" },
+	"redaction.words": { desc: "自定义敏感词列表。", type: "array" },
+	"redaction.wordsAnyCase": { desc: "自定义敏感词是否忽略大小写。", type: "boolean" },
+	"redaction.wordsWhole": { desc: "自定义敏感词是否仅按整词匹配。", type: "boolean" },
+	"redaction.rules": { desc: "自定义前缀或正则表达式脱敏规则。", type: "array" },
+	"redaction.allow": { desc: "永不脱敏的白名单值列表。", type: "array" },
 	"diskSafety.criticalFreeMb": {
 		desc: "数据目录达到此阈值（MiB）时停止普通工具所在轮次（包括只读工具的历史写入），默认 64；取消后台任务仍放行。",
 		type: "number",

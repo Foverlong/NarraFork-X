@@ -476,7 +476,7 @@ export function DashboardComposer() {
 				sendingState={sendingState}
 				cancelSending={() => sendAbortRef.current?.abort()}
 			/>
-			<Box>
+			<Box className="nf-composer-frame">
 				<input
 					ref={fileInputRef}
 					type="file"

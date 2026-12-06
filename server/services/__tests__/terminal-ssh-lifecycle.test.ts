@@ -163,7 +163,7 @@ describe("SSH authentication through the actual terminal route and WebSocket han
 		const fixture = await startSshServerFixture({ requireKeyboardInteractive: true });
 		fixtures.push(fixture);
 		const host = profile(fixture.port);
-		await trustSshKnownHost(host.id);
+		await trustSshKnownHost(host.id, { expectedFingerprint: fixture.fingerprint });
 
 		const response = await bounded(create(host.id));
 		expect(response.status).toBe(201);

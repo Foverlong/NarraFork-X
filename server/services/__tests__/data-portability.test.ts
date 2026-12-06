@@ -592,6 +592,43 @@ describe("export download ticket", () => {
 		expect(consumeExportTicket(tokens[0] ?? "", base + 100)).toBeNull();
 		expect(consumeExportTicket(tokens[32] ?? "", base + 100)).toEqual(selection);
 	});
+
+	test("预览时拒绝解压超过小条目上限的恶意 ZIP", async () => {
+		const { deflateRawSync } = await import("node:zlib");
+		const name = Buffer.from("providers.json");
+		const compressed = deflateRawSync(Buffer.alloc(17 * 1024 * 1024, 65));
+		const lfh = Buffer.alloc(30 + name.length);
+		lfh.writeUInt32LE(0x04034b50, 0);
+		lfh.writeUInt16LE(20, 4);
+		lfh.writeUInt16LE(8, 8);
+		lfh.writeUInt32LE(compressed.length, 18);
+		lfh.writeUInt32LE(17 * 1024 * 1024, 22);
+		lfh.writeUInt16LE(name.length, 26);
+		name.copy(lfh, 30);
+
+		const cdOffset = lfh.length + compressed.length;
+		const cdh = Buffer.alloc(46 + name.length);
+		cdh.writeUInt32LE(0x02014b50, 0);
+		cdh.writeUInt16LE(20, 4);
+		cdh.writeUInt16LE(20, 6);
+		cdh.writeUInt16LE(8, 10);
+		cdh.writeUInt32LE(compressed.length, 20);
+		cdh.writeUInt32LE(17 * 1024 * 1024, 24);
+		cdh.writeUInt16LE(name.length, 28);
+		name.copy(cdh, 46);
+
+		const eocd = Buffer.alloc(22);
+		eocd.writeUInt32LE(0x06054b50, 0);
+		eocd.writeUInt16LE(1, 8);
+		eocd.writeUInt16LE(1, 10);
+		eocd.writeUInt32LE(cdh.length, 12);
+		eocd.writeUInt32LE(cdOffset, 16);
+
+		const zip = Buffer.concat([lfh, compressed, cdh, eocd]);
+		await expect(previewImport(toArrayBuffer(zip), "bomb.zip")).rejects.toMatchObject({
+			messageCode: "IMPORT_ZIP_INVALID",
+		});
+	});
 });
 
 describe("平台实例随供应商一起导出", () => {
@@ -1078,5 +1115,111 @@ describe("跳过会话不带回子行，覆盖按主键补回", () => {
 		expect(sqlite.prepare(`SELECT payload FROM narrator_blocks WHERE id = 'blk-1'`).get()).toEqual({
 			payload: '{"text":"block-body"}',
 		});
+	});
+});
+
+describe("isolated import commit boundary", () => {
+	async function exportedPreview() {
+		const exported = await exportData();
+		return previewImport(toArrayBuffer(await readFile(exported.zipPath)), "worker-import.zip");
+	}
+	test("worker preparation rolls back when settings publication is rejected", async () => {
+		const { runDataImport } = await import("../data-import-client");
+		const preview = await exportedPreview();
+		sqlite.run("UPDATE narrators SET title = 'keep-local' WHERE id = 'sess-1'");
+		let prepared = false;
+		const databasePath = (
+			sqlite.prepare("PRAGMA database_list").all() as Array<{ name: string; file: string }>
+		).find((row) => row.name === "main")?.file;
+		if (!databasePath) throw new Error("expected isolated file DB");
+		await expect(
+			runDataImport(
+				{
+					databasePath,
+					snapshotPath: preview.snapshotPath,
+					options: { conflictDefault: "overwrite" },
+					prefixEntries: [],
+					deadlineAt: Date.now() + 5000,
+				},
+				{
+					onDispatched() {},
+					beforeCommit() {
+						prepared = true;
+						throw new Error("settings conflict");
+					},
+				},
+			),
+		).rejects.toThrow("settings conflict");
+		expect(prepared).toBe(true);
+		expect(sqlite.prepare("SELECT title FROM narrators WHERE id = 'sess-1'").get()).toEqual({
+			title: "keep-local",
+		});
+	});
+
+	test("cancellation before commit cannot leave prepared rows in the database", async () => {
+		const { runDataImport } = await import("../data-import-client");
+		const preview = await exportedPreview();
+		sqlite.run("UPDATE narrators SET title = 'after-export' WHERE id = 'sess-1'");
+		const controller = new AbortController();
+		const databasePath = (
+			sqlite.prepare("PRAGMA database_list").all() as Array<{ name: string; file: string }>
+		).find((row) => row.name === "main")?.file;
+		if (!databasePath) throw new Error("expected isolated file DB");
+		await expect(
+			runDataImport(
+				{
+					databasePath,
+					snapshotPath: preview.snapshotPath,
+					options: { conflictDefault: "overwrite" },
+					prefixEntries: [],
+					deadlineAt: Date.now() + 5000,
+				},
+				{
+					onDispatched() {},
+					beforeCommit() {
+						controller.abort();
+					},
+				},
+				controller.signal,
+			),
+		).rejects.toThrow();
+		expect(sqlite.prepare("SELECT title FROM narrators WHERE id = 'sess-1'").get()).toEqual({
+			title: "after-export",
+		});
+	});
+
+	test("closed worker admission does not run a merge on the service thread or consume its preview", async () => {
+		const { closeDataImportWorkers, resetDataImportWorkersForTests } = await import(
+			"../data-import-client"
+		);
+		const preview = await exportedPreview();
+		sqlite.run("UPDATE narrators SET title = 'untouched' WHERE id = 'sess-1'");
+		await closeDataImportWorkers();
+		try {
+			await expect(applyImport(preview.token, { conflictDefault: "overwrite" })).rejects.toThrow(
+				/closed/,
+			);
+			expect(sqlite.prepare("SELECT title FROM narrators WHERE id = 'sess-1'").get()).toEqual({
+				title: "untouched",
+			});
+			const { getPreview } = await import("../data-portability");
+			expect(getPreview(preview.token).token).toBe(preview.token);
+		} finally {
+			await resetDataImportWorkersForTests();
+		}
+	});
+
+	test("HTTP administrator authority is rechecked by the transaction connection", async () => {
+		const preview = await exportedPreview();
+		sqlite.run(
+			"INSERT INTO users(id,username,password_hash,role,created_at) VALUES ('former-admin','former-admin','x','user','2026-01-01')",
+		);
+		await expect(
+			applyImport(preview.token, {
+				importingUserId: "former-admin",
+				requireAdministrator: true,
+				conflictDefault: "overwrite",
+			}),
+		).rejects.toMatchObject({ statusCode: 403 });
 	});
 });

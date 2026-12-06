@@ -8,8 +8,8 @@
  * nothing to store" and is distinct from a not-yet-backfilled NULL.
  */
 import type { Database } from "bun:sqlite";
+import { getPersistedSubagentAliases, slugifyTaskAlias } from "@shared/subagent-alias-core";
 import { logger } from "../lib/logger";
-import { getPersistedSubagentAliases, slugifyTaskAlias } from "../services/subagent-alias";
 
 const PAGE = 200;
 const MAX_PAGES = 100_000;

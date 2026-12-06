@@ -12,8 +12,7 @@
 - **导出**：子进程把 `SNAPSHOT_TABLES` 里的固定表复制成**原生 SQLite 快照**
   （`CREATE TABLE … AS SELECT` + `INSERT … SELECT`，再压实），打进 ZIP 的 `snapshot.db`；
   不经过 JS 序列化。新表不会自动进来。
-- **导入**：`ATTACH` 快照后用**纯 SQL 合并**（`INSERT OR IGNORE ... SELECT`、
-  行值 `UPDATE`），SQLite 引擎内部完成，JS 侧零逐行。
+- **导入**：独立 `data-import-worker.ts` 用受保护的数据库连接执行 `BEGIN IMMEDIATE`、`ATTACH` 和 SQL 合并；重型查询、冲突处理及外键修复不再运行在 HTTP 主线程。并发 1、无等待队列，整体 120 秒预算，支持请求取消且故障不回退主线程。Worker 准备完成后，主线程持有设置更新锁并校验 revision，保存设置成功才允许提交。明确回滚时可恢复本次保存的设置；提交确认丢失时返回 `IMPORT_OUTCOME_UNKNOWN`、保留快照并消耗预览 token，不自动重放。SQLite 与配置/凭据文件不是跨资源原子事务；数据库提交后的模型目录恢复失败返回 `IMPORT_SETTINGS_PARTIAL`。
 - **预览**：`ATTACH` + 联查检出会话 id 冲突，确认后再执行。
 
 ## 二、导出包内容
@@ -76,7 +75,7 @@
   因此「清空会话」**不等于立即物理擦除文本快照**。
 - **安全**：前端先「确认弹窗」，再「输入当前登录密码」；后端复用登录密码校验
   （`authSessionStore.findPasswordHash` + `Bun.password.verify`），密码错误拒绝执行。
-- 所有操作都在管理员权限（`requireAdmin`）下，导入/清空在单事务里完成，失败整体回滚。
+- 所有 HTTP 操作都在管理员权限（`requireAdmin`）下，导入 Worker 事务内再次读取当前管理员角色。数据库合并在单事务里完成；配置和凭据文件另行协调，不把跨资源失败报告为整体回滚或成功。
 
 ## 五、修改数据库结构时必须同步的事项（重要）
 

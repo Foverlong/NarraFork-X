@@ -701,3 +701,56 @@ describe("endSession", () => {
 		expect(called).toBe(false);
 	});
 });
+
+test("late successful writes cannot publish a prior credential's response after A to B to A", async () => {
+	installMapLocalStorage();
+	const token = opaqueToken("write-account-a");
+	setToken(token);
+	let complete!: (response: Response) => void;
+	const transport = spyOn(businessTransport, "request").mockImplementation(
+		() =>
+			new Promise<Response>((resolve) => {
+				complete = resolve;
+			}),
+	);
+	try {
+		const pending = request<{ privateSetting: string }>("/settings", {
+			method: "PATCH",
+			body: "{}",
+		});
+		setToken(opaqueToken("write-account-b"));
+		setToken(token);
+		complete(Response.json({ privateSetting: "old-account-setting" }));
+		await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+	} finally {
+		transport.mockRestore();
+	}
+});
+
+test("a token change during response decoding also fences the old result", async () => {
+	installMapLocalStorage();
+	setToken(opaqueToken("decode-a"));
+	let release!: (value: unknown) => void;
+	const response = Response.json({});
+	let decoding!: () => void;
+	const started = new Promise<void>((resolve) => {
+		decoding = resolve;
+	});
+	const json = spyOn(response, "json").mockImplementation(() => {
+		decoding();
+		return new Promise((resolve) => {
+			release = resolve;
+		});
+	});
+	const transport = spyOn(businessTransport, "request").mockResolvedValue(response);
+	try {
+		const pending = request("/settings");
+		await started;
+		setToken(opaqueToken("decode-b"));
+		release({ privateSetting: "old" });
+		await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+	} finally {
+		json.mockRestore();
+		transport.mockRestore();
+	}
+});

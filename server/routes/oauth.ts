@@ -36,6 +36,7 @@ import {
 import { oauthRateLimit } from "../lib/oauth-rate-limit";
 import { resolvePublicOrigin } from "../lib/public-origin";
 import { requireSessionAuth } from "../middleware/auth";
+import { oauthUserProjectReadableWhere } from "../services/integration-resource-service";
 import {
 	createOAuthGrant,
 	oauthGrantService,
@@ -206,7 +207,7 @@ function buildRedirect(
 	return redirect.toString();
 }
 
-async function validateProjectIds(projectIds: unknown): Promise<string[]> {
+async function validateProjectIds(projectIds: unknown, userId: string): Promise<string[]> {
 	if (
 		!Array.isArray(projectIds) ||
 		!projectIds.every((projectId) => typeof projectId === "string")
@@ -226,7 +227,7 @@ async function validateProjectIds(projectIds: unknown): Promise<string[]> {
 	if (normalized.length === 0) return normalized;
 	const rows = await readQuery(
 		db.query.projects.findMany({
-			where: inArray(projects.id, normalized),
+			where: and(inArray(projects.id, normalized), oauthUserProjectReadableWhere(userId)),
 			columns: { id: true },
 			limit: MAX_OAUTH_PROJECTS,
 		}),
@@ -234,7 +235,8 @@ async function validateProjectIds(projectIds: unknown): Promise<string[]> {
 	);
 	const existing = new Set(rows.map((project) => project.id));
 	const missing = normalized.find((projectId) => !existing.has(projectId));
-	if (missing) throw new OAuthError("invalid_request", `Unknown project: ${missing}`);
+	if (missing)
+		throw new OAuthError("invalid_request", `Unknown or inaccessible project: ${missing}`);
 	return normalized;
 }
 
@@ -308,10 +310,9 @@ oauthRoutes.get("/authorize", oauthRateLimit("authorize"), async (c) => {
 			? await oauthGrantService.getUserGrant(user.id, activeGrant.id)
 			: null;
 		const existingScopes = activeGrantView?.scopes ?? [];
-		const selectedProjectIds = activeGrantView?.projectIds ?? [];
 		const availableProjects = await readQuery(
 			db.query.projects.findMany({
-				where: eq(projects.status, "active"),
+				where: and(eq(projects.status, "active"), oauthUserProjectReadableWhere(user.id)),
 				columns: { id: true, name: true },
 				orderBy: (table, { asc }) => [asc(table.name), asc(table.id)],
 				limit: MAX_OAUTH_PROJECTS,
@@ -329,7 +330,9 @@ oauthRoutes.get("/authorize", oauthRateLimit("authorize"), async (c) => {
 			existingScopes,
 			newScopes: request.scopes.filter((scope) => !existingScopes.includes(scope)),
 			projects: availableProjects,
-			selectedProjectIds,
+			selectedProjectIds: (activeGrantView?.projectIds ?? []).filter((id) =>
+				availableProjects.some((project) => project.id === id),
+			),
 			consentRequired: true,
 			state: request.state,
 			user: { username: user.username },
@@ -388,7 +391,7 @@ oauthRoutes.post(
 				});
 			}
 
-			const projectIds = await validateProjectIds(body.project_ids);
+			const projectIds = await validateProjectIds(body.project_ids, userId);
 			const grant = await createOAuthGrant({
 				userId,
 				oauthClientId: request.client.id,

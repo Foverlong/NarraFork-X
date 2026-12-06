@@ -1,7 +1,8 @@
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { and, eq, inArray } from "drizzle-orm";
 import { db } from "../../db";
 import {
+	aclGrants,
 	integrationAuthorities,
 	integrationResourceBindings,
 	oauthClients,
@@ -79,8 +80,8 @@ beforeAll(async () => {
 		updatedAt: now,
 	});
 	await db.insert(projects).values([
-		{ id: projectA, name: "Grant project A", createdAt: now, updatedAt: now },
-		{ id: projectB, name: "Grant project B", createdAt: now, updatedAt: now },
+		{ id: projectA, name: "Grant project A", visibility: "public", createdAt: now, updatedAt: now },
+		{ id: projectB, name: "Grant project B", visibility: "public", createdAt: now, updatedAt: now },
 	]);
 });
 
@@ -119,6 +120,88 @@ afterAll(async () => {
 });
 
 describe("oauth grant service", () => {
+	test("denies private projects and accepts explicit project membership for direct service calls", async () => {
+		const grantId = generateId();
+		await db
+			.update(projects)
+			.set({ visibility: "private", ownerUserId: otherUserId })
+			.where(eq(projects.id, projectA));
+		try {
+			await expect(
+				createOAuthGrant({
+					userId,
+					clientId: clientPublicId,
+					scopes: ["device.provision"],
+					projectIds: [projectA],
+				}),
+			).rejects.toThrow("inaccessible project");
+			expect(
+				await db.query.oauthGrants.findFirst({ where: eq(oauthGrants.oauthClientId, clientId) }),
+			).toBeUndefined();
+			await db.insert(aclGrants).values({
+				id: grantId,
+				principalType: "user",
+				principalId: userId,
+				scopeType: "project",
+				scopeId: projectA,
+				capability: "read",
+				createdAt: now,
+			});
+			const approved = await createOAuthGrant({
+				userId,
+				clientId: clientPublicId,
+				scopes: ["device.provision"],
+				projectIds: [projectA],
+			});
+			expect(approved.projectIds).toEqual([projectA]);
+		} finally {
+			await db.delete(aclGrants).where(eq(aclGrants.id, grantId));
+			await db
+				.update(projects)
+				.set({ visibility: "public", ownerUserId: null })
+				.where(eq(projects.id, projectA));
+		}
+	});
+
+	test("rechecks current role inside the saving transaction after worker validation", async () => {
+		await db
+			.update(projects)
+			.set({ visibility: "private", ownerUserId: otherUserId })
+			.where(eq(projects.id, projectA));
+		await db.update(users).set({ role: "admin" }).where(eq(users.id, userId));
+		const original = db.transaction.bind(db);
+		const transaction = spyOn(db, "transaction").mockImplementation((...args) => {
+			// Deterministically demote between the asynchronous validation and save.
+			db.update(users).set({ role: "user" }).where(eq(users.id, userId)).run();
+			return original(...args);
+		});
+		try {
+			await expect(
+				createOAuthGrant({
+					userId,
+					clientId: clientPublicId,
+					scopes: ["device.provision"],
+					projectIds: [projectA],
+				}),
+			).rejects.toThrow("inaccessible project");
+			expect(transaction).toHaveBeenCalledTimes(1);
+			expect(
+				await db.query.oauthGrants.findFirst({ where: eq(oauthGrants.oauthClientId, clientId) }),
+			).toBeUndefined();
+			expect(
+				await db.query.integrationAuthorities.findFirst({
+					where: eq(integrationAuthorities.integrationId, clientId),
+				}),
+			).toBeUndefined();
+		} finally {
+			transaction.mockRestore();
+			await db.update(users).set({ role: "user" }).where(eq(users.id, userId));
+			await db
+				.update(projects)
+				.set({ visibility: "public", ownerUserId: null })
+				.where(eq(projects.id, projectA));
+		}
+	});
 	test("atomically applies each re-consent to the active grant and records approval", async () => {
 		const first = await createOAuthGrant({
 			userId,

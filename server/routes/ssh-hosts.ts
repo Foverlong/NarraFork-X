@@ -16,6 +16,7 @@ import {
 	sshRemotePathSchema,
 	updateSshHostSchema,
 } from "../lib/validators";
+import { sshKnownHostTrustSchema } from "../lib/validators/ssh-hosts";
 import { assertAdmin } from "../middleware/auth";
 import {
 	createSshHost,
@@ -122,9 +123,9 @@ sshHostRoutes.post("/:id/known-host/scan", async (c) => {
 sshHostRoutes.post("/:id/known-host/trust", async (c) => {
 	const id = c.req.param("id");
 	if (!id) throw new NotFoundError("SSH host", "");
-	const parsed = sshHostTestSchema.safeParse(await body(c));
+	const parsed = sshKnownHostTrustSchema.safeParse(await body(c));
 	if (!parsed.success) throw new ValidationError(parsed.error.message);
-	return c.json(await trustSshKnownHost(id, { timeoutMs: parsed.data.timeoutMs }));
+	return c.json(await trustSshKnownHost(id, parsed.data));
 });
 
 sshHostRoutes.post("/:id/known-host/reset", (c) => {

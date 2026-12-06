@@ -18,6 +18,7 @@ import type {
 	UpdateEntryAclInput,
 } from "../lib/api";
 import { api } from "../lib/api";
+import { ApiError, getAuthSnapshot } from "../lib/api/client";
 import { narratorWSManager } from "../lib/narrator-ws-manager";
 
 const STALE = 30_000;
@@ -87,10 +88,35 @@ export function useKnowledgeEntriesPaged(
 	});
 }
 
+function isKnowledgeAccessError(error: unknown): boolean {
+	return error instanceof ApiError && [401, 403, 404].includes(error.status);
+}
+
 export function useKnowledgeEntry(id: string | undefined) {
+	const qc = useQueryClient();
+	const queryKey = ["knowledge", "entry", id];
 	return useQuery({
-		queryKey: ["knowledge", "entry", id],
-		queryFn: () => api.getKnowledgeEntry(id as string),
+		queryKey,
+		queryFn: async ({ signal }) => {
+			const generation = getAuthSnapshot().generation;
+			const query = qc.getQueryCache().find({ queryKey, exact: true });
+			try {
+				const entry = await api.getKnowledgeEntry(id as string);
+				signal.throwIfAborted();
+				if (getAuthSnapshot().generation !== generation) {
+					throw new DOMException("Session changed", "AbortError");
+				}
+				return entry;
+			} catch (error) {
+				// A failed ACL refresh must discard the previous readable body, even
+				// though React Query normally retains data on a refetch error.
+				if (!signal.aborted && isKnowledgeAccessError(error)) {
+					query?.setState({ data: undefined, dataUpdatedAt: 0 });
+				}
+				throw error;
+			}
+		},
+		retry: (failureCount, error) => !isKnowledgeAccessError(error) && failureCount < 1,
 		enabled: !!id,
 	});
 }

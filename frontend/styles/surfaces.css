@@ -1,0 +1,60 @@
+/*
+ * Polished surfaces, interactive cards, focus rings, and navigation refinement.
+ * All colors derive from semantic tokens in tokens.css so light, dark, OLED, and
+ * plugin themes stay consistent.
+ */
+
+.nf-surface-card {
+	border-radius: var(--mantine-radius-md);
+	box-shadow: var(--nf-card-shadow);
+	transition:
+		border-color var(--nf-dur-fast) var(--nf-ease),
+		box-shadow var(--nf-dur-fast) var(--nf-ease),
+		transform var(--nf-dur-fast) var(--nf-ease);
+}
+
+.nf-surface-card-interactive:hover {
+	border-color: var(--nf-line-hover);
+	box-shadow: var(--nf-card-shadow-hover);
+	transform: translateY(-1px);
+}
+
+.nf-composer-frame {
+	border-radius: var(--mantine-radius-md);
+	border: 1px solid var(--nf-line-strong);
+	background: var(--nf-surface);
+	box-shadow: var(--nf-card-shadow);
+	transition:
+		border-color var(--nf-dur-fast) var(--nf-ease),
+		box-shadow var(--nf-dur-fast) var(--nf-ease);
+}
+
+.nf-composer-frame:focus-within {
+	border-color: var(--nf-action);
+	box-shadow:
+		0 0 0 2px var(--nf-action-subtle),
+		var(--nf-card-shadow-hover);
+}
+
+[data-settings-desktop-sidebar] .mantine-NavLink-root {
+	border-radius: var(--mantine-radius-sm);
+	margin-block: 1px;
+	transition:
+		background-color var(--nf-dur-fast) var(--nf-ease),
+		color var(--nf-dur-fast) var(--nf-ease);
+}
+
+[data-settings-desktop-sidebar] .mantine-NavLink-root[data-active="true"] {
+	font-weight: 600;
+	box-shadow: inset 2px 0 0 var(--nf-action);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.nf-surface-card,
+	.nf-composer-frame {
+		transition: none;
+	}
+	.nf-surface-card-interactive:hover {
+		transform: none;
+	}
+}

@@ -197,6 +197,11 @@
 	 */
 	--nf-line: color-mix(in srgb, var(--mantine-color-default-border) 62%, var(--nf-surface));
 	--nf-line-strong: var(--mantine-color-default-border);
+	--nf-line-hover: color-mix(in srgb, var(--nf-action-fill-light) 38%, var(--nf-line-strong));
+	--nf-card-shadow: 0 1px 2px color-mix(in srgb, var(--nf-paper-900) 6%, transparent);
+	--nf-card-shadow-hover:
+		0 6px 18px color-mix(in srgb, var(--nf-paper-900) 9%, transparent),
+		0 1px 3px color-mix(in srgb, var(--nf-paper-900) 5%, transparent);
 
 	--nf-text: var(--mantine-color-text);
 	--nf-text-secondary: var(--nf-paper-700);
@@ -227,6 +232,11 @@
 	--nf-surface-overlay: var(--nf-ink-800);
 	--nf-line: color-mix(in srgb, var(--mantine-color-default-border) 62%, var(--nf-surface));
 	--nf-line-strong: var(--mantine-color-default-border);
+	--nf-line-hover: color-mix(in srgb, var(--nf-action-fill-dark) 42%, var(--nf-line-strong));
+	--nf-card-shadow: 0 1px 2px color-mix(in srgb, var(--nf-ink-950) 28%, transparent);
+	--nf-card-shadow-hover:
+		0 8px 22px color-mix(in srgb, var(--nf-ink-950) 42%, transparent),
+		0 1px 3px color-mix(in srgb, var(--nf-ink-950) 24%, transparent);
 
 	--nf-text: var(--mantine-color-text);
 	--nf-text-secondary: var(--nf-ink-200);

@@ -8,14 +8,17 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { eq, sql } from "drizzle-orm";
 import { db, sqlite } from "../../../db";
-import { teamWorkEvents } from "../../../db/schema";
+import { narratorMessageRefs, narratorMessages, teamWorkEvents } from "../../../db/schema";
 import { eventBus } from "../../../lib/event-bus";
 import { getTeamBriefSection } from "../../../lib/prompts/team-lead";
 import { runtimeBasePrompt } from "../../agent-runtime/orchestrator";
 import { resolveRuntimePolicy } from "../../agent-runtime/policy";
+import { setInjectionScheduler } from "../../narrator-injection";
+import { narratorStore } from "../../narrator-store";
 import { teamBriefForSubagent } from "../team-membership";
 import {
 	type CheckinClock,
+	drainCheckinsForTests,
 	pendingCheckinCount,
 	rearmCheckins,
 	resetCheckinsForTests,
@@ -82,11 +85,15 @@ beforeEach(() => {
 	);
 });
 
-afterEach(() => {
+afterEach(async () => {
+	await drainCheckinsForTests();
 	resetCheckinsForTests();
+	setInjectionScheduler(null);
 	setCheckinSeamsForTests({ clock: null, wake: null });
 	sqlite.run("DELETE FROM team_work_events");
 	sqlite.run("DELETE FROM project_teams");
+	db.delete(narratorMessageRefs).where(eq(narratorMessageRefs.narratorId, LEAD)).run();
+	db.delete(narratorMessages).where(eq(narratorMessages.narratorId, LEAD)).run();
 	sqlite.run("DELETE FROM narrators WHERE id LIKE 'p3c-%'");
 	sqlite.run("DELETE FROM projects WHERE id = ?", [PROJECT]);
 });
@@ -114,12 +121,12 @@ describe("check-in", () => {
 		advance(29 * 60_000);
 		expect(wakes).toEqual([]);
 		advance(60_000);
-		await Promise.resolve();
+		await drainCheckinsForTests();
 		expect(wakes).toEqual([
 			{ teamId: LEAD, minutes: 30, note: "review of item A", userId: "p3c-person" },
 		]);
 		advance(60 * 60_000);
-		await Promise.resolve();
+		await drainCheckinsForTests();
 		expect(wakes).toHaveLength(1);
 		expect(pendingCheckinCount(LEAD)).toBe(0);
 		const log = db
@@ -173,7 +180,7 @@ describe("check-in", () => {
 		resetCheckinsForTests();
 		expect(rearmCheckins()).toBe(1);
 		advance(30 * 60_000);
-		await Promise.resolve();
+		await drainCheckinsForTests();
 		expect(wakes.map((wake) => wake.note)).toEqual(["B"]);
 	});
 
@@ -187,7 +194,7 @@ describe("check-in", () => {
 			userId: "p3c-person",
 		});
 		advance(5 * 60_000);
-		await Promise.resolve();
+		await drainCheckinsForTests();
 		expect(wakes).toHaveLength(1);
 		// The firing row sorts first on (created_at, id), as on a fast machine with the wrong ids.
 		sqlite.run("UPDATE team_work_events SET created_at = ? WHERE team_id = ?", [NOW, LEAD]);
@@ -221,7 +228,7 @@ describe("check-in", () => {
 		expect(pendingCheckinCount()).toBe(0);
 		expect(rearmCheckins()).toBe(1);
 		advance(10 * 60_000);
-		await Promise.resolve();
+		await drainCheckinsForTests();
 		expect(wakes).toEqual([{ teamId: LEAD, minutes: 10, note: null, userId: "p3c-person" }]);
 		expect(() =>
 			scheduleCheckin({
@@ -232,6 +239,143 @@ describe("check-in", () => {
 				userId: "p3c-person",
 			}),
 		).toThrow("Only a team coordinator");
+	});
+});
+
+describe("durable check-in delivery", () => {
+	const schedule = () =>
+		scheduleCheckin({
+			coordinatorId: LEAD,
+			minutes: 5,
+			locale: "en",
+			actor: agent,
+			userId: null,
+		});
+	const acknowledgements = () =>
+		db
+			.select()
+			.from(teamWorkEvents)
+			.where(eq(teamWorkEvents.teamId, LEAD))
+			.all()
+			.filter((row) => typeof row.detailJson?.fired === "string");
+	const messages = () =>
+		db
+			.select({ id: narratorMessages.id })
+			.from(narratorMessages)
+			.where(eq(narratorMessages.narratorId, LEAD))
+			.all();
+
+	test("a failed delivery retries the same event and acknowledges only after success", async () => {
+		const attempts: string[] = [];
+		setCheckinSeamsForTests({
+			wake: async (input) => {
+				attempts.push(input.eventId);
+				if (attempts.length === 1) throw new Error("temporary delivery failure");
+			},
+		});
+		schedule();
+		advance(5 * 60_000);
+		await drainCheckinsForTests();
+		expect(attempts).toHaveLength(1);
+		expect(acknowledgements()).toHaveLength(0);
+		expect(pendingCheckinCount(LEAD)).toBe(1);
+		advance(999);
+		await drainCheckinsForTests();
+		expect(attempts).toHaveLength(1);
+		advance(1);
+		await drainCheckinsForTests();
+		expect(attempts).toEqual([attempts[0], attempts[0]]);
+		expect(acknowledgements()).toHaveLength(1);
+		resetCheckinsForTests();
+		expect(rearmCheckins()).toBe(0);
+	});
+
+	test("stop between the timer and delivery preserves an overdue intent across a long outage", async () => {
+		const stop = startTeamWorkLifecycle();
+		schedule();
+		advance(5 * 60_000);
+		await stop();
+		expect(wakes).toEqual([]);
+		expect(acknowledgements()).toHaveLength(0);
+		resetCheckinsForTests();
+		advance(2 * 24 * 60 * 60_000);
+		expect(rearmCheckins()).toBe(1);
+		advance(0);
+		await drainCheckinsForTests();
+		expect(wakes).toHaveLength(1);
+		expect(acknowledgements()).toHaveLength(1);
+	});
+
+	test("restart after message persistence and an ack failure does not duplicate the message or ref", async () => {
+		let scheduledWakes = 0;
+		setInjectionScheduler({
+			requestSoftStop: () => false,
+			wakeIfIdle: async () => {
+				scheduledWakes++;
+				return { started: false };
+			},
+		});
+		setCheckinSeamsForTests({ wake: null });
+		sqlite.run(`CREATE TRIGGER checkin_ack_failure BEFORE INSERT ON team_work_events
+			WHEN NEW.id LIKE 'team-checkin-ack:%' BEGIN SELECT RAISE(ABORT, 'ack unavailable'); END`);
+		try {
+			schedule();
+			advance(5 * 60_000);
+			await drainCheckinsForTests();
+			expect(messages()).toHaveLength(1);
+			expect(acknowledgements()).toHaveLength(0);
+			expect(scheduledWakes).toBe(1);
+		} finally {
+			sqlite.run("DROP TRIGGER checkin_ack_failure");
+		}
+		const persisted = messages();
+		resetCheckinsForTests();
+		expect(rearmCheckins()).toBe(1);
+		advance(0);
+		await drainCheckinsForTests();
+		expect(messages()).toEqual(persisted);
+		expect(
+			db.select().from(narratorMessageRefs).where(eq(narratorMessageRefs.narratorId, LEAD)).all(),
+		).toHaveLength(1);
+		expect(scheduledWakes).toBe(2);
+		expect(acknowledgements()).toHaveLength(1);
+		resetCheckinsForTests();
+		expect(rearmCheckins()).toBe(0);
+	});
+
+	test("replacement while persistence is pending rolls back the obsolete delivery", async () => {
+		setInjectionScheduler({
+			requestSoftStop: () => false,
+			wakeIfIdle: async () => ({ started: false }),
+		});
+		setCheckinSeamsForTests({ wake: null });
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const append = narratorStore.appendNotice.bind(narratorStore);
+		const blocked = spyOn(narratorStore, "appendNotice").mockImplementation(async (...args) => {
+			entered.resolve();
+			await release.promise;
+			return append(...args);
+		});
+		try {
+			schedule();
+			advance(5 * 60_000);
+			await entered.promise;
+			expect(schedule().replaced).toBe(true);
+			release.resolve();
+			await drainCheckinsForTests();
+			expect(messages()).toEqual([]);
+			expect(acknowledgements()).toHaveLength(0);
+			expect(pendingCheckinCount(LEAD)).toBe(1);
+			advance(5 * 60_000);
+			await drainCheckinsForTests();
+			expect(messages()).toHaveLength(1);
+			expect(acknowledgements()).toHaveLength(1);
+		} finally {
+			release.resolve();
+			await drainCheckinsForTests();
+			blocked.mockRestore();
+		}
 	});
 });
 
@@ -257,7 +401,7 @@ describe("check-in and the coordinator's lifecycle", () => {
 			// Archived without the event reaching us: the timer checks before it wakes anyone.
 			sqlite.run("UPDATE narrators SET status = 'archived' WHERE id = ?", [LEAD]);
 			advance(20 * 60_000);
-			await Promise.resolve();
+			await drainCheckinsForTests();
 			expect(wakes).toEqual([]);
 			expect(pendingCheckinCount(LEAD)).toBe(0);
 			// Deleted coordinator: cancelled too.

@@ -43,6 +43,7 @@ const EXPECTED_INSTANCE = [
 	"/settings/agent",
 	// 提示词 (prompt) settings: instance-wide, admin-only.
 	"/settings/prompts",
+	"/settings/redaction",
 	"/settings/search",
 	"/settings/proxy",
 	"/settings/workspace",

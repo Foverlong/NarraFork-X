@@ -5,7 +5,12 @@ import { isValidGitHubRepository } from "../../shared/github-repository";
 import { isValidReleaseVersion } from "../../shared/release-version";
 import { validateSmokeMetadata } from "../smoke-release-binary";
 import { CI_METADATA_LIMIT, hashReleaseFile, readReleaseText } from "./ci-release-io";
+import { assertReleaseEnvironment } from "./ci-release-plan";
 import { ciReleaseTargets } from "./ci-release-types";
+import {
+	collectComponentReleaseEvidence,
+	readTargetComponentDependencies,
+} from "./component-release-inputs";
 import {
 	type GhRunner,
 	getRelease,
@@ -133,6 +138,13 @@ export async function publishRebuild(plan: Plan, assets: Asset[], run: GhRunner 
 		throw new Error("Invalid Windows rebuild asset set");
 	const body = `Windows rebuild of NarraFork ${plan.version} from ${repository}@${commit}.`;
 	await requireCanonical(plan, run);
+	await assertReleaseEnvironment(run, repository, "main");
+	const componentOptions = { repository, targetCommit: commit, run };
+	const dependencies = await readTargetComponentDependencies(componentOptions);
+	if (dependencies) {
+		const evidence = await collectComponentReleaseEvidence({ ...componentOptions, dependencies });
+		if (!evidence) throw new Error("Windows rebuild requires published component evidence");
+	}
 	let release = await getRelease(run, repository, tag);
 	if (!release) {
 		try {

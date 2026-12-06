@@ -19,9 +19,9 @@ import { ensureReplyContext, syncActiveReplyContext } from "../narrator-reply-co
 import { type ReadQueryOptions, readQuery, readQueryFirst } from "@server/db/worker-read";
 import type { MediaRef } from "@shared/media-attachments";
 import { FOLLOW_PARENT_MODEL } from "@shared/model-inheritance";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, exists, inArray, or } from "drizzle-orm";
 import { db } from "../../db";
-import { narrators, narratorToolCalls } from "../../db/schema";
+import { backgroundTasks, narrators, narratorToolCalls } from "../../db/schema";
 import { diagnosticsFromError } from "../../lib/agent/error-diagnostics";
 import { withDbRetry } from "../../lib/db-resilience";
 import { AppError } from "../../lib/errors";
@@ -30,6 +30,7 @@ import { logger } from "../../lib/logger";
 import { getSubagentType, parseSubstatus } from "../../lib/narrator-utils";
 import type { Locale } from "../../lib/prompt-i18n";
 import {
+	controllerOf,
 	executionPrincipalOf,
 	RUNTIME_SOURCE_COLUMNS,
 	runDeliverToOf,
@@ -47,6 +48,7 @@ import { broadcastToNarrator } from "../../websocket/narrator-ws";
 import { backgroundOccupancyStore } from "../background-occupancy-store";
 import type { ActiveNarrator } from "../narrator-session-state";
 import {
+	activeNarrators,
 	withNarratorMutationAdmission,
 	withNarratorStartAdmission,
 	withNarratorWorkAdmission,
@@ -1630,10 +1632,11 @@ async function controlRunUnlocked(narratorId: string, action: RunControlAction):
 		}
 		case "cancel": {
 			if (!run) return false;
+			// No await between authorization at the caller and either cancellation signal.
+			const active = activeNarrators.get(narratorId);
 			run.cancel.abort(action.reason ?? "Cancelled");
 			run.wake?.("cancel");
-			const { activeNarrators } = await import("../narrator-session-state");
-			activeNarrators.get(narratorId)?.abortController.abort(action.reason ?? "Cancelled");
+			active?.abortController.abort(action.reason ?? "Cancelled");
 			return true;
 		}
 		case "detach":
@@ -1764,33 +1767,83 @@ export async function stopSubagentHelpers(
 	} = {},
 ): Promise<number> {
 	try {
-		const owner = await db
-			.select({ type: narrators.type })
-			.from(narrators)
-			.where(eq(narrators.id, narratorId))
-			.get();
+		const owner = await readQueryFirst(
+			db.query.narrators.findMany({
+				limit: 1,
+				where: eq(narrators.id, narratorId),
+				columns: { type: true },
+			}),
+			{ executionPolicy: "worker-required", maxRows: 1 },
+		);
 		if (owner?.type !== "subagent") return 0;
 		const { teamMembersWhere } = await import("../../lib/runtime-source");
-		const helpers = await db
-			.select({ id: narrators.id })
-			.from(narrators)
-			.where(and(teamMembersWhere(narratorId), inArray(narrators.status, ["working", "waiting"])))
-			.limit(HELPER_STOP_LIMIT)
-			.all();
+		const liveIds = listRuns().map(({ narratorId: id }) => id);
+		const helpers = await readQuery(
+			db.query.narrators.findMany({
+				limit: HELPER_STOP_LIMIT,
+				where: and(
+					teamMembersWhere(narratorId),
+					inArray(narrators.status, ["idle", "working", "waiting"]),
+					or(
+						inArray(narrators.status, ["working", "waiting"]),
+						liveIds.length ? inArray(narrators.id, liveIds) : undefined,
+						exists(
+							db
+								.select({ id: backgroundTasks.id })
+								.from(backgroundTasks)
+								.where(
+									and(
+										eq(backgroundTasks.id, narrators.id),
+										eq(backgroundTasks.type, "agent"),
+										eq(backgroundTasks.status, "running"),
+									),
+								),
+						),
+					),
+				),
+				columns: { id: true },
+			}),
+			{ executionPolicy: "worker-required", maxRows: HELPER_STOP_LIMIT },
+		);
 		if (helpers.length === 0) return 0;
-		const { backgroundTaskService } = await import("../background-task-service");
+		const [{ backgroundTaskService }, { observeAgentControl }, { narratorService }] =
+			await Promise.all([
+				import("../background-task-service"),
+				import("../narrator-control"),
+				import("../narrator-service"),
+			]);
 		let stopped = 0;
 		for (const helper of helpers) {
 			if (getRunHold(helper.id)) continue;
-			options.assertAuthorized?.();
-			const cancelled =
-				(await backgroundTaskService
-					.cancel(helper.id, { assertAuthorized: options.assertAuthorized })
-					.catch((error) => {
-						if (options.assertAuthorized) throw error;
-						return false;
-					})) || (await controlRun(helper.id, { kind: "cancel", reason }).catch(() => false));
-			if (cancelled) stopped++;
+			const control = observeAgentControl({
+				callerNarratorId: narratorId,
+				targetNarratorId: helper.id,
+				action: "stop",
+			});
+			try {
+				const current = await narratorService.getById(helper.id);
+				const grant = controllerOf(current);
+				// A delivery relationship alone is not a control grant. Idle helpers are
+				// included only while an actual run/task is still alive, never by age.
+				if (grant?.narratorId !== narratorId || !grant.actions.includes("stop")) continue;
+				if (getRunHold(helper.id) || current.status === "archived") continue;
+				const assertAuthorized = () => {
+					options.assertAuthorized?.();
+					control.assertStillCurrent(current);
+				};
+				assertAuthorized();
+				let cancelled = await backgroundTaskService.cancel(helper.id, { assertAuthorized });
+				if (!cancelled) {
+					assertAuthorized();
+					cancelled = await controlRun(helper.id, { kind: "cancel", reason });
+				}
+				if (cancelled) stopped++;
+			} catch (error) {
+				if (options.assertAuthorized) throw error;
+				logger.warn("Helper cancellation deferred", { helperId: helper.id, error: String(error) });
+			} finally {
+				control.dispose();
+			}
 		}
 		if (stopped > 0) logger.info("Stopped helpers of a stopped subagent", { narratorId, stopped });
 		return stopped;

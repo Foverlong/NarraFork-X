@@ -28,6 +28,8 @@ import {
 	handleNarratorWS,
 	type NarratorClientMessage,
 	type NarratorWSData,
+	pauseNarratorSubscriptions,
+	revalidateNarratorSubscriptions,
 } from "./narrator-ws";
 import {
 	closeAllExternalNarratorConnections,
@@ -307,6 +309,13 @@ const sessionRevalidationOptions = {
 		ws.data.sessionExp = session.exp;
 		// Both channels authorize with the live role (a demoted admin loses its shortcut).
 		ws.data.userRole = session.role;
+		if (ws.data.channel === "narrator") {
+			ws.data.userId = session.sub;
+			return revalidateNarratorSubscriptions(
+				ws as ServerWebSocket<WSData & { channel: "narrator" }>,
+				isCurrent,
+			);
+		}
 		return revalidateTerminalSubscriptions(ws, isCurrent);
 	},
 	withoutSession(ws: SessionSocket, isCurrent: () => boolean) {
@@ -331,6 +340,11 @@ Object.setPrototypeOf(sessionRevalidation, SessionRevalidation.prototype);
 sessionRevalidation.configure(sessionRevalidationOptions);
 
 export function revalidateSessionSockets(sockets: readonly SessionSocket[]): Promise<void> {
+	for (const ws of sockets) {
+		if (ws.data.channel === "narrator" && ws.data.sessionId) {
+			pauseNarratorSubscriptions(ws as ServerWebSocket<WSData & { channel: "narrator" }>);
+		}
+	}
 	return sessionRevalidation.revalidate(sockets);
 }
 
@@ -344,7 +358,10 @@ function watchAuthChanges(): void {
 	authChangeWatch.handler = (event) => {
 		const affected: SessionSocket[] = [];
 		for (const ws of getNarratorConnections()) {
-			if (!event.userId || ws.data.sessionUserId === event.userId) affected.push(ws);
+			if (!event.userId || ws.data.sessionUserId === event.userId) {
+				pauseNarratorSubscriptions(ws, true);
+				affected.push(ws);
+			}
 		}
 		for (const ws of getTerminalConnections()) {
 			if (!event.userId || ws.data.sessionUserId === event.userId) affected.push(ws);

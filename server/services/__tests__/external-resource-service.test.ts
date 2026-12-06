@@ -26,7 +26,7 @@ import {
 } from "../external-resource-service";
 import { integrationAuthorityService } from "../integration-authority-service";
 import { integrationResourceBindingService } from "../integration-resource-binding-service";
-import type { ExternalOAuthContext } from "../oauth-resource-access";
+import { type ExternalOAuthContext, requireExternalOperation } from "../oauth-resource-access";
 import { captureWorkerRejection, captureWorkerRejectionThrower } from "./narrator-worker-fixture";
 
 const ids = {
@@ -121,12 +121,14 @@ beforeAll(async () => {
 	await db.insert(projects).values([
 		{
 			id: ids.allowedProjectA,
+			visibility: "public",
 			name: "External list A",
 			createdAt: now,
 			updatedAt: now,
 		},
 		{
 			id: ids.allowedProjectB,
+			visibility: "public",
 			name: "External list B",
 			createdAt: now,
 			updatedAt: now,
@@ -236,6 +238,41 @@ afterAll(async () => {
 });
 
 describe("external integration resource lists", () => {
+	test("existing grants lose project visibility and operations when the user's ACL shrinks", async () => {
+		await db
+			.update(projects)
+			.set({ visibility: "private", ownerUserId: null })
+			.where(eq(projects.id, ids.allowedProjectA));
+		try {
+			// Filtering must happen before LIMIT: the remaining visible project still fills this page.
+			const page = await listExternalProjects(context, { limit: 1 });
+			expect(page.items.map((project) => project.id)).toEqual([ids.allowedProjectB]);
+			expect(page.nextCursor).toBeNull();
+			expect(
+				await captureWorkerRejection(
+					requireExternalOperation(context, {
+						operation: "project.read",
+						capability: "project.read",
+						projectId: ids.allowedProjectA,
+						resource: { type: "project", id: ids.allowedProjectA },
+					}),
+				),
+			).toMatchObject({ statusCode: 404 });
+			await db.update(users).set({ role: "admin" }).where(eq(users.id, ids.user));
+			const admin = await listExternalProjects(context, { limit: 1 });
+			expect(admin.items.map((project) => project.id)).toEqual([ids.allowedProjectA]);
+			await db.update(users).set({ role: "user" }).where(eq(users.id, ids.user));
+			const demoted = await listExternalProjects(context, { limit: 1 });
+			expect(demoted.items.map((project) => project.id)).toEqual([ids.allowedProjectB]);
+		} finally {
+			await db.update(users).set({ role: "user" }).where(eq(users.id, ids.user));
+			await db
+				.update(projects)
+				.set({ visibility: "public", ownerUserId: null })
+				.where(eq(projects.id, ids.allowedProjectA));
+		}
+	});
+
 	test("paginates only projects in the live grant allow-list", async () => {
 		const first = await listExternalProjects(context, { limit: 1 });
 		expect(first.items.map((project) => project.id)).toEqual([ids.allowedProjectA]);

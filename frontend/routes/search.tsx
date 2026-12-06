@@ -241,6 +241,7 @@ function SearchPage() {
 				project: next.projectId,
 				range: next.range,
 				mine: next.mine ? "1" : undefined,
+				page: undefined,
 			}),
 			replace: true,
 		});

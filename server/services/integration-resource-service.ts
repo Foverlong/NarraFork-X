@@ -1,7 +1,19 @@
-import { and, asc, desc, eq, gt, inArray, lt, or, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, lt, or, type SQL, sql } from "drizzle-orm";
 import { db as defaultDb } from "../db";
 import { projects, type remoteDevices } from "../db/schema";
 import { ValidationError } from "../lib/errors";
+import { projectReadableWhere } from "./project-acl";
+
+/** User consent cannot exceed the granting user's current project ACL. */
+export function oauthUserProjectReadableWhere(userId: string) {
+	return and(
+		sql`exists (select 1 from users where users.id = ${userId})`,
+		or(
+			sql`exists (select 1 from users where users.id = ${userId} and users.role = 'admin')`,
+			projectReadableWhere({ userId, isAdmin: false }),
+		),
+	);
+}
 
 export interface IntegrationProjectSummary {
 	id: string;
@@ -39,6 +51,8 @@ export interface ListIntegrationProjectsInput {
 	order: "name_asc" | "updated_desc";
 	after?: IntegrationProjectCursor;
 	allowedProjectIds?: readonly string[];
+	/** OAuth consent is additionally bounded by this user's current project ACL. */
+	userId?: string;
 	projectId?: string;
 	statuses?: readonly ("active" | "archived")[];
 }
@@ -110,6 +124,10 @@ export async function listIntegrationProjects(
 	const limit = normalizeLimit(input.limit);
 	if (input.allowedProjectIds?.length === 0) return [];
 	const predicates: SQL[] = [];
+	if (input.userId !== undefined) {
+		const readable = oauthUserProjectReadableWhere(input.userId);
+		if (readable) predicates.push(readable);
+	}
 	if (input.allowedProjectIds) {
 		predicates.push(inArray(projects.id, [...new Set(input.allowedProjectIds)]));
 	}

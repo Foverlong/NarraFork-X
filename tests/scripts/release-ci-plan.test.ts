@@ -1030,3 +1030,16 @@ describe("original build provenance plan contract", () => {
 			).toThrow();
 	});
 });
+
+test("partial Windows canonical publication fails before any remote read or write", async () => {
+	const state = fixture();
+	await expect(
+		createCiReleasePlan({ ...options(state), platformScope: "windows", publish: true }),
+	).rejects.toThrow(/all platforms/);
+	expect(state.calls).toHaveLength(0);
+	const plan = await createCiReleasePlan({ ...options(fixture()), platformScope: "windows" });
+	await expect(revalidateCiReleasePlan(plan, { ...options(state), publish: true })).rejects.toThrow(
+		/all platforms/,
+	);
+	expect(state.calls).toHaveLength(0);
+});

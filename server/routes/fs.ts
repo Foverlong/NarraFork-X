@@ -7,6 +7,7 @@ import {
 	mkdirSync,
 	opendirSync,
 	readFileSync,
+	realpathSync,
 	statSync,
 } from "node:fs";
 import { copyFile, lstat, open, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
@@ -206,26 +207,44 @@ fsRoutes.get("/shortcuts", (c) => {
  * Create a new directory. Body: { parent: string, name: string }
  */
 fsRoutes.post("/mkdir", async (c) => {
-	const body = await c.req.json<{ parent?: string; name?: string }>();
-	const { parent, name } = body;
+	const body = (await readJsonBody(c.req)) as { parent?: unknown; name?: unknown } | null;
+	const parent = typeof body?.parent === "string" ? body.parent : "";
+	const name = typeof body?.name === "string" ? body.name : "";
 
 	if (!parent || !name) {
 		throw new ValidationError("parent and name are required");
 	}
 
-	// Validate folder name: no path separators or special chars
+	// Validate folder name: no path separators, traversal names, or special chars
 	const invalidChars = /[/\\<>:"|?*]/;
 	const hasControlChars = [...name].some((ch) => ch.charCodeAt(0) < 32);
-	if (invalidChars.test(name) || hasControlChars) {
+	if (invalidChars.test(name) || hasControlChars || name === "." || name === "..") {
 		throw new ValidationError("Invalid folder name");
 	}
 
 	const absParent = resolve(parent);
+	assertReadableThroughFileApi(absParent);
+	const newPath = join(absParent, name);
+	assertReadableThroughFileApi(newPath);
+	if (newPath.split(/[\\/]/).some((segment) => segment.toLowerCase() === ".git")) {
+		throw new ForbiddenPathError();
+	}
+
 	if (!existsSync(absParent) || !statSync(absParent).isDirectory()) {
 		throw new ValidationError(`Parent directory does not exist: ${absParent}`);
 	}
 
-	const newPath = join(absParent, name);
+	const realParent = realpathSync(absParent);
+	assertReadableThroughFileApi(realParent);
+	assertReadableThroughFileApi(join(realParent, name));
+	if (
+		join(realParent, name)
+			.split(/[\\/]/)
+			.some((segment) => segment.toLowerCase() === ".git")
+	) {
+		throw new ForbiddenPathError();
+	}
+
 	if (existsSync(newPath)) {
 		throw new ValidationError(`Already exists: ${basename(newPath)}`);
 	}
@@ -633,17 +652,20 @@ fsRoutes.post("/delete", async (c) => {
  * click activated and can take the foreground (see lib/reveal-protocol.ts).
  */
 fsRoutes.post("/reveal", async (c) => {
-	const body = await c.req.json<{ path?: string }>();
-	const { path: rawPath } = body;
+	const body = (await readJsonBody(c.req)) as { path?: unknown } | null;
+	const rawPath = typeof body?.path === "string" ? body.path : "";
 
 	if (!rawPath) {
 		throw new ValidationError("path is required");
 	}
 
 	const absPath = resolve(rawPath);
+	assertReadableThroughFileApi(absPath);
 	if (!existsSync(absPath)) {
 		throw new ValidationError(`File or directory does not exist: ${absPath}`);
 	}
+	const realTarget = realpathSync(absPath);
+	assertReadableThroughFileApi(realTarget);
 	const stats = statSync(absPath);
 	const selectFile = stats.isFile();
 	if (!selectFile && !stats.isDirectory()) {

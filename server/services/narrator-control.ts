@@ -10,11 +10,12 @@
  * Human requests over HTTP never come through here; they keep the plain write ACL.
  */
 import { eq } from "drizzle-orm";
-import { db } from "../db";
-import { users } from "../db/schema";
+import { activeDatabaseBackend, db } from "../db";
+import { narrators, users } from "../db/schema";
 import { readQuery } from "../db/worker-read";
 import { ForbiddenError } from "../lib/errors";
-import { controllerOf } from "../lib/runtime-source";
+import { eventBus } from "../lib/event-bus";
+import { controllerOf, type RuntimeSourceRow } from "../lib/runtime-source";
 import type { ControllerAction } from "../lib/validators/runtime-registration";
 import { getRunHold } from "./agent-runtime/ownership";
 import {
@@ -39,6 +40,55 @@ export interface AgentControlRequest {
 
 /** The caller may not control this target. Message is model-facing. */
 export class AgentControlDeniedError extends ForbiddenError {}
+
+/**
+ * Arm before asynchronous authorization, then assert immediately before cancellation.
+ * Registration writers publish invalidation synchronously after commit on both backends;
+ * SQLite additionally verifies the indexed grant at dispatch (including raw row changes).
+ * This fence supplements, never replaces, the capability and human ACL authorization.
+ */
+export function observeAgentControl(
+	request: Pick<AgentControlRequest, "callerNarratorId" | "targetNarratorId" | "action">,
+) {
+	let changed = false;
+	const invalidate = (event: { narratorId: string }) => {
+		if (event.narratorId === request.targetNarratorId) changed = true;
+	};
+	eventBus.on("narrator:execution_principal_changed", invalidate);
+	eventBus.on("narrator:deleted", invalidate);
+	return {
+		assertStillCurrent(observed: RuntimeSourceRow): void {
+			if (changed)
+				throw new AgentControlDeniedError(
+					"Agent control authorization changed before cancellation.",
+				);
+			const current =
+				activeDatabaseBackend === "sqlite"
+					? db
+							.select({ runtimeRegistrationJson: narrators.runtimeRegistrationJson })
+							.from(narrators)
+							.where(eq(narrators.id, request.targetNarratorId))
+							.get()
+					: observed;
+			const grant = current && controllerOf(current);
+			if (grant?.narratorId !== request.callerNarratorId || !grant.actions.includes(request.action))
+				throw new AgentControlDeniedError(
+					`Agent ${request.targetNarratorId} is not a direct child subagent of this narrator.`,
+				);
+			if (
+				(request.action === "stop" || request.action === "archive") &&
+				getRunHold(request.targetNarratorId)
+			)
+				throw new AgentControlDeniedError(
+					`Agent ${request.targetNarratorId} is taken over by the user; it cannot be interrupted now.`,
+				);
+		},
+		dispose(): void {
+			eventBus.off("narrator:execution_principal_changed", invalidate);
+			eventBus.off("narrator:deleted", invalidate);
+		},
+	};
+}
 
 /**
  * Throws {@link AgentControlDeniedError} unless the caller holds `action` on the target:

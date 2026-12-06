@@ -32,9 +32,26 @@ mock.module("../../services/device-connection-service", () => ({
 	getDeviceConnections: () => new Set(),
 	handleDeviceWS: {},
 }));
+type NarratorSocket = {
+	readyState: number;
+	data: {
+		channel: "narrator";
+		userId: string;
+		userRole: string;
+		sessionId: string;
+		sessionUserId: string;
+		sessionExp: number;
+		subscribedNarrators: Set<string>;
+	};
+};
+const narratorSockets = new Set<NarratorSocket>();
+const pauseNarrators = mock((_socket: NarratorSocket, _invalidate?: boolean) => {});
+const checkNarrators = mock(async (_socket: NarratorSocket, _current: () => boolean) => {});
 mock.module("../narrator-ws", () => ({
-	getNarratorConnections: () => new Set(),
+	getNarratorConnections: () => narratorSockets,
 	handleNarratorWS: { close() {} },
+	pauseNarratorSubscriptions: pauseNarrators,
+	revalidateNarratorSubscriptions: checkNarrators,
 }));
 mock.module("../external-narrator-ws", () => ({
 	handleExternalNarratorWS: {},
@@ -93,6 +110,10 @@ function socket() {
 }
 
 beforeEach(() => {
+	narratorSockets.clear();
+	pauseNarrators.mockClear();
+	checkNarrators.mockReset();
+	checkNarrators.mockResolvedValue(undefined);
 	read.mockReset();
 	read.mockResolvedValue(live);
 	access.mockReset();
@@ -106,6 +127,35 @@ afterEach(async () => {
 	await revalidateSessionSockets([]);
 });
 afterAll(() => mock.restore());
+
+test("session changes pause narrator output before lookup and recheck with the trusted identity", async () => {
+	const pending = gate<SessionPayload | null>();
+	read.mockImplementationOnce(async () => pending.promise);
+	const ws: NarratorSocket = {
+		readyState: 1,
+		data: {
+			channel: "narrator",
+			userId: "stale-user",
+			userRole: "admin",
+			sessionId: "session",
+			sessionUserId: "user",
+			sessionExp: 1,
+			subscribedNarrators: new Set(["private"]),
+		},
+	};
+	narratorSockets.add(ws);
+	checkNarrators.mockImplementationOnce(async (socket, current) => {
+		expect(current()).toBe(true);
+		expect(socket.data.userRole).toBe("user");
+		expect(socket.data.userId).toBe("user");
+	});
+	eventBus.emit({ type: "auth:changed", userId: "user" });
+	expect(pauseNarrators).toHaveBeenCalledWith(ws, true);
+	expect(checkNarrators).not.toHaveBeenCalled();
+	pending.resolve(live);
+	await revalidateSessionSockets([]);
+	expect(checkNarrators).toHaveBeenCalledTimes(1);
+});
 
 test("the common session apply refreshes terminal roles and awaits subscription authorization", async () => {
 	const entered = gate<void>();

@@ -42,6 +42,21 @@ function github(initial: ReturnType<typeof draft> | null, tagCommit: string | nu
 	const run: GhRunner = (args) => {
 		const [command, route] = args;
 		if (command === "api" && !args.includes("--method")) {
+			if (route === `${api}environments/release`)
+				return JSON.stringify({
+					name: "release",
+					protection_rules: [
+						{ type: "required_reviewers", reviewers: [{ type: "User", reviewer: { id: 1 } }] },
+					],
+					deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
+				});
+			if (route.startsWith(`${api}environments/release/deployment-branch-policies`))
+				return JSON.stringify({
+					branch_policies: [{ name: "main", type: "branch" }],
+					total_count: 1,
+				});
+			if (route === `${api}git/trees/${commit}`)
+				return JSON.stringify({ truncated: false, tree: [] });
 			if (route === `${api}releases/tags/v${plan.version}`)
 				return JSON.stringify({
 					...draft(),
@@ -266,4 +281,29 @@ test("rejects tag collisions, unexpected or duplicate names, missing digests, al
 	gh.state.canonicalDraft = true;
 	await expect(publishRebuild(plan, assets, gh.run)).rejects.toThrow("canonical release");
 	expect(gh.writes).toHaveLength(0);
+});
+
+test("unprotected release environment refuses a Windows publish before any write", async () => {
+	const fixture = github(null, null);
+	const run: GhRunner = (args, options) =>
+		args[1] === `repos/${repository}/environments/release`
+			? JSON.stringify({
+					name: "release",
+					protection_rules: [],
+					deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
+				})
+			: fixture.run(args, options);
+	await expect(publishRebuild(plan, assets, run)).rejects.toThrow(/required reviewers/);
+	expect(fixture.writes).toHaveLength(0);
+});
+
+test("unavailable target component evidence refuses a Windows publish before any write", async () => {
+	const fixture = github(null, null);
+	const run: GhRunner = (args, options) => {
+		if (args[1] === `repos/${repository}/git/trees/${commit}`)
+			throw new Error("component source unavailable");
+		return fixture.run(args, options);
+	};
+	await expect(publishRebuild(plan, assets, run)).rejects.toThrow(/component source unavailable/);
+	expect(fixture.writes).toHaveLength(0);
 });

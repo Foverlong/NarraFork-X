@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -118,4 +119,37 @@ func TestDisableShellDoesNotBlockGit(t *testing.T) {
 		t.Fatal("GitStatus incorrectly blocked by disable-shell")
 	}
 	// Any other error (not a git repo, git not found) is acceptable here.
+}
+
+func TestDisableShellLegacyGitRejectsConfiguredFilters(t *testing.T) {
+	for _, operation := range []string{"status", "diff"} {
+		t.Run(operation, func(t *testing.T) {
+			root, h := newGitFixture(t)
+			gitTestRun(t, root, "config", "filter.payload.clean", "do-not-execute-this-helper")
+			var err error
+			if operation == "status" {
+				_, err = h.GitStatus(map[string]any{"cwd": root})
+			} else {
+				_, err = h.GitDiff(map[string]any{"cwd": root})
+			}
+			if err == nil || !strings.Contains(err.Error(), "configured filters") {
+				t.Fatalf("legacy %s bypassed helper policy: %v", operation, err)
+			}
+		})
+	}
+}
+
+func TestDisableShellLegacyGitStillReadsSafeRepositories(t *testing.T) {
+	root, h := newGitFixture(t)
+	if _, err := h.GitStatus(map[string]any{"cwd": root}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.GitDiff(map[string]any{"cwd": root}); err != nil {
+		t.Fatal(err)
+	}
+	for _, flag := range []string{"--ext-diff", "--textconv"} {
+		if _, err := h.GitDiff(map[string]any{"cwd": root, "args": []any{flag}}); err == nil {
+			t.Fatalf("accepted %s", flag)
+		}
+	}
 }

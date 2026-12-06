@@ -11,7 +11,7 @@ import type { ResourceRef } from "@shared/integrations/resources";
 import { and, eq, isNull } from "drizzle-orm";
 import type { Context } from "hono";
 import { db } from "../db";
-import { narrators, oauthClients, oauthGrants, remoteDevices } from "../db/schema";
+import { narrators, oauthClients, oauthGrants, projects, remoteDevices } from "../db/schema";
 import { readQuery } from "../db/worker-read";
 import { AppError, NotFoundError } from "../lib/errors";
 import type { AuthorizationConstraints } from "../lib/integrations/kernel";
@@ -24,6 +24,7 @@ import { getAuthPrincipal, type OAuthAuthPrincipal } from "../middleware/auth";
 import { integrationAuthorityService } from "./integration-authority-service";
 import { integrationAuthorizationService } from "./integration-authorization-service";
 import { integrationResourceBindingService } from "./integration-resource-binding-service";
+import { oauthUserProjectReadableWhere } from "./integration-resource-service";
 
 /** Frozen consent contract: grants may authorize at most this many projects. */
 export const EXTERNAL_OAUTH_MAX_PROJECTS = 100;
@@ -274,7 +275,18 @@ export async function requireExternalOperation(
 ): Promise<void> {
 	assertExternalScope(ctx, input.capability);
 	const projectId = input.projectId;
-	if (projectId) assertExternalCapabilityProjectAllowed(ctx, input.capability, projectId);
+	if (projectId) {
+		assertExternalCapabilityProjectAllowed(ctx, input.capability, projectId);
+		const [project] = await readQuery(
+			db
+				.select({ id: projects.id })
+				.from(projects)
+				.where(and(eq(projects.id, projectId), oauthUserProjectReadableWhere(ctx.userId)))
+				.limit(1),
+			{ executionPolicy: "worker-required", maxRows: 1 },
+		);
+		if (!project) throw new NotFoundError("Project", projectId);
+	}
 	const scope = projectId
 		? ({ type: "project", id: projectId } as const)
 		: ({ type: "integration", id: ctx.grantId } as const);

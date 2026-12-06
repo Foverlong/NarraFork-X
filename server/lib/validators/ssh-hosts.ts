@@ -82,6 +82,10 @@ export const sshHostTestSchema = z
 	})
 	.strict();
 
+export const sshKnownHostTrustSchema = sshHostTestSchema.extend({
+	expectedFingerprint: z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/),
+});
+
 /**
  * Project → hosts map, replaced wholesale.
  *

@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { parseHTML } from "linkedom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { authApi, CURRENT_USER_TIMEOUT_MS } from "../lib/api/auth";
-import { getAuthSnapshot, getToken, setToken } from "../lib/api/client";
+import { confirmAuthUser, getAuthSnapshot, getToken, setToken } from "../lib/api/client";
 import { readCurrentUserCache, writeCurrentUserCache } from "../lib/current-user-cache";
 import { useAuthenticatedSession } from "./useAuthenticatedSession";
+import { prepareSessionCache, seedCurrentUser } from "./useCurrentUser";
 
 const user = { id: "u1", username: "alice", role: "user" };
 let originals: Map<string, PropertyDescriptor | undefined>;
@@ -180,6 +181,85 @@ test("without preferences, A to B to A cancels both old me requests and ignores 
 	await flush();
 	expect(getAuthSnapshot()).toEqual({ generation: currentA, hasToken: true, userId: user.id });
 	expect(client.getQueryData(["auth", "me"])).toEqual(user);
+});
+
+test("cross-tab credential changes retire every private query and fence late responses", async () => {
+	await render();
+	answer(Response.json(user));
+	await flush();
+	client.setQueryData(["knowledge", "entry", "secret"], { content: "private A" });
+	client.setQueryData(["projects"], ["private project A"]);
+	let resolveOld: (value: string) => void = () => {};
+	let oldSignal: AbortSignal | undefined;
+	let privateCalls = 0;
+	const observer = new QueryObserver(client, {
+		queryKey: ["private-active"],
+		initialData: "private A initial",
+		placeholderData: (previous) => previous,
+		queryFn: ({ signal }) => {
+			privateCalls++;
+			if (privateCalls > 1) return Promise.resolve("private B");
+			oldSignal = signal;
+			return new Promise<string>((resolve) => {
+				resolveOld = resolve;
+			});
+		},
+	});
+	const stop = observer.subscribe(() => {});
+	try {
+		await act(async () => {
+			localStorage.setItem("narrafork_token", "cross-tab-B");
+			const event = new window.Event("storage");
+			Object.assign(event, {
+				key: "narrafork_token",
+				oldValue: "test-session",
+				newValue: "cross-tab-B",
+				storageArea: localStorage,
+			});
+			window.dispatchEvent(event);
+		});
+		expect(client.getQueryData(["knowledge", "entry", "secret"])).toBeUndefined();
+		expect(client.getQueryData(["projects"])).toBeUndefined();
+		expect(oldSignal?.aborted).toBe(true);
+		resolveOld("late private A");
+		answer(Response.json({ ...user, id: "u2", username: "bob" }));
+		await flush();
+		expect(observer.getCurrentResult().data).toBe("private B");
+		expect(client.getQueryData(["private-active"])).toBe("private B");
+	} finally {
+		stop();
+	}
+});
+
+test("mounted identity observers retain the new login seed when the old me request arrives late", async () => {
+	ignoreAbort = true;
+	await render();
+	const answerOldMe = answer;
+	const nextUser = { ...user, id: "u2", username: "bob" };
+	await act(async () => {
+		const generation = setToken("seeded-session");
+		seedCurrentUser(client, generation, nextUser);
+		confirmAuthUser(generation, nextUser.id);
+	});
+	answerOldMe(Response.json(user));
+	await flush();
+	expect(client.getQueryData(["auth", "me"])).toEqual(nextUser);
+	expect(state.data).toEqual(nextUser);
+	expect(getAuthSnapshot().userId).toBe(nextUser.id);
+});
+
+test("login before the identity observer mounts clears old data without losing the new me seed", async () => {
+	prepareSessionCache(client);
+	client.setQueryData(["knowledge", "entry", "secret"], { content: "private A" });
+	const generation = setToken("new-session");
+	const nextUser = { ...user, id: "u2", username: "bob" };
+	seedCurrentUser(client, generation, nextUser);
+	confirmAuthUser(generation, nextUser.id);
+	await render();
+	expect(client.getQueryData(["knowledge", "entry", "secret"])).toBeUndefined();
+	expect(client.getQueryData(["auth", "me"])).toEqual(nextUser);
+	expect(state.data).toEqual(nextUser);
+	expect(calls).toBe(0);
 });
 
 test("an uncancelled me request from a previous lifetime cannot bind the reused credential", async () => {

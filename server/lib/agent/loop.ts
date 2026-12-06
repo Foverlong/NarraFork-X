@@ -52,6 +52,8 @@ import {
 } from "../prompt-i18n";
 import { streamQuotaIdentityForRequest } from "../provider-key-subjects";
 import { resolveProviderQuotaWait } from "../provider-quota-wait";
+import { getSharedRedactionEngine } from "../redaction/redact";
+import { wrapRedactedStream } from "../redaction/stream-restorer";
 import { createRequestRecording } from "../request-recorder";
 import {
 	consumeSearchExecutionTurn,
@@ -5484,7 +5486,24 @@ async function* agentLoopInMetadataSnapshot(
 						...(hostHistory && turnImages?.length ? { images: turnImages } : {}),
 						...(requestMedia?.length ? { media: requestMedia } : {}),
 					};
-					const stream = provider.chat(requestParams);
+					const redactionConfig = settings.redaction;
+					const redactionEngine = redactionConfig?.enabled ? getSharedRedactionEngine() : null;
+					let effectiveRequestParams = requestParams;
+					if (redactionEngine && redactionConfig) {
+						const { maskValueWithWorker } = await import("../redaction/worker-client");
+						const masked = await maskValueWithWorker(
+							redactionEngine,
+							{ content: requestParams.content, history: requestParams.history },
+							redactionConfig,
+							{ signal: attemptAbort.signal, protocol: true },
+						);
+						attemptAbort.signal.throwIfAborted();
+						effectiveRequestParams = { ...requestParams, ...masked.value };
+					}
+					const rawStream = provider.chat(effectiveRequestParams);
+					const stream = redactionEngine
+						? wrapRedactedStream(rawStream, redactionEngine)
+						: rawStream;
 
 					streamExecutionOpen = true;
 					for await (const streamItem of interleaveWakeups(stream, toolSettledWake)) {

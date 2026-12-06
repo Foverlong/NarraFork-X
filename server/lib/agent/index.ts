@@ -1,6 +1,7 @@
 import { type TrackApiRequestOptions, trackApiRequest } from "../api-request-tracker";
 import { logger } from "../logger";
 import { isProviderUnavailableError } from "../provider-availability-error";
+import { runRedactedGeneration } from "../redaction/generation";
 import { type ModelProtocol, parseModelId, settings } from "../settings";
 import { auxiliaryRetryDelayMs, getAuxiliaryMaxRetries } from "./error-handling";
 import { buildAdapterHistory } from "./history-build";
@@ -151,7 +152,13 @@ export async function buildHistory(
 export async function agentGenerate(text: string, model?: string): Promise<string> {
 	const requestedModel = model ?? settings.agent.defaultModel;
 	const resolved = resolveProviderAndModel(requestedModel);
-	return resolved.adapter.generate(text, resolved.model);
+	const result = await runRedactedGeneration(
+		{ text },
+		settings.redaction,
+		undefined,
+		async (input) => ({ text: await resolved.adapter.generate(input.text, resolved.model) }),
+	);
+	return result.text;
 }
 
 export async function agentGenerateWithMetaResolved(
@@ -166,20 +173,22 @@ export async function agentGenerateWithMetaResolved(
 			`${resolved.provider}:${resolved.model}`,
 			options,
 			(effectiveOptions) =>
-				resolved.adapter.generateWithMeta(
-					text,
-					resolved.model,
-					systemInstruction,
+				runRedactedGeneration(
+					{ text, systemInstruction },
+					settings.redaction,
 					effectiveOptions,
+					(input, wrappedOptions) =>
+						resolved.adapter.generateWithMeta(
+							input.text,
+							resolved.model,
+							input.systemInstruction,
+							wrappedOptions,
+						),
 				),
 		);
 	if (!tracking) return generate();
 	return trackApiRequest(
-		{
-			...tracking,
-			provider: resolved.provider,
-			model: resolved.model,
-		},
+		{ ...tracking, provider: resolved.provider, model: resolved.model },
 		generate,
 	);
 }
@@ -234,26 +243,32 @@ export async function agentGenerateWithHistoryWithMeta(
 	return withReasoningMandatoryFallback(
 		`${resolved.provider}:${resolved.model}`,
 		options,
-		async (effectiveOptions) => {
-			if (resolved.adapter.generateWithHistoryWithMeta) {
-				return resolved.adapter.generateWithHistoryWithMeta(
-					systemInstruction,
-					content,
-					resolved.model,
-					locale,
-					effectiveOptions,
-				);
-			}
-			return {
-				text: await resolved.adapter.generateWithHistory(
-					systemInstruction,
-					content,
-					resolved.model,
-					locale,
-					effectiveOptions,
-				),
-			};
-		},
+		(effectiveOptions) =>
+			runRedactedGeneration(
+				{ text: content, systemInstruction },
+				settings.redaction,
+				effectiveOptions,
+				async (input, wrappedOptions) => {
+					if (resolved.adapter.generateWithHistoryWithMeta) {
+						return resolved.adapter.generateWithHistoryWithMeta(
+							input.systemInstruction ?? "",
+							input.text,
+							resolved.model,
+							locale,
+							wrappedOptions,
+						);
+					}
+					return {
+						text: await resolved.adapter.generateWithHistory(
+							input.systemInstruction ?? "",
+							input.text,
+							resolved.model,
+							locale,
+							wrappedOptions,
+						),
+					};
+				},
+			),
 	);
 }
 

@@ -156,6 +156,7 @@ async function ensureClient(): Promise<void> {
 		.values([
 			{
 				id: PROJECT_ALPHA,
+				visibility: "public",
 				name: "OAuth Routes Alpha",
 				status: "active",
 				createdAt: now,
@@ -163,6 +164,7 @@ async function ensureClient(): Promise<void> {
 			},
 			{
 				id: PROJECT_BETA,
+				visibility: "public",
 				name: "OAuth Routes Beta",
 				status: "active",
 				createdAt: now,
@@ -170,6 +172,7 @@ async function ensureClient(): Promise<void> {
 			},
 			{
 				id: PROJECT_ARCHIVED,
+				visibility: "public",
 				name: "OAuth Routes Archived",
 				status: "archived",
 				createdAt: now,
@@ -265,6 +268,59 @@ afterAll(async () => {
 });
 
 describe("oauth routes", () => {
+	test("consent hides inaccessible projects and refuses forged project ids without issuing a code", async () => {
+		await ensureClient();
+		await createOAuthGrant({
+			userId: await ensureUser(),
+			oauthClientId: clientDbId,
+			scopes: ["device.provision"],
+			projectIds: [PROJECT_BETA],
+		});
+		await db
+			.update(projects)
+			.set({ visibility: "private", ownerUserId: null })
+			.where(eq(projects.id, PROJECT_BETA));
+		const headers = { "Content-Type": "application/json", Authorization: await sessionHeader() };
+		const params = {
+			response_type: "code",
+			client_id: CLIENT_ID,
+			redirect_uri: REDIRECT_URI,
+			scope: "device.provision",
+			code_challenge: pkceChallenge("acl-consent"),
+			code_challenge_method: "S256",
+		};
+		try {
+			const response = await app.request(`/api/oauth/authorize?${new URLSearchParams(params)}`, {
+				headers,
+			});
+			expect(response.status).toBe(200);
+			const info = (await response.json()) as {
+				projects: { id: string }[];
+				selectedProjectIds: string[];
+			};
+			expect(info.projects.some((project) => project.id === PROJECT_ALPHA)).toBe(true);
+			expect(info.projects.some((project) => project.id === PROJECT_BETA)).toBe(false);
+			expect(info.selectedProjectIds).toEqual([]);
+			const approved = await app.request("/api/oauth/authorize", {
+				method: "POST",
+				headers,
+				body: JSON.stringify({ ...params, approve: true, project_ids: [PROJECT_BETA] }),
+			});
+			expect(approved.status).toBe(400);
+			expect(await approved.json()).toMatchObject({ error: "invalid_request" });
+			expect(
+				await db.query.oauthAuthorizationCodes.findFirst({
+					where: eq(oauthAuthorizationCodes.clientId, CLIENT_ID),
+				}),
+			).toBeUndefined();
+		} finally {
+			await db
+				.update(projects)
+				.set({ visibility: "public", ownerUserId: null })
+				.where(eq(projects.id, PROJECT_BETA));
+		}
+	});
+
 	test("serves RFC 8414 authorization server metadata anonymously", async () => {
 		const res = await app.request(
 			"http://narrafork.test/api/oauth/.well-known/oauth-authorization-server",

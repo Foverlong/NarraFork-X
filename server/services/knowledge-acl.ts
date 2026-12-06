@@ -1369,16 +1369,17 @@ async function getEntryAccessibleUsers(entryId: string): Promise<
 			results.push({ userId: u.id, username: u.username, role: u.role, reason: "admin" });
 			continue;
 		}
-		const isOwner =
-			(entry.ownerUserId && entry.ownerUserId === u.id) ||
-			(collection.ownerUserId && collection.ownerUserId === u.id);
-		if (isOwner) {
-			results.push({ userId: u.id, username: u.username, role: u.role, reason: "owner" });
-			continue;
-		}
 		const caps = capsFor(u.id, u.role as Role);
 		if (await canRead(caps, aclEntry, aclCol)) {
-			results.push({ userId: u.id, username: u.username, role: u.role, reason: "grant" });
+			const isOwner =
+				(entry.ownerUserId && entry.ownerUserId === u.id) ||
+				(collection.ownerUserId && collection.ownerUserId === u.id);
+			results.push({
+				userId: u.id,
+				username: u.username,
+				role: u.role,
+				reason: isOwner ? "owner" : "grant",
+			});
 		}
 	}
 	return results;

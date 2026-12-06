@@ -131,6 +131,7 @@ export function renderShellHtml(options: ShellOptions): string {
 	// and the sender check. Never "*": a wildcard target would broadcast a session
 	// token to whatever happens to occupy the frame.
 	const backendOrigin = ${JSON.stringify(options.baseOrigin)};
+	const shellNonce = ${JSON.stringify(options.handshakeNonce)};
 
 	frame.addEventListener("load", function () { status.hidden = true; });
 
@@ -148,6 +149,7 @@ export function renderShellHtml(options: ShellOptions): string {
 		// token means "the host has no stored copy", which must not end a session the user
 		// established in the panel. See the SPA-side comment in frontend/lib/host-bridge.ts.
 		if (data.type === "narrafork.bootstrap" || data.type === "narrafork.sign-out") {
+			if (data.shellNonce !== shellNonce || event.source === frame.contentWindow) return;
 			if (frame.contentWindow) frame.contentWindow.postMessage(data, backendOrigin);
 			return;
 		}
@@ -155,13 +157,13 @@ export function renderShellHtml(options: ShellOptions): string {
 		// SPA -> extension host. Only same-origin senders are relayed: this is the real
 		// trust boundary for the token, so the check is on the EVENT's origin, not on
 		// anything the message claims about itself.
-		if (event.origin === backendOrigin && data.type === "narrafork.token-changed") {
-			vscodeApi.postMessage({ type: "narrafork.token-changed", token: data.token });
+		if (event.source === frame.contentWindow && event.origin === backendOrigin && data.type === "narrafork.token-changed") {
+			vscodeApi.postMessage({ type: "narrafork.token-changed", token: data.token, shellNonce });
 		}
 	});
 
 	// Tell the host the relay is live, so a bootstrap is not sent into a void.
-	vscodeApi.postMessage({ type: "narrafork.shell-ready" });
+	vscodeApi.postMessage({ type: "narrafork.shell-ready", shellNonce });
 })();
 </script>
 </body>

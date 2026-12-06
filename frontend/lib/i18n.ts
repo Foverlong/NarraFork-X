@@ -385,12 +385,15 @@ export function ensureI18nNamespaces(ns: readonly Namespace[], lng?: string): Pr
 export async function changeAppLanguage(
 	lng: string,
 	extraNamespaces: readonly Namespace[] = [],
+	isCurrent: () => boolean = () => true,
 ): Promise<void> {
 	const normalizedLng = normalizeLanguage(lng);
 	const requiredNamespaces = uniqueNamespaces([...getCurrentRouteNamespaces(), ...extraNamespaces]);
 
 	await ensureI18nNamespaces(requiredNamespaces, normalizedLng);
+	if (!isCurrent()) return;
 	await i18n.changeLanguage(normalizedLng);
+	if (!isCurrent()) return;
 	setDocumentLanguage(normalizedLng);
 }
 

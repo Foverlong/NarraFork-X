@@ -87,6 +87,7 @@ import {
 	publicNarratorShareRoutes,
 } from "./routes/public-narrator-shares";
 import { quotaSnapshotRoutes } from "./routes/quota-snapshots";
+import { redactionRoutes } from "./routes/redaction";
 import { remoteAccessRoutes } from "./routes/remote-access";
 import { routineRoutes } from "./routes/routines";
 import { runtimeRoutes } from "./routes/runtime";
@@ -611,6 +612,7 @@ app.route("/api/dashboard", dashboardRoutes);
 
 // IM Gateway management routes (status, sessions, etc.)
 app.route("/api/gateway", gatewayRoutes);
+app.route("/api/redaction", redactionRoutes);
 
 app.onError((err, c) => {
 	const storageError = isDiskFullError(err)

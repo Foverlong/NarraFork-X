@@ -70,7 +70,7 @@ describe("an SSH terminal", () => {
 		try {
 			// The profile has to carry the fixture's port, so it is created after the server.
 			const host = createProfile(String(fixture.port));
-			await trustSshKnownHost(host.id);
+			await trustSshKnownHost(host.id, { expectedFingerprint: fixture.fingerprint });
 			let output = "";
 			const runtime = spawnSshSession({
 				hostId: host.id,
@@ -101,7 +101,7 @@ describe("an SSH terminal", () => {
 				authType: "keyboardInteractive",
 				password: "",
 			});
-			await trustSshKnownHost(host.id);
+			await trustSshKnownHost(host.id, { expectedFingerprint: fixture.fingerprint });
 			let output = "";
 			const runtime = spawnSshSession({
 				hostId: host.id,
@@ -162,7 +162,7 @@ describe("an SSH terminal", () => {
 		const fixture = await startSshServerFixture();
 		try {
 			const host = createProfile(String(fixture.port));
-			await trustSshKnownHost(host.id);
+			await trustSshKnownHost(host.id, { expectedFingerprint: fixture.fingerprint });
 			let output = "";
 			const runtime = spawnSshSession({
 				hostId: host.id,

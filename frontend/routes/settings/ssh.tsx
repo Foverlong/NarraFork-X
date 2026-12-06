@@ -129,15 +129,25 @@ function SettingsSshPage() {
 		onError: showError,
 	});
 	const knownHostMut = useMutation({
-		mutationFn: ({ id, action }: { id: string; action: "scan" | "trust" | "reset" }) =>
+		mutationFn: ({
+			id,
+			action,
+			expectedFingerprint,
+		}: {
+			id: string;
+			action: "scan" | "trust" | "reset";
+			expectedFingerprint?: string;
+		}) =>
 			action === "trust"
-				? api.trustSshKnownHost(id)
+				? api.trustSshKnownHost(id, expectedFingerprint ?? "")
 				: action === "reset"
 					? api.resetSshKnownHost(id)
 					: api.scanSshKnownHost(id),
 		onSuccess: (state, variables) => {
 			qc.setQueryData(["sshKnownHost", variables.id], state);
-			qc.invalidateQueries({ queryKey: ["sshKnownHost", variables.id] });
+			// A GET only returns persisted trust; keep the scanned fingerprint visible for confirmation.
+			if (variables.action !== "scan")
+				qc.invalidateQueries({ queryKey: ["sshKnownHost", variables.id] });
 		},
 		onError: showError,
 	});
@@ -202,7 +212,9 @@ function SettingsSshPage() {
 							knownHostBusy={knownHostMut.isPending && knownHostMut.variables?.id === host.id}
 							onTest={() => testMut.mutate(host.id)}
 							onEdit={() => setEditing(host)}
-							onKnownHostAction={(action) => knownHostMut.mutate({ id: host.id, action })}
+							onKnownHostAction={(action, expectedFingerprint) =>
+								knownHostMut.mutate({ id: host.id, action, expectedFingerprint })
+							}
 							onDelete={async () => {
 								const ok = await confirm({
 									title: t("sshDeleteConfirmTitle"),
@@ -334,7 +346,7 @@ function SshHostCard({
 	knownHostBusy: boolean;
 	onTest: () => void;
 	onEdit: () => void;
-	onKnownHostAction: (action: "scan" | "trust" | "reset") => void;
+	onKnownHostAction: (action: "scan" | "trust" | "reset", expectedFingerprint?: string) => void;
 	onDelete: () => void;
 }) {
 	const { t } = useTranslation("settings");
@@ -392,7 +404,10 @@ function SshHostCard({
 							size="xs"
 							variant="subtle"
 							loading={knownHostBusy}
-							onClick={() => onKnownHostAction("trust")}
+							disabled={
+								!state?.observedFingerprint || state.host !== host.host || state.port !== host.port
+							}
+							onClick={() => onKnownHostAction("trust", state?.observedFingerprint ?? undefined)}
 						>
 							{t("sshKnownHostTrust")}
 						</Button>

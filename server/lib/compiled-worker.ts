@@ -39,6 +39,7 @@ export const COMPILED_WORKER_ENTRIES = [
 	"lib/share-preview-worker.ts",
 	"lib/attachment-digest-worker.ts",
 	"lib/request-recorder-worker.ts",
+	"lib/redaction/worker-entry.ts",
 	"lib/startup-status/worker.ts",
 	"lib/agent/request-json-worker.ts",
 	"lib/agent/structural/worker-entry.ts",
@@ -57,6 +58,7 @@ export const COMPILED_WORKER_ENTRIES = [
 	"services/narrator-prefix-snapshots-worker.ts",
 	"services/revert-transaction-manifest-worker.ts",
 	"services/token-recalculation-worker.ts",
+	"services/data-import-worker.ts",
 ] as const;
 
 export type CompiledWorkerEntry = (typeof COMPILED_WORKER_ENTRIES)[number];

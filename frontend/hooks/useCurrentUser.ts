@@ -1,4 +1,4 @@
-import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
+import { notifyManager, type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useSyncExternalStore } from "react";
 import { api } from "../lib/api";
 import { type ApiError, getAuthSnapshot, subscribeAuth } from "../lib/api/client";
@@ -19,17 +19,50 @@ function getClientState(qc: QueryClient, generation: number) {
 	return state;
 }
 
+/** Register the old lifetime before login persists a replacement credential. */
+export function prepareSessionCache(qc: QueryClient): void {
+	getClientState(qc, getAuthSnapshot().generation);
+}
+
+function refreshSessionQueries(qc: QueryClient): void {
+	const { generation, hasToken } = getAuthSnapshot();
+	const state = getClientState(qc, generation);
+	if (state.generation === generation) return;
+	state.generation = generation;
+	notifyManager.batch(() => {
+		const queries = qc.getQueryCache().getAll();
+		const observers = queries.flatMap((query) => [...query.observers]);
+		for (const query of queries) {
+			// Cancel even transports that ignore AbortSignal, and erase the old query's
+			// data before reattaching observers (including keepPreviousData observers).
+			query.destroy();
+			query.setState({
+				data: undefined,
+				dataUpdatedAt: 0,
+				error: null,
+				errorUpdatedAt: 0,
+				status: "pending",
+				fetchStatus: "idle",
+			});
+		}
+		qc.getQueryCache().clear();
+		// Removing alone leaves mounted observers attached to retired queries. Rebind
+		// them to new queries so no old initialData/reset state can survive a switch.
+		for (const observer of observers) {
+			observer.setOptions({
+				...observer.options,
+				initialData: undefined,
+				placeholderData: undefined,
+				enabled: hasToken ? observer.options.enabled : false,
+			});
+		}
+	});
+}
+
 function observeCurrentUser(qc: QueryClient) {
 	const state = getClientState(qc, getAuthSnapshot().generation);
 	if (state.count++ === 0) {
-		const refresh = () => {
-			const { generation, hasToken } = getAuthSnapshot();
-			if (state.generation === generation) return;
-			state.generation = generation;
-			// Reset in place so mounted observers keep their query and cancel old work.
-			qc.getQueryCache().find(meFilter)?.reset();
-			if (hasToken) void qc.refetchQueries({ ...meFilter, type: "active" });
-		};
+		const refresh = () => refreshSessionQueries(qc);
 		state.stop = subscribeAuth(refresh);
 		refresh();
 	}
@@ -46,7 +79,8 @@ export function seedCurrentUser(
 	generation: number,
 	user: Awaited<ReturnType<typeof api.me>>,
 ): void {
-	getClientState(qc, generation).generation = generation;
+	if (getAuthSnapshot().generation !== generation) return;
+	refreshSessionQueries(qc);
 	void qc.cancelQueries(meFilter);
 	qc.setQueryData(meFilter.queryKey, user);
 }
@@ -54,6 +88,7 @@ export function seedCurrentUser(
 /** Read-only identity query: no login flows or language initialization dependencies. */
 export function useCurrentUser() {
 	const qc = useQueryClient();
+	prepareSessionCache(qc);
 	const auth = useSyncExternalStore(subscribeAuth, getAuthSnapshot, getAuthSnapshot);
 	const query = useQuery({
 		queryKey: meFilter.queryKey,

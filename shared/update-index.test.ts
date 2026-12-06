@@ -1,11 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import {
+	assertUpdateIndexPlatformCoverage,
 	MAX_UPDATE_INDEX_BYTES,
 	MAX_UPDATE_NOTES_BYTES,
 	mergeUpdateIndex,
 	parseUpdateIndex,
 	parseUpdateIndexRelease,
 	parseUpdateNotes,
+	selectPlatformUpdateRelease,
 	type UpdateIndexRelease,
 	type UpdateIndexV1,
 	updateJsonBytes,
@@ -197,4 +199,27 @@ describe("bounded public update index", () => {
 			),
 		).toThrow("byte limit");
 	});
+});
+
+test("platform selection handles historical partial releases without changing v1 channel semantics", () => {
+	const before = mergeUpdateIndex(null, record("0.9.19"), repository, now);
+	const windows = record("0.9.20");
+	windows.files[0].platform = "win-x64";
+	windows.files[0].name = "narrafork-0.9.20-windows-x64.exe";
+	windows.files[0].metadata.name = `${windows.files[0].name}.metadata.json`;
+	const after = mergeUpdateIndex(before, windows, repository, now);
+	expect(after.channels.stable).toBe("0.9.20");
+	expect(parseUpdateIndex(after, repository)).toEqual(after);
+	expect(selectPlatformUpdateRelease(after, "stable", "linux-x64")?.version).toBe("0.9.19");
+	expect(selectPlatformUpdateRelease(after, "stable", "win-x64")?.version).toBe("0.9.20");
+	expect(() => assertUpdateIndexPlatformCoverage(before, after)).toThrow(/cannot drop platforms/);
+	const full = record("0.9.20");
+	full.files.push(windows.files[0]);
+	expect(() =>
+		assertUpdateIndexPlatformCoverage(before, mergeUpdateIndex(before, full, repository, now)),
+	).not.toThrow();
+	const beta = record("0.9.21", true);
+	const newest = mergeUpdateIndex(after, beta, repository, now);
+	expect(selectPlatformUpdateRelease(newest, "stable", "linux-x64")?.version).toBe("0.9.19");
+	expect(selectPlatformUpdateRelease(newest, "beta", "linux-x64")?.version).toBe("0.9.21");
 });

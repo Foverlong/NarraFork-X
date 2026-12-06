@@ -795,6 +795,7 @@ export async function listExternalProjects(
 		order: "name_asc",
 		after: cursor ? { primary: cursor.primary, id: cursor.id } : undefined,
 		allowedProjectIds: [...projectIds],
+		userId: ctx.userId,
 	});
 	const hasMore = rows.length > limit;
 	const pageRows = hasMore ? rows.slice(0, limit) : rows;

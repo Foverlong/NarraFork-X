@@ -69,3 +69,18 @@ test("invalid directories are rejected before launching a file manager", async (
 	expect(response.status).toBe(400);
 	expect(spawn).not.toHaveBeenCalled();
 });
+
+test("secret paths are refused by /fs/reveal and /fs/mkdir before probing existence", async () => {
+	const { homedir } = await import("node:os");
+	const secretTarget = resolve(homedir(), ".ssh", "missing-id-for-oracle-test");
+	const revealRes = await reveal(secretTarget);
+	expect(revealRes.status).toBe(403);
+	expect(spawn).not.toHaveBeenCalled();
+
+	const mkdirRes = await app.request("http://localhost/fs/mkdir", {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({ parent: resolve(homedir(), ".ssh"), name: "evil-dir" }),
+	});
+	expect(mkdirRes.status).toBe(403);
+});

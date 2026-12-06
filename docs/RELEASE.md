@@ -138,10 +138,10 @@ gh workflow run release.yml --ref main -f tag=v0.9.0 -F publish=false
 gh workflow run release.yml --ref main -f tag=v0.9.0 -F publish=true -f source_run_id=123456789
 ```
 
-需要仅发布 Windows 时，显式传 `-f platform_scope=windows`，固定构建并原生验证 `windows-x64`、`windows-x64-baseline` 和 `windows-arm64`。默认 `all` 仍保持八平台契约，历史计划未声明范围也按八平台处理。范围封存在 plan/bundle 中，校验和与更新索引只列该范围的程序；独立远程前端若由源码声明仍随包提供。使用 `source_run_id` 恢复 Windows bundle 时必须再次选 `platform_scope=windows`，不能重解释已有全平台 bundle；Windows 范围暂不支持 `build_run_id` 单独原始构建恢复。原生验证、完整源代码 CI 和 release 环境审批均保留。公开 Windows Release 后不能给同版本追加其他平台，应另发新版本。
+`platform_scope=windows` 仅用于三个 Windows 目标的构建与只读验收，不能以 `publish=true` 推进 canonical 发布：v1 更新索引的通道指向全局最高版本，部分平台发布会让旧版 Linux/macOS 客户端失去更新目标。正式版本仍要求完整八平台。Windows 同版本修订使用独立的 `windows-rebuild.yml` 工作流及 `windows-rebuild-<version>-<commit>` 标签，不更新 canonical 索引；发布前同样校验 release 环境 required reviewers、main 分支规则及已公开的 executor pin/源码指纹。
 
 ```bash
-gh workflow run release.yml --ref main -f tag=v0.9.20 -f platform_scope=windows -F publish=true
+gh workflow run release.yml --ref main -f tag=v0.9.20 -f platform_scope=windows -F publish=false
 ```
 
 版本规则不变：`x.y.0` 为 stable，其余为 beta/prerelease；新 stable 不得把 latest 回退到更旧版本。发布作业跨版本串行，不主动取消运行中的发布；这不承诺 FIFO 队列。

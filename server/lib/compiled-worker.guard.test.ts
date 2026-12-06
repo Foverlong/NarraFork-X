@@ -8,9 +8,9 @@ import { COMPILED_WORKER_ENTRIES, compiledWorkerBuildEntrypoints } from "./compi
 const root = join(import.meta.dir, "../..");
 
 function serverSources(): string[] {
-	return [
-		...new Bun.Glob("**/*.{ts,tsx,js,mjs,cjs}").scanSync({ cwd: join(root, "server") }),
-	].filter((path) => !path.includes(".test.") && !path.includes("__tests__/"));
+	return [...new Bun.Glob("**/*.{ts,tsx,js,mjs,cjs}").scanSync({ cwd: join(root, "server") })]
+		.map((path) => path.replaceAll("\\", "/"))
+		.filter((path) => !path.includes(".test.") && !path.includes("__tests__/"));
 }
 
 test("production compile spreads the worker registry instead of listing worker paths", () => {
@@ -159,6 +159,7 @@ const entryOwners: Record<(typeof COMPILED_WORKER_ENTRIES)[number], readonly str
 	"lib/share-preview-worker.ts": ["lib/share-preview-html.ts"],
 	"lib/attachment-digest-worker.ts": ["lib/attachment-digest.ts"],
 	"lib/request-recorder-worker.ts": ["lib/request-recorder.ts"],
+	"lib/redaction/worker-entry.ts": ["lib/redaction/worker-client.ts"],
 	"lib/startup-status/worker.ts": ["lib/startup-status/index.ts"],
 	"lib/agent/request-json-worker.ts": ["lib/agent/request-json.ts"],
 	"lib/agent/structural/worker-entry.ts": ["lib/agent/structural/worker-client.ts"],
@@ -179,6 +180,7 @@ const entryOwners: Record<(typeof COMPILED_WORKER_ENTRIES)[number], readonly str
 	"services/narrator-prefix-snapshots-worker.ts": ["services/narrator-prefix-snapshots.ts"],
 	"services/revert-transaction-manifest-worker.ts": ["services/revert-transaction-worker.ts"],
 	"services/token-recalculation-worker.ts": ["services/token-recalculation-worker-client.ts"],
+	"services/data-import-worker.ts": ["services/data-import-client.ts"],
 };
 const evalOwners = [
 	{

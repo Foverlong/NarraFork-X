@@ -6,6 +6,7 @@
 import type { PathFlavor, RuleTargetSelector } from "@server/services/execution-policy/types";
 import type { McpLoadingMode } from "@shared/mcp-loading-mode";
 import type { NoProxyRule } from "@shared/proxy-settings";
+import type { RedactionSettings } from "@shared/redaction";
 import type { RecordingSettings } from "@shared/request-recording";
 import type { SpeechSettings } from "@shared/speech";
 import type { StorageRetentionSettings } from "@shared/storage-retention";
@@ -654,6 +655,8 @@ export interface NarraForkSettings {
 	tokendance?: TokenDanceSettings;
 	/** Tool-triggered local filesystem safety; absent older settings use safe defaults. */
 	diskSafety?: DiskSafetySettings;
+	/** Magpie-style outbound privacy redaction and streaming restoration. */
+	redaction?: RedactionSettings;
 	/** Instance-wide, monotonic setup completion; absent until legacy preferences are migrated. */
 	setupWizardCompleted?: boolean;
 	/**

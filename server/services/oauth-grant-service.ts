@@ -32,6 +32,7 @@ import {
 	integrationAuthorityService,
 } from "./integration-authority-service";
 import { integrationResourceBindingService } from "./integration-resource-binding-service";
+import { oauthUserProjectReadableWhere } from "./integration-resource-service";
 import {
 	propagateOAuthGrantRestriction,
 	propagateOAuthGrantRevocation,
@@ -364,7 +365,7 @@ async function validateGrantInput(
 	if (projectIds.length > 0) {
 		const existing = await readQuery(
 			db.query.projects.findMany({
-				where: inArray(projects.id, projectIds),
+				where: and(inArray(projects.id, projectIds), oauthUserProjectReadableWhere(input.userId)),
 				columns: { id: true },
 				limit: OAUTH_GRANT_MAX_PROJECTS,
 			}),
@@ -373,7 +374,7 @@ async function validateGrantInput(
 		const existingIds = new Set(existing.map((project) => project.id));
 		const missing = projectIds.filter((projectId) => !existingIds.has(projectId));
 		if (missing.length > 0) {
-			throw new ValidationError(`Unknown project in OAuth grant: ${missing[0]}`);
+			throw new ValidationError(`Unknown or inaccessible project in OAuth grant: ${missing[0]}`);
 		}
 	}
 	return { scopes: scopes as OAuthScope[], projectIds };
@@ -762,6 +763,19 @@ async function createOAuthGrantInternal(
 
 	try {
 		db.transaction((tx) => {
+			// Recheck in the same write transaction: the worker validation above may
+			// have completed before a membership removal or an administrator demotion.
+			if (projectIds.length > 0) {
+				const readable = tx
+					.select({ id: projects.id })
+					.from(projects)
+					.where(and(inArray(projects.id, projectIds), oauthUserProjectReadableWhere(input.userId)))
+					.limit(OAUTH_GRANT_MAX_PROJECTS)
+					.all();
+				if (readable.length !== projectIds.length) {
+					throw new ValidationError("Unknown or inaccessible project in OAuth grant");
+				}
+			}
 			const active = tx
 				.select()
 				.from(oauthGrants)

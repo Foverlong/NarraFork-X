@@ -7,12 +7,13 @@ import { appearanceStore } from "../lib/appearance-preference-store";
 import { assetUrl } from "../lib/base-path";
 import { writeCurrentUserCache } from "../lib/current-user-cache";
 import { changeAppLanguage, getNamespacesForPath } from "../lib/i18n";
-import { seedCurrentUser } from "./useCurrentUser";
+import { prepareSessionCache, seedCurrentUser } from "./useCurrentUser";
 
 export { useCurrentUser } from "./useCurrentUser";
 
 /** Establish a session from a login/verify result: store token, seed cache, set language. */
 export async function applySession(qc: QueryClient, data: LoginSession): Promise<void> {
+	prepareSessionCache(qc);
 	let generation: number | undefined;
 	const persist = (token: string) => {
 		generation = setToken(token);
@@ -25,15 +26,18 @@ export async function applySession(qc: QueryClient, data: LoginSession): Promise
 	}
 	const auth = getAuthSnapshot();
 	if (!auth.hasToken || auth.generation !== generation) return;
-	// Never hydrate from the preceding session's preferences, including tab pages and pin states.
-	qc.removeQueries({ queryKey: ["user-preferences"] });
 	appearanceStore.activate(data.user.id);
 	// Seed the user cache immediately so AuthenticatedLayout won't flash.
 	seedCurrentUser(qc, generation, data.user);
 	writeCurrentUserCache(data.user);
 	confirmAuthUser(generation, data.user.id);
 	try {
-		await changeAppLanguage(data.language, getNamespacesForPath("/"));
+		const current = getAuthSnapshot();
+		if (!current.hasToken || current.generation !== generation) return;
+		await changeAppLanguage(data.language, getNamespacesForPath("/"), () => {
+			const latest = getAuthSnapshot();
+			return latest.hasToken && latest.generation === generation;
+		});
 	} catch (error) {
 		console.warn("Failed to change app language after login", error);
 	}

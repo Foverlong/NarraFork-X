@@ -184,7 +184,22 @@ function sameDeliveryTarget(
 	);
 }
 
-export function createRuntimePublicationService(database: RuntimeDb) {
+export interface PublicationClock {
+	after(ms: number, callback: () => void): () => void;
+}
+
+const publicationClock: PublicationClock = {
+	after(ms, callback) {
+		const timer = setTimeout(callback, ms);
+		timer.unref();
+		return () => clearTimeout(timer);
+	},
+};
+
+export function createRuntimePublicationService(
+	database: RuntimeDb,
+	clock: PublicationClock = publicationClock,
+) {
 	const legacyReaders: Partial<
 		Record<NoticeKind, (source: LegacyPublicationSource) => LegacyRuntimeAdmission | undefined>
 	> = {};
@@ -196,10 +211,12 @@ export function createRuntimePublicationService(database: RuntimeDb) {
 		readLegacyCompletionAdmission: (source) => legacyCompletionReader?.(source),
 	});
 	let wake: ((recipientId: string) => void | Promise<void>) | undefined;
-	let timer: ReturnType<typeof setTimeout> | undefined;
+	let timer: (() => void) | undefined;
 	let retry = 0;
 	let stopped = false;
 	let cursor: string | undefined;
+	let flushing: Promise<void> | undefined;
+	let requested = false;
 
 	function reserve(run: PublicationRun, tx: RuntimeTx, started = false) {
 		if (store.reserveRunSlots(run, { started }, tx).status === "full") {
@@ -784,27 +801,44 @@ export function createRuntimePublicationService(database: RuntimeDb) {
 		return page.length > 0;
 	}
 
+	function runFlushTick(): void {
+		if (flushing) return;
+		let again = false;
+		flushing = trackCommunicationWork(
+			(async () => {
+				try {
+					await flushPage();
+					retry = 0;
+					// Cursor advancement is ordinary work, not a failed delivery attempt.
+					// End this sweep at the last page even if every mailbox stayed full.
+					again = cursor !== undefined;
+				} catch (error) {
+					logger.warn("Runtime publication delivery deferred", { retry, error: String(error) });
+					if (retry++ < L.claimMaxAttempts) again = true;
+				}
+			})(),
+		);
+		void flushing.finally(() => {
+			flushing = undefined;
+			if ((again || requested) && !stopped) {
+				if (!again) requested = false;
+				schedule(false);
+			}
+		});
+	}
+
 	function schedule(reset = true) {
 		if (stopped) return;
 		if (reset) retry = 0;
+		if (flushing) {
+			requested = true;
+			return;
+		}
 		if (timer) return;
-		timer = setTimeout(
-			() => {
-				timer = undefined;
-				void trackCommunicationWork(
-					(async () => {
-						try {
-							if ((await flushPage()) && retry++ < L.claimMaxAttempts) schedule(false);
-						} catch (error) {
-							logger.warn("Runtime publication delivery deferred", { retry, error: String(error) });
-							if (retry++ < L.claimMaxAttempts) schedule(false);
-						}
-					})(),
-				);
-			},
-			retry ? Math.min(50 * 2 ** retry, 1000) : 0,
-		);
-		timer.unref();
+		timer = clock.after(retry ? Math.min(50 * 2 ** retry, 1000) : 0, () => {
+			timer = undefined;
+			runFlushTick();
+		});
 	}
 
 	return {
@@ -929,7 +963,7 @@ export function createRuntimePublicationService(database: RuntimeDb) {
 		},
 		stop() {
 			stopped = true;
-			if (timer) clearTimeout(timer);
+			timer?.();
 			timer = undefined;
 		},
 	};
@@ -2140,7 +2174,10 @@ function createSqliteAsyncPublicationService(
  * may be synchronous or asynchronous; delivery metadata is read through the
  * queue's named read (`mailbox.getByDelivery`), never a direct table probe.
  */
-function createPgPublicationService(queue: RuntimeQueuePort): AsyncRuntimePublicationService {
+export function createPgPublicationService(
+	queue: RuntimeQueuePort,
+	clock: PublicationClock = publicationClock,
+): AsyncRuntimePublicationService {
 	const engine = createPostgresRuntimePublication(
 		requirePublicationTx(queue).handle,
 		queue,
@@ -2150,11 +2187,12 @@ function createPgPublicationService(queue: RuntimeQueuePort): AsyncRuntimePublic
 			snapshotBytes: PUBLICATION_FALLBACK_BYTES,
 		},
 	);
-	let timer: ReturnType<typeof setTimeout> | undefined;
+	let timer: (() => void) | undefined;
 	let retry = 0;
 	let stopped = false;
 	let cursor: string | undefined;
 	let flushing: Promise<void> | undefined;
+	let requested = false;
 
 	async function notifyTransfer(recipientId: string, deliveryId?: string) {
 		const handler = pgPublicationRegistrations.wake;
@@ -2216,7 +2254,11 @@ function createPgPublicationService(queue: RuntimeQueuePort): AsyncRuntimePublic
 		flushing = trackCommunicationWork(
 			(async () => {
 				try {
-					if ((await flushPage()) && retry++ < L.claimMaxAttempts) again = true;
+					await flushPage();
+					retry = 0;
+					// A successful page never consumes the storage-error retry budget.
+					// Stop at the end of the sweep; full recipients await fresh scheduling.
+					again = cursor !== undefined;
 				} catch (error) {
 					logger.warn("Runtime publication delivery deferred", { retry, error: String(error) });
 					if (retry++ < L.claimMaxAttempts) again = true;
@@ -2225,22 +2267,25 @@ function createPgPublicationService(queue: RuntimeQueuePort): AsyncRuntimePublic
 		);
 		void flushing.finally(() => {
 			flushing = undefined;
-			if (again && !stopped) schedule(false);
+			if ((again || requested) && !stopped) {
+				if (!again) requested = false;
+				schedule(false);
+			}
 		});
 	}
 
 	function schedule(reset = true) {
 		if (stopped) return;
 		if (reset) retry = 0;
+		if (flushing) {
+			requested = true;
+			return;
+		}
 		if (timer) return;
-		timer = setTimeout(
-			() => {
-				timer = undefined;
-				runFlushTick();
-			},
-			retry ? Math.min(50 * 2 ** retry, 1000) : 0,
-		);
-		timer.unref();
+		timer = clock.after(retry ? Math.min(50 * 2 ** retry, 1000) : 0, () => {
+			timer = undefined;
+			runFlushTick();
+		});
 	}
 
 	return {
@@ -2334,7 +2379,7 @@ function createPgPublicationService(queue: RuntimeQueuePort): AsyncRuntimePublic
 		schedule,
 		stop: () => {
 			stopped = true;
-			if (timer) clearTimeout(timer);
+			timer?.();
 			timer = undefined;
 		},
 		setWake: (handler) => {

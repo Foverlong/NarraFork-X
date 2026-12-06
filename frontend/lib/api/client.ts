@@ -524,6 +524,12 @@ export async function request<T>(
 		);
 		throw new ApiError(getErrorMessage(error, "Request failed"), response.status, error);
 	}
+	const assertCurrentSession = () => {
+		if (generation !== undefined && getAuthSnapshot().generation !== generation) {
+			throw new DOMException("Session changed", "AbortError");
+		}
+	};
+	assertCurrentSession();
 	if (boundedText !== undefined) {
 		const parsed = tryParseJson(boundedText);
 		if (parsed !== null) return parsed as T;
@@ -531,10 +537,12 @@ export async function request<T>(
 	}
 	if (isJsonResponse(response)) {
 		const parsed = await response.json().catch(() => null);
+		assertCurrentSession();
 		if (parsed !== null) return parsed as T;
 		throw new ApiError("Invalid response", response.status, { error: "Invalid response" });
 	}
 	const { text, truncated } = await readResponseTextPreview(response);
+	assertCurrentSession();
 	const parsed = truncated ? null : tryParseJson(text);
 	if (parsed !== null) return parsed as T;
 	const errorText = truncated ? `${text}\n…` : text;

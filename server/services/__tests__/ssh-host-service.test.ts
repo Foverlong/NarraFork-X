@@ -121,7 +121,9 @@ describe("host key trust", () => {
 	test("trusting records the fingerprint, and resetting forgets it", async () => {
 		fixture = await startSshServerFixture();
 		const created = createProfile();
-		const trusted = await trustSshKnownHost(created.id);
+		const trusted = await trustSshKnownHost(created.id, {
+			expectedFingerprint: fixture.fingerprint,
+		});
 		expect(trusted.status).toBe("known");
 		expect(trusted.fingerprint).toBe(fixture.fingerprint);
 		expect(getSshKnownHostState(created.id).status).toBe("known");
@@ -170,7 +172,7 @@ describe("probing", () => {
 	test("a trusted host with the right password connects and runs a command", async () => {
 		fixture = await startSshServerFixture();
 		const created = createProfile();
-		await trustSshKnownHost(created.id);
+		await trustSshKnownHost(created.id, { expectedFingerprint: fixture.fingerprint });
 		const result = await probeSshHost(created.id);
 		expect(result.outcome).toBe("ok");
 		expect(result.reachable).toBe(true);
@@ -181,7 +183,7 @@ describe("probing", () => {
 	test("a wrong password is an auth failure, not a host-key problem", async () => {
 		fixture = await startSshServerFixture();
 		const created = createProfile({ password: "wrong" });
-		await trustSshKnownHost(created.id);
+		await trustSshKnownHost(created.id, { expectedFingerprint: fixture.fingerprint });
 		const result = await probeSshHost(created.id);
 		expect(result.outcome).toBe("auth-failed");
 		expect(result.stderrTail ?? "").toContain("Authentication failed");
@@ -190,7 +192,7 @@ describe("probing", () => {
 	test("a password answered through keyboard-interactive still authenticates", async () => {
 		fixture = await startSshServerFixture({ requireKeyboardInteractive: true });
 		const created = createProfile();
-		await trustSshKnownHost(created.id);
+		await trustSshKnownHost(created.id, { expectedFingerprint: fixture.fingerprint });
 		const result = await probeSshHost(created.id);
 		// The fixture refuses `password` proper, so this only passes if the client answers the
 		// keyboard-interactive challenge with the stored password.
@@ -226,7 +228,7 @@ describe("probing", () => {
 			privateKey: encrypted.private,
 			privateKeyPassphrase: "",
 		});
-		await trustSshKnownHost(created.id);
+		await trustSshKnownHost(created.id, { expectedFingerprint: fixture.fingerprint });
 		const result = await probeSshHost(created.id);
 		expect(result.outcome).toBe("passphrase-required");
 	});
@@ -245,7 +247,7 @@ describe("probing", () => {
 			privateKey: encrypted.private,
 			privateKeyPassphrase: "secret",
 		});
-		await trustSshKnownHost(created.id);
+		await trustSshKnownHost(created.id, { expectedFingerprint: fixture.fingerprint });
 		const result = await probeSshHost(created.id);
 		expect(result.outcome).toBe("ok");
 	});
@@ -253,7 +255,7 @@ describe("probing", () => {
 	test("a probe never leaks the stored password into its result", async () => {
 		fixture = await startSshServerFixture();
 		const created = createProfile();
-		await trustSshKnownHost(created.id);
+		await trustSshKnownHost(created.id, { expectedFingerprint: fixture.fingerprint });
 		const result = await probeSshHost(created.id);
 		expect(result.outcome).toBe("ok");
 		// The host id is random base62, so it can spell the two-letter password by accident:
@@ -276,4 +278,18 @@ describe("host summaries and lookups", () => {
 	test("an unknown id is a 404-shaped error, not a blank profile", () => {
 		expect(() => getSshHostSummary("missing")).toThrow();
 	});
+});
+
+test("trust rejects a fingerprint different from the one the user confirmed without modifying trust", async () => {
+	fixture = await startSshServerFixture();
+	const created = createProfile();
+	const expectedFingerprint = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+	await expect(trustSshKnownHost(created.id, { expectedFingerprint })).rejects.toThrow(
+		/changed after scanning/,
+	);
+	expect(getSshKnownHostState(created.id).status).toBe("unknown");
+	const scanned = await scanSshKnownHost(created.id);
+	if (!scanned.observedFingerprint) throw new Error("missing scanned fingerprint");
+	await trustSshKnownHost(created.id, { expectedFingerprint: scanned.observedFingerprint });
+	expect(getSshKnownHostState(created.id).fingerprint).toBe(scanned.observedFingerprint);
 });

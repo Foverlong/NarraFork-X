@@ -14,6 +14,7 @@ import {
 	MAX_UPDATE_NOTES_BYTES,
 	parseUpdateIndex,
 	parseUpdateNotes,
+	selectPlatformUpdateRelease,
 	type UpdateIndexAsset,
 } from "../../shared/update-index";
 import {
@@ -164,9 +165,7 @@ export async function checkMirrorUpdate(
 		currentVersion,
 		updateAvailable: false,
 	};
-	const target = index.releases.find(
-		(release) => release.version === index.channels[identity.channel],
-	);
+	const target = selectPlatformUpdateRelease(index, identity.channel, identity.platform);
 	if (!target)
 		return {
 			...result,

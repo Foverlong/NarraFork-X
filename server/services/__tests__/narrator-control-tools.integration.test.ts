@@ -4,7 +4,7 @@
  * Only the effect sinks are observed (abort controllers, the archive mechanism); no
  * authorization dependency is mocked.
  */
-import { afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeAll, describe, expect, mock, spyOn, test } from "bun:test";
 import { eq, inArray } from "drizzle-orm";
 import { db } from "../../db";
 import {
@@ -19,16 +19,61 @@ import {
 import { stopTool } from "../../lib/agent/tools/stop";
 import { agentTool } from "../../lib/agent/tools/task";
 import type { ToolContext } from "../../lib/agent/types";
+import { eventBus } from "../../lib/event-bus";
 import { generateId } from "../../lib/id";
 import * as communication from "../agent-communication";
 import { sendSubagentMessageDetailed } from "../agent-communication";
 import { setRunHold } from "../agent-runtime/ownership";
 import { backgroundTaskService } from "../background-task-service";
+import { observeAgentControl } from "../narrator-control";
 import { narratorService } from "../narrator-service";
 import { type ActiveNarrator, activeNarrators } from "../narrator-session-state";
 import * as lifecycle from "../subagent-lifecycle";
 import { resetTraitLayerCaches } from "../trait-layer-service";
 import { captureWorkerRejectionThrower } from "./narrator-worker-fixture";
+
+test("PG control fences recheck takeover and committed grant invalidation without a SQLite probe", async () => {
+	const realDatabase = { ...(await import("../../db")) };
+	let sqliteTouches = 0;
+	mock.module("../../db", () => ({
+		...realDatabase,
+		activeDatabaseBackend: "postgres",
+		db: new Proxy(realDatabase.db, {
+			get() {
+				sqliteTouches++;
+				throw new Error("PG control fence must not access SQLite");
+			},
+		}),
+	}));
+	const targetId = "pg-fenced-agent";
+	const observed = {
+		runtimeRegistrationJson: {
+			version: 1,
+			controller: { narratorId: "pg-controller", actions: ["stop"] },
+		},
+	};
+	const fence = observeAgentControl({
+		callerNarratorId: "pg-controller",
+		targetNarratorId: targetId,
+		action: "stop",
+	});
+	try {
+		expect(() => fence.assertStillCurrent(observed)).not.toThrow();
+		setRunHold(targetId, { released: false });
+		expect(() => fence.assertStillCurrent(observed)).toThrow("taken over");
+		setRunHold(targetId, undefined);
+		expect(() => fence.assertStillCurrent({ runtimeRegistrationJson: null })).toThrow(
+			"not a direct child",
+		);
+		eventBus.emit({ type: "narrator:execution_principal_changed", narratorId: targetId });
+		expect(() => fence.assertStillCurrent(observed)).toThrow("authorization changed");
+		expect(sqliteTouches).toBe(0);
+	} finally {
+		fence.dispose();
+		setRunHold(targetId, undefined);
+		mock.module("../../db", () => realDatabase);
+	}
+});
 
 const created: string[] = [];
 const markTakenOver = (id: string) => setRunHold(id, { released: false });

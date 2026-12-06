@@ -18,7 +18,11 @@ import {
 	parseUpdateSourceIdentity,
 	type UpdateSourceIdentity,
 } from "../../shared/update-identity";
-import { parseUpdateIndex, parseUpdateNotes } from "../../shared/update-index";
+import {
+	parseUpdateIndex,
+	parseUpdateNotes,
+	selectPlatformUpdateRelease,
+} from "../../shared/update-index";
 import {
 	MAX_UPDATE_INDEX_BYTES,
 	MAX_UPDATE_NOTES_BYTES,
@@ -930,9 +934,12 @@ export class GithubReleaseUpdater {
 				if (page === MAX_PAGES)
 					throw new GithubUpdateError("SCAN_LIMIT_REACHED", "GitHub release scan limit reached");
 			}
-			const indexedRelease = index?.releases.find(
-				(release) => release.version === index.channels[input.channel],
-			);
+			const indexedRelease = index
+				? selectPlatformUpdateRelease(index, input.channel, input.platform)
+				: undefined;
+			if (index && !indexedRelease && index.channels[input.channel]) {
+				throw new GithubUpdateError("PLATFORM_UNAVAILABLE", "No release asset for this platform");
+			}
 			const indexedBinary = indexedRelease?.files.find((file) => file.platform === input.platform);
 			const candidate = selectCandidate(
 				index

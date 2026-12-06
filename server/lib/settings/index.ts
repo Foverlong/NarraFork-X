@@ -18,6 +18,7 @@ import { resolve } from "node:path";
 import { isMainThread } from "node:worker_threads";
 import { normalizeMcpLoadingConfig } from "@shared/mcp-loading-mode";
 import { normalizeProxyUrl } from "@shared/proxy-settings";
+import { normalizeRedactionSettings } from "@shared/redaction";
 import type { RecordingSettings } from "@shared/request-recording";
 import type { StorageRetentionSettings } from "@shared/storage-retention";
 import { z } from "zod";
@@ -463,6 +464,11 @@ function loadSettingsFromDisk(): NarraForkSettings {
 	// Do not let the generic defaults merge conceal an invalid partial speech config.
 	merged.speech = loadSpeechSettings(raw.speech);
 	merged.storageRetention = loadStorageRetentionSettings(raw.storageRetention);
+	try {
+		merged.redaction = normalizeRedactionSettings(raw.redaction);
+	} catch {
+		merged.redaction = normalizeRedactionSettings(undefined);
+	}
 	// biome-ignore lint/suspicious/noExplicitAny: dynamic JSON migration
 	const mergedAny = merged as any;
 

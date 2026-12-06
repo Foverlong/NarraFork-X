@@ -223,6 +223,8 @@ storageTransferRoutes.post("/import", requireAdmin, async (c) => {
 	if (!parsed.success) throw catalogError("IMPORT_PARAMS_INVALID");
 	const result = await applyImport(parsed.data.token, {
 		importingUserId: c.get("user").sub,
+		requireAdministrator: true,
+		signal: c.req.raw.signal,
 		conflictDefault: parsed.data.conflictDefault,
 		conflictById: parsed.data.conflictById,
 		include: parsed.data.include,

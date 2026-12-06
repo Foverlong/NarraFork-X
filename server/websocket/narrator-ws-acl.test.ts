@@ -38,9 +38,17 @@ await ready;
 const realDbModule = { ...(await import("../db")) };
 mock.module("../db", () => ({ db, sqlite }));
 
-const { broadcastToNarrator, getNarratorConnections, handleNarratorWS } = await import(
-	"./narrator-ws"
-);
+const {
+	broadcastToNarrator,
+	getNarratorConnections,
+	handleNarratorWS,
+	pauseNarratorSubscriptions,
+	revalidateNarratorSubscriptions,
+	drainNarratorWsReadTasks,
+} = await import("./narrator-ws");
+const narratorAcl = await import("../services/narrator-acl");
+const { narratorService } = await import("../services/narrator-service");
+const { createCatchUpBuffer } = await import("./catch-up-buffer");
 
 type SentMessage = Record<string, unknown>;
 type FakeNarratorWS = Parameters<typeof handleNarratorWS.open>[0];
@@ -160,6 +168,185 @@ function seedToolCall(requestId: string, narratorId: string) {
 
 beforeEach(() => {
 	seedUsers();
+});
+
+function gate<T>() {
+	let resolve!: (value: T) => void;
+	const promise = new Promise<T>((done) => {
+		resolve = done;
+	});
+	return { promise, resolve };
+}
+
+describe("narrator subscription async boundaries", () => {
+	it("reserves the last slot while authorization is pending", async () => {
+		seedNarrator("last-slot", "public");
+		seedNarrator("overflow-slot", "public");
+		const { ws, sent } = openWs({ userId: OWNER });
+		for (let index = 0; index < 499; index++) ws.data.subscribedNarrators.add(`existing-${index}`);
+		const entered = gate<void>();
+		const verdict = gate<boolean>();
+		const access = spyOn(narratorAcl, "canReadNarrator").mockImplementationOnce(async () => {
+			entered.resolve();
+			return verdict.promise;
+		});
+		const pending = handleNarratorWS.message(ws, { type: "subscribe", narratorIds: ["last-slot"] });
+		try {
+			await entered.promise;
+			await handleNarratorWS.message(ws, { type: "subscribe", narratorIds: ["overflow-slot"] });
+			expect(ws.data.subscribedNarrators.has("overflow-slot")).toBe(false);
+			expect(sent.some((frame) => frame.code === "NARRATOR_SUBSCRIPTION_LIMIT_EXCEEDED")).toBe(
+				true,
+			);
+			verdict.resolve(true);
+			await pending;
+			expect(ws.data.subscribedNarrators.size).toBe(500);
+		} finally {
+			verdict.resolve(true);
+			await pending;
+			access.mockRestore();
+		}
+	});
+
+	for (const change of ["unsubscribe", "close", "resubscribe"] as const) {
+		it(`does not commit a pending authorization after ${change}`, async () => {
+			seedNarrator("pending-private", "private");
+			const { ws, sent } = openWs({ userId: OWNER });
+			const entered = gate<void>();
+			const verdict = gate<boolean>();
+			const access = spyOn(narratorAcl, "canReadNarrator").mockImplementationOnce(async () => {
+				entered.resolve();
+				return verdict.promise;
+			});
+			const pending = handleNarratorWS.message(ws, {
+				type: "subscribe",
+				narratorIds: ["pending-private"],
+				requestId: "old-subscription",
+			});
+			try {
+				await entered.promise;
+				if (change === "close") handleNarratorWS.close(ws);
+				else
+					await handleNarratorWS.message(ws, {
+						type: "unsubscribe",
+						narratorIds: ["pending-private"],
+					});
+				if (change === "resubscribe") {
+					await handleNarratorWS.message(ws, {
+						type: "subscribe",
+						narratorIds: ["pending-private"],
+						requestId: "new-subscription",
+					});
+				}
+				sent.length = 0;
+				// A late denial must not remove the new generation either.
+				verdict.resolve(change !== "resubscribe");
+				await pending;
+				expect(ws.data.subscribedNarrators.has("pending-private")).toBe(change === "resubscribe");
+				expect(sent).toEqual([]);
+			} finally {
+				verdict.resolve(false);
+				await pending;
+				access.mockRestore();
+			}
+		});
+	}
+
+	it("demotion pauses broadcasts, clears backlog and invalidates pending admin authorization", async () => {
+		seedNarrator("admin-private", "private");
+		seedNarrator("admin-pending", "private");
+		seedNarrator("still-public", "public");
+		const { ws, sent } = openWs({ userId: STRANGER, userRole: "admin" });
+		await handleNarratorWS.message(ws, {
+			type: "subscribe",
+			narratorIds: ["admin-private", "still-public"],
+		});
+		ws.data.catchingUpNarrators.set("admin-private", 1);
+		ws.data.catchUpBuffers.set("admin-private", createCatchUpBuffer());
+		const entered = gate<void>();
+		const verdict = gate<boolean>();
+		const access = spyOn(narratorAcl, "canReadNarrator").mockImplementationOnce(async () => {
+			entered.resolve();
+			return verdict.promise;
+		});
+		const pending = handleNarratorWS.message(ws, {
+			type: "subscribe",
+			narratorIds: ["admin-pending"],
+		});
+		try {
+			await entered.promise;
+			pauseNarratorSubscriptions(ws, true);
+			expect(ws.data.catchingUpNarrators.size).toBe(0);
+			expect(ws.data.catchUpBuffers.size).toBe(0);
+			sent.length = 0;
+			broadcastToNarrator("admin-private", { type: "full_reload", narratorId: "admin-private" });
+			expect(sent).toEqual([]);
+			ws.data.userRole = "user";
+			await revalidateNarratorSubscriptions(ws, () => true);
+			verdict.resolve(true);
+			await pending;
+			expect([...ws.data.subscribedNarrators]).toEqual(["still-public"]);
+			expect(sent).toContainEqual({ type: "subscribe_denied", narratorId: "admin-private" });
+			expect(sent).toContainEqual({ type: "full_reload", narratorId: "still-public" });
+		} finally {
+			verdict.resolve(false);
+			await pending;
+			access.mockRestore();
+		}
+	});
+
+	it("an old catch-up cannot send into or finish a replacement subscription's buffer", async () => {
+		seedNarrator("catch-up-generation", "private");
+		const { ws, sent } = openWs({ userId: OWNER });
+		const entered = gate<void>();
+		const result = gate<Awaited<ReturnType<typeof narratorService.getMessagesAfter>>>();
+		const messages = spyOn(narratorService, "getMessagesAfter").mockImplementationOnce(async () => {
+			entered.resolve();
+			return result.promise;
+		});
+		try {
+			await handleNarratorWS.message(ws, {
+				type: "subscribe",
+				narratorIds: ["catch-up-generation"],
+				requestId: "old-catch-up",
+				catchUpCursor: { parentLastMessageId: "anchor" },
+			});
+			await entered.promise;
+			await handleNarratorWS.message(ws, {
+				type: "unsubscribe",
+				narratorIds: ["catch-up-generation"],
+			});
+			await handleNarratorWS.message(ws, {
+				type: "subscribe",
+				narratorIds: ["catch-up-generation"],
+			});
+			const replacement = createCatchUpBuffer();
+			ws.data.catchingUpNarrators.set("catch-up-generation", 1);
+			ws.data.catchUpBuffers.set("catch-up-generation", replacement);
+			sent.length = 0;
+			result.resolve({
+				topLevel: [],
+				orphanChildren: [],
+				subagentActivities: [],
+				hitLimit: false,
+				cursor: {},
+			});
+			await drainNarratorWsReadTasks({ deadlineAt: Date.now() + 5000 });
+			expect(sent).toEqual([]);
+			expect(ws.data.catchUpBuffers.get("catch-up-generation")).toBe(replacement);
+			expect(ws.data.catchingUpNarrators.get("catch-up-generation")).toBe(1);
+		} finally {
+			result.resolve({
+				topLevel: [],
+				orphanChildren: [],
+				subagentActivities: [],
+				hitLimit: false,
+				cursor: {},
+			});
+			await drainNarratorWsReadTasks({ deadlineAt: Date.now() + 5000 });
+			messages.mockRestore();
+		}
+	});
 });
 
 afterEach(async () => {

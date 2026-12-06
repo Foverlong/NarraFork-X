@@ -212,29 +212,79 @@ describe("SSH transport cancellation", () => {
 		expect(onClose).toHaveBeenCalledTimes(1);
 	});
 
-	test("private-key read failure happens before allocating a client", async () => {
-		await expect(
-			openSshSession({
-				host: "127.0.0.1",
-				port: 22,
-				username: "deploy",
-				authType: "privateKey",
-				privateKeyPath: "missing-test-private-key",
-			}),
-		).rejects.toThrow(/Cannot read the private key/);
-		expect(clients).toHaveLength(0);
-	});
-
-	test("session.close is idempotent and removes the signal listener before a later abort", async () => {
+	test("exec bounds stderr accumulation with maxBytes", async () => {
 		const spec = await fixtureSpec();
-		const controller = new AbortController();
-		const destroy = spyOn(Client.prototype, "destroy");
-		const remove = spyOn(controller.signal, "removeEventListener");
-		const session: SshSession = await openSshSession(spec, { signal: controller.signal });
-		session.close();
-		session.close();
-		controller.abort();
-		expect(destroy).toHaveBeenCalledTimes(1);
-		expect(remove.mock.calls.some(([event]) => event === "abort")).toBe(true);
+		const session = await openSshSession(spec);
+		const stream = Object.assign(new PassThrough(), { stderr: new PassThrough() });
+		spyOn(Client.prototype, "exec").mockImplementation(function (this: Client, ...args: unknown[]) {
+			const cb = args.at(-1) as (error: Error | undefined, channel: ClientChannel) => void;
+			cb(undefined, stream as unknown as ClientChannel);
+			queueMicrotask(() => {
+				stream.stderr.emit("data", Buffer.alloc(20, 97));
+				stream.stderr.emit("data", Buffer.alloc(20, 98));
+				stream.emit("close", 0);
+			});
+			return this;
+		});
+		try {
+			const result = await session.exec("echo err", { maxBytes: 25 });
+			expect(Buffer.byteLength(result.stderr)).toBeLessThanOrEqual(25);
+			expect(result.stderr).toBe("a".repeat(20));
+		} finally {
+			session.close();
+		}
 	});
+});
+
+test("private-key read failure happens before allocating a client", async () => {
+	await expect(
+		openSshSession({
+			host: "127.0.0.1",
+			port: 22,
+			username: "deploy",
+			authType: "privateKey",
+			privateKeyPath: "missing-test-private-key",
+		}),
+	).rejects.toThrow(/Cannot read the private key/);
+	expect(clients).toHaveLength(0);
+});
+
+test("session.close is idempotent and removes the signal listener before a later abort", async () => {
+	const spec = await fixtureSpec();
+	const controller = new AbortController();
+	const destroy = spyOn(Client.prototype, "destroy");
+	const remove = spyOn(controller.signal, "removeEventListener");
+	const session: SshSession = await openSshSession(spec, { signal: controller.signal });
+	session.close();
+	session.close();
+	controller.abort();
+	expect(destroy).toHaveBeenCalledTimes(1);
+	expect(remove.mock.calls.some(([event]) => event === "abort")).toBe(true);
+});
+
+test("exec deadline covers channel opening and destroys a late channel", async () => {
+	const session = await openSshSession(await fixtureSpec());
+	let complete!: (error: Error | undefined, channel: ClientChannel) => void;
+	spyOn(Client.prototype, "exec").mockImplementation(function (this: Client, ...args: unknown[]) {
+		complete = args.at(-1) as typeof complete;
+		return this;
+	});
+	await expect(session.exec("exit 0", { timeoutMs: 30 })).rejects.toMatchObject({
+		kind: "timeout",
+	});
+	const late = Object.assign(new PassThrough(), { stderr: new PassThrough() });
+	complete(undefined, late as unknown as ClientChannel);
+	expect(late.destroyed).toBe(true);
+	expect(() => late.emit("error", new Error("late"))).not.toThrow();
+	session.close();
+});
+
+test("closing a session settles an exec awaiting its channel callback", async () => {
+	const session = await openSshSession(await fixtureSpec());
+	spyOn(Client.prototype, "exec").mockImplementation(function (this: Client) {
+		return this;
+	});
+	const pending = session.exec("exit 0", { timeoutMs: 10_000 });
+	session.close();
+	await expect(pending).rejects.toThrow(/closed/);
 });

@@ -1808,12 +1808,13 @@ export async function runAgentLoopUnlocked(
 					active._planFileId = planState.planFileId;
 					active._planFilePath = planState.planFilePath;
 					active._previousPermissionMode = planState.previousPermissionMode;
-					// A manual toggle earlier in THIS pass may have left a live override behind.
-					// The DB now says plan mode is on, so the override has nothing left to
-					// correct — and a stale `false` here would keep the tool-description
-					// override released for a pass the model just put into plan mode.
-					active._planModeLive = undefined;
-					active._relaxedPlanLive = undefined;
+					// Update live overrides immediately so the rest of this pass sees the entered
+					// plan mode instead of falling back to the pass-start `freshNarrator` snapshot.
+					active._planModeLive = true;
+					active._relaxedPlanLive = resolveEffectiveRelaxedPlan(
+						freshNarrator.permissionMode,
+						planState.relaxedPlanChanged ? true : freshNarrator.relaxedPlan,
+					);
 					if (!planState.wasPlanMode) {
 						broadcastToNarrator(narratorId, {
 							type: "plan_mode_changed",
@@ -1851,13 +1852,11 @@ export async function runAgentLoopUnlocked(
 					active._planFileId = undefined;
 					active._planFilePath = undefined;
 					active._previousPermissionMode = undefined;
-					// Drop any live override from a manual toggle earlier in this pass. The DB is
-					// authoritative again from here, and this must not wait for the pass-start
-					// clear: the non-compact branch below aborts the loop, but the compact branch
-					// only aborts when there is plan text, so a stale `true` could otherwise keep
-					// plan mode applied to a pass the model just exited.
-					active._planModeLive = undefined;
-					active._relaxedPlanLive = undefined;
+					// Clear live flags to `false` immediately so if the current pass continues
+					// (e.g. compact branch without planText), getters do not fall back to the
+					// stale pass-start `freshNarrator` snapshot that still has planMode=true.
+					active._planModeLive = false;
+					active._relaxedPlanLive = false;
 					planModeAskedOnce.delete(narratorId);
 					// Plan mode is a trait overlay. Exiting it must not silently change the
 					// user's current permission policy. Still continue approval handling even

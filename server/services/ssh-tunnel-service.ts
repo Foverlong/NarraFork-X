@@ -60,7 +60,7 @@ interface ActiveTunnel extends SshTunnelSummary {
 const tunnels = new Map<string, ActiveTunnel>();
 /** Per-socket channel and its pre-open buffer. */
 const socketChannels = new WeakMap<object, ForwardedChannel>();
-const socketPending = new WeakMap<object, Uint8Array[]>();
+const socketPending = new WeakMap<object, { chunks: Uint8Array[]; bytes: number }>();
 let shutdownHookRegistered = false;
 
 /**
@@ -180,13 +180,12 @@ async function forwardSocket(
 
 	try {
 		const channel = await session.forwardOut(tunnel.remoteHost, tunnel.remotePort);
-		const queued = socketPending.get(key) ?? [];
+		const queued = socketPending.get(key);
 		socketPending.delete(key);
-		let queuedBytes = 0;
-		for (const chunk of queued) {
-			queuedBytes += chunk.length;
-			if (queuedBytes > MAX_PENDING_BYTES) break;
-			channel.write(chunk);
+		if (queued) {
+			for (const chunk of queued.chunks) {
+				channel.write(chunk);
+			}
 		}
 		channel.on("data", (chunk: Buffer) => socket.write(chunk));
 		channel.on("close", () => {
@@ -227,8 +226,15 @@ function bindListener(tunnel: ActiveTunnel, requestedPort: number): TunnelListen
 						return;
 					}
 					// Not forwarded yet: keep the bytes until the channel exists, bounded.
-					const queued = socketPending.get(socket) ?? [];
-					queued.push(new Uint8Array(data));
+					const queued = socketPending.get(socket) ?? { chunks: [], bytes: 0 };
+					if (queued.bytes + data.byteLength > MAX_PENDING_BYTES) {
+						socketPending.delete(socket);
+						recordDetail(tunnel, "Pending tunnel data exceeded 64 KiB before forwarding opened");
+						socket.end();
+						return;
+					}
+					queued.bytes += data.byteLength;
+					queued.chunks.push(new Uint8Array(data));
 					socketPending.set(socket, queued);
 				},
 				close(socket) {
@@ -310,9 +316,15 @@ export async function startSshTunnel(
 	tunnels.set(tunnel.id, tunnel);
 	pruneFinished();
 
-	const listener = bindListener(tunnel, input.listenPort ?? 0);
-	tunnel.listener = listener;
-	tunnel.listenPort = listener.port;
+	try {
+		const listener = bindListener(tunnel, input.listenPort ?? 0);
+		tunnel.listener = listener;
+		tunnel.listenPort = listener.port;
+	} catch (error) {
+		tunnels.delete(tunnel.id);
+		resolveReady();
+		throw error;
+	}
 
 	try {
 		tunnel.session = await connectTunnel(hostId);

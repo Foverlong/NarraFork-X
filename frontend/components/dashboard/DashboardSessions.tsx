@@ -282,6 +282,7 @@ export function SessionCard({
 			withBorder
 			shadow="sm"
 			padding="sm"
+			className="nf-surface-card-interactive"
 			component={Link}
 			to="/narrators/$narratorId"
 			// biome-ignore lint/suspicious/noExplicitAny: Card's polymorphic props lose route typing

@@ -5,10 +5,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
 	chmodSync,
-	copyFileSync,
 	createReadStream,
 	existsSync,
-	constants as fsConstants,
 	lstatSync,
 	mkdirSync,
 	readdirSync,
@@ -32,6 +30,7 @@ import {
 import { db } from "../db";
 import { narrators, narratorToolCalls } from "../db/schema";
 import { readQuery } from "../db/worker-read";
+import { copyFileExclusive } from "../lib/copy-file-exclusive";
 import { downloadHelperBinary } from "../lib/helper-binaries";
 import { getCliHelperSpec, isNativeCliHelper } from "../lib/helper-binary-platform";
 import {
@@ -830,6 +829,19 @@ export async function downloadUpdate(
 			};
 		}
 
+		const placeCopy = async (destination: string) => {
+			await copyFileExclusive(tempPath, destination, {
+				signal,
+				expectedSha512: releaseInfo.sha512,
+				maxBytes: MAX_RELEASE_BINARY_BYTES,
+				assertCurrent: () => {
+					if (!isUpdateSourceCurrent(releaseInfo))
+						throw new Error("Update source changed during placement");
+					assertPreparedUpdateCanBeReplaced(releaseInfo);
+				},
+			});
+			unlinkSync(tempPath);
+		};
 		let finalUpdatePath = updatePath;
 		let newBinaryPath: string | undefined;
 		let placed = false;
@@ -844,7 +856,7 @@ export async function downloadUpdate(
 			if (destination.alreadyPresent) {
 				unlinkSync(tempPath);
 			} else {
-				moveFileNoOverwriteSync(tempPath, newBinaryPath);
+				await placeCopy(newBinaryPath);
 			}
 			if (process.platform !== "win32") {
 				chmodSync(newBinaryPath, 0o755);
@@ -866,10 +878,14 @@ export async function downloadUpdate(
 			if (destination.alreadyPresent) {
 				unlinkSync(tempPath);
 			} else {
-				moveFileNoOverwriteSync(tempPath, finalUpdatePath);
+				await placeCopy(finalUpdatePath);
 			}
 		}
 
+		signal?.throwIfAborted();
+		if (!isUpdateSourceCurrent(releaseInfo))
+			throw new Error("Update source changed before preparation completed");
+		assertPreparedUpdateCanBeReplaced(releaseInfo);
 		const finalSize = statSync(finalUpdatePath).size;
 		const preparedInfo: PlacedUpdateInfo = {
 			sourceIdentity,
@@ -1264,14 +1280,6 @@ export async function getUpdateStatus(targetVersion?: string): Promise<
 			: {}),
 		...getUpdateCoordinationWithCleanup(),
 	};
-}
-
-/**
- * Move a file without overwriting an existing destination.
- */
-function moveFileNoOverwriteSync(src: string, dst: string): void {
-	copyFileSync(src, dst, fsConstants.COPYFILE_EXCL);
-	unlinkSync(src);
 }
 
 /**

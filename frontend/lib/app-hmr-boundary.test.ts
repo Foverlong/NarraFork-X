@@ -31,7 +31,7 @@
 
 import { describe, expect, it } from "bun:test";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { parse } from "@babel/parser";
 
 const FRONTEND_ROOT = join(import.meta.dir, "..");
@@ -245,7 +245,7 @@ function modulesReachableFromEntry(): string[] {
 	seen.delete(resolve(FRONTEND_ROOT, "main.tsx"));
 	return [...seen]
 		.filter((file) => !file.endsWith(".css"))
-		.map((file) => relative(REPO_ROOT, file))
+		.map((file) => relative(REPO_ROOT, file).split(sep).join("/"))
 		.sort();
 }
 

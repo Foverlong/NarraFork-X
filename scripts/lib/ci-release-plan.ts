@@ -624,6 +624,11 @@ export async function createCiReleasePlan(
 ): Promise<CiReleasePlan> {
 	const releaseVersion = validateCiReleaseTag(options.tag);
 	const platformScope = platformScopeSchema.optional().parse(options.platformScope);
+	if (options.publish && platformScope === "windows") {
+		throw new Error(
+			"Canonical publication requires all platforms; use the standalone Windows rebuild workflow",
+		);
+	}
 	const env = options.env ?? process.env;
 	const run = options.run ?? ciGhRunner(env);
 	const dispatch = await resolveCiDispatch(run, env);
@@ -708,6 +713,11 @@ export async function revalidateCiReleasePlan(
 	},
 ): Promise<CiReleasePlan> {
 	const plan = validateCiReleasePlan(value);
+	if (options.publish && plan.platformScope === "windows") {
+		throw new Error(
+			"Canonical publication requires all platforms; use the standalone Windows rebuild workflow",
+		);
+	}
 	const env = options.env ?? process.env;
 	const run = options.run ?? ciGhRunner(env);
 	const dispatch = await resolveCiDispatch(run, env);

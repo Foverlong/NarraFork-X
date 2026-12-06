@@ -84,10 +84,10 @@ export const sshHostsApi = {
 			method: "POST",
 			body: JSON.stringify({}),
 		}),
-	trustSshKnownHost: (id: string) =>
+	trustSshKnownHost: (id: string, expectedFingerprint: string) =>
 		request<SshKnownHostState>(`/ssh-hosts/${id}/known-host/trust`, {
 			method: "POST",
-			body: JSON.stringify({}),
+			body: JSON.stringify({ expectedFingerprint }),
 		}),
 	resetSshKnownHost: (id: string) =>
 		request<SshKnownHostState>(`/ssh-hosts/${id}/known-host/reset`, {

@@ -13,6 +13,7 @@
  */
 
 import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { settings } from "../../settings";
 import { generateWithFirstTokenTimeout } from "../generate-first-token-timeout";
 import type { GenerateOptions } from "../provider";
 
@@ -25,6 +26,7 @@ mock.module("../error-handling", () => ({
 }));
 
 let generateAttempts = 0;
+const generatedInputs: Array<{ text: string; instruction?: string }> = [];
 let generateImpl: (options?: GenerateOptions) => Promise<{ text: string }> = async () => ({
 	text: "summary",
 });
@@ -46,6 +48,7 @@ mock.module("../provider", () => ({
 				options?: GenerateOptions,
 			) => {
 				generateAttempts++;
+				generatedInputs.push({ text: _text, instruction: _instruction });
 				return generateImpl(options);
 			},
 		},
@@ -56,6 +59,7 @@ const { summaryGenerate } = await import("../index");
 
 beforeEach(() => {
 	generateAttempts = 0;
+	generatedInputs.length = 0;
 	generateImpl = async () => ({ text: "summary" });
 });
 
@@ -241,4 +245,40 @@ describe("summaryGenerate retry progress", () => {
 		).rejects.toThrow(/overloaded/);
 		expect(scheduled).toEqual([1, 2, 3]);
 	});
+});
+
+test("summary requests mask private input and system instructions before the adapter", async () => {
+	const { closeRedactionWorkers, resetRedactionWorkersForTests } = await import(
+		"../../redaction/worker-client"
+	);
+	await resetRedactionWorkersForTests();
+	settings.redaction = { ...settings.redaction, enabled: true, words: ["PRIVATE_SUMMARY_VALUE"] };
+	let visible = "";
+	generateImpl = async (options) => {
+		const last = generatedInputs.at(-1);
+		if (!last) throw new Error("missing generated input");
+		expect(last.text).not.toContain("PRIVATE_SUMMARY_VALUE");
+		expect(last.instruction).not.toContain("PRIVATE_SUMMARY_VALUE");
+		for (const character of last.text) await options?.onTextDelta?.(character);
+		return { text: last.text };
+	};
+	try {
+		const result = await summaryGenerate(
+			"conversation PRIVATE_SUMMARY_VALUE",
+			"system PRIVATE_SUMMARY_VALUE",
+			undefined,
+			undefined,
+			(delta) => {
+				visible += delta;
+			},
+			"anthropic:claude-haiku",
+			undefined,
+			false,
+		);
+		expect(generateAttempts).toBe(1);
+		expect(result.text).toBe("conversation PRIVATE_SUMMARY_VALUE");
+		expect(visible).toBe(result.text);
+	} finally {
+		await closeRedactionWorkers();
+	}
 });

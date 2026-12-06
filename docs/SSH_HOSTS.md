@@ -36,7 +36,7 @@
 | `POST /api/ssh-hosts/:id/test` | 连通性探测，`timeoutMs` 上限 60s |
 | `GET /api/ssh-hosts/:id/known-host` | 当前信任状态：`unknown` / `known` / `changed` |
 | `POST /api/ssh-hosts/:id/known-host/scan` | 握手一次取服务端此刻提供的指纹，**不**信任 |
-| `POST /api/ssh-hosts/:id/known-host/trust` | 取指纹并写入 `ssh_known_hosts` |
+| `POST /api/ssh-hosts/:id/known-host/trust` | 提交已确认的 `expectedFingerprint`，重新握手一致后才写入 `ssh_known_hosts`；指纹或目标变化则拒绝 |
 | `POST /api/ssh-hosts/:id/known-host/reset` | 忘掉这台主机这个端口的钥匙 |
 | `GET /api/ssh-hosts/tunnels` | 全部隧道（运行中 + 最近结束） |
 | `GET·POST /api/ssh-hosts/:id/tunnels` | 列出 / 新建一条本地转发 |

@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { and, asc, eq } from "drizzle-orm";
+import { drizzle as pgDrizzle } from "drizzle-orm/bun-sql";
 import { cleanDb, readTestMessageContent } from "../../../tests/setup";
 import {
 	backgroundTasks,
@@ -12,8 +13,11 @@ import {
 } from "../../db/schema";
 import * as workerRead from "../../db/worker-read";
 import { narratorTraitsLock } from "../../lib/async-mutex";
+import { drainCommunicationWork } from "../agent-runtime/async-work";
 import { MAILBOX_LIMITS as L } from "../agent-runtime/limits";
 import { createMailboxStore } from "../agent-runtime/mailbox";
+import { createPostgresRuntimeQueue } from "../agent-runtime/postgres-runtime-queue";
+import type { PublicationClock } from "../agent-runtime/publication";
 import { backgroundOccupancyStore } from "../background-occupancy-store";
 import { getNarratorWorkerTestDb } from "./narrator-worker-fixture";
 
@@ -22,9 +26,11 @@ const { db, sqlite } = fixture;
 await fixture.ready;
 mock.module("../../db", () => ({ db, sqlite, activeDatabaseBackend: "sqlite" }));
 const { backgroundTaskService: tasks } = await import("../background-task-service");
-const { runtimePublication: publisher, createRuntimePublicationService } = await import(
-	"../agent-runtime/publication"
-);
+const {
+	runtimePublication: publisher,
+	createRuntimePublicationService,
+	createPgPublicationService,
+} = await import("../agent-runtime/publication");
 publisher.stop(); // Tests explicitly step the production worker; no clock races.
 tasks.setBroadcastFnForTests(() => {});
 const mailbox = createMailboxStore(db);
@@ -134,6 +140,154 @@ test("transferred terminal notice still wakes its idle recipient when Worker met
 		read.mockRestore();
 	}
 });
+
+/** Drive the production scheduler; the PG facade uses an async port over this SQLite fixture. */
+function scheduledPublication(backend: "sqlite" | "postgres") {
+	const ticks: Array<{ delay: number; callback: () => void; cancelled: boolean }> = [];
+	const delays: number[] = [];
+	const clock: PublicationClock = {
+		after(delay, callback) {
+			const tick = { delay, callback, cancelled: false };
+			ticks.push(tick);
+			return () => {
+				tick.cancelled = true;
+			};
+		},
+	};
+	const sqliteService = createRuntimePublicationService(db, clock);
+	const store = sqliteService.store;
+	let service: Pick<typeof sqliteService, "schedule" | "stop" | "setWake"> = sqliteService;
+	if (backend === "postgres") {
+		sqliteService.stop();
+		// drizzle.mock provides a typed handle without opening any connection. The real
+		// PG builder is preserved; only its execution result is supplied by the fixture.
+		const queue = createPostgresRuntimeQueue(pgDrizzle.mock());
+		const list = queue.outbox.listPending.bind(queue.outbox);
+		spyOn(queue.outbox, "listPending").mockImplementation((options, tx) => {
+			const query = list(options, tx);
+			spyOn(query, "execute").mockImplementation(() => store.listPending(options));
+			return query;
+		});
+		spyOn(queue.outbox, "transferNext").mockImplementation(async (recipient, kind) =>
+			store.transferNext(recipient, kind),
+		);
+		service = createPgPublicationService(queue, clock);
+	}
+	service.setWake(undefined);
+	return {
+		service,
+		store,
+		delays,
+		pendingTicks: () => ticks.filter((tick) => !tick.cancelled).length,
+		async tick() {
+			let tick = ticks.shift();
+			while (tick?.cancelled) tick = ticks.shift();
+			if (!tick) throw new Error("No publication tick scheduled");
+			delays.push(tick.delay);
+			tick.callback();
+			await drainCommunicationWork();
+		},
+	};
+}
+
+function seedPublicationPages(
+	store: ReturnType<typeof createRuntimePublicationService>["store"],
+	blocked: number,
+) {
+	db.insert(narrators).values({ id: "ready-recipient", createdAt: time, updatedAt: time }).run();
+	fill("bash");
+	db.transaction((tx) => {
+		for (let index = 0; index <= blocked; index++) {
+			const run = {
+				producerKind: "bash" as const,
+				taskId: `page-task-${index}`,
+				logicalRunId: `page-run-${index}`,
+				recipientId: index < blocked ? "parent" : "ready-recipient",
+			};
+			store.reserveRunSlots(run, {}, tx);
+			store.commitIntent(
+				{ ...run, eventKind: "completed", summary: "ready", resultRef: "result" },
+				tx,
+			);
+			tx.update(runtimePublicationOutbox)
+				.set({ id: `page-${String(index).padStart(5, "0")}` })
+				.where(eq(runtimePublicationOutbox.logicalRunId, run.logicalRunId))
+				.run();
+		}
+	});
+}
+
+for (const backend of ["sqlite", "postgres"] as const) {
+	test(`${backend} publisher reaches recipient 601 beyond full pages and stops without spinning`, async () => {
+		const worker = scheduledPublication(backend);
+		const read = spyOn(worker.store, "listPending");
+		try {
+			seedPublicationPages(worker.store, 600);
+			worker.service.schedule();
+			for (let page = 0; page < 7; page++) await worker.tick();
+			expect(worker.delays).toEqual(Array(7).fill(0));
+			expect(read).toHaveBeenCalledTimes(7);
+			expect(worker.pendingTicks()).toBe(0);
+			expect(
+				db
+					.select()
+					.from(narratorBufferedMessages)
+					.where(eq(narratorBufferedMessages.narratorId, "ready-recipient"))
+					.all(),
+			).toHaveLength(1);
+			expect(db.select().from(runtimePublicationOutbox).all()).toHaveLength(600);
+		} finally {
+			worker.service.stop();
+			read.mockRestore();
+		}
+	});
+
+	test(`${backend} publisher resets the storage-error budget after successful pages`, async () => {
+		const worker = scheduledPublication(backend);
+		seedPublicationPages(worker.store, 600);
+		const read = spyOn(worker.store, "listPending").mockRejectedValueOnce(
+			new Error("storage unavailable"),
+		);
+		try {
+			worker.service.schedule();
+			await worker.tick();
+			await worker.tick();
+			// A different page fails after progress; its retry starts at the first delay.
+			read.mockRejectedValueOnce(new Error("storage unavailable again"));
+			await worker.tick();
+			for (let page = 0; page < 6; page++) await worker.tick();
+			expect(worker.delays).toEqual([0, 100, 0, 100, 0, 0, 0, 0, 0]);
+			expect(worker.pendingTicks()).toBe(0);
+			expect(
+				db
+					.select()
+					.from(narratorBufferedMessages)
+					.where(eq(narratorBufferedMessages.narratorId, "ready-recipient"))
+					.all(),
+			).toHaveLength(1);
+		} finally {
+			worker.service.stop();
+			read.mockRestore();
+		}
+	});
+
+	test(`${backend} publisher bounds persistent storage errors`, async () => {
+		const worker = scheduledPublication(backend);
+		const read = spyOn(worker.store, "listPending").mockRejectedValue(
+			new Error("storage unavailable"),
+		);
+		try {
+			worker.service.schedule();
+			for (let attempt = 0; attempt <= L.claimMaxAttempts; attempt++) await worker.tick();
+			expect(read).toHaveBeenCalledTimes(L.claimMaxAttempts + 1);
+			expect(worker.pendingTicks()).toBe(0);
+			expect(worker.delays).toEqual([0, 100, 200, 400, 800, 1000]);
+		} finally {
+			worker.service.stop();
+			read.mockRestore();
+		}
+	});
+}
 
 describe("atomic background agent registration", () => {
 	const create = () =>

@@ -38,7 +38,13 @@ import {
 	resolveCommunicationSendTargets,
 	sendSubagentMessageDetailed,
 } from "../agent-communication";
-import { setRunHold } from "../agent-runtime/ownership";
+import {
+	getExecutionOwner,
+	setExecutionSuspended,
+	setRunControl,
+	setRunHold,
+	tryClaimExecution,
+} from "../agent-runtime/ownership";
 import {
 	compileDelegationPolicy,
 	isRuntimeToolAllowed,
@@ -75,6 +81,7 @@ afterEach(async () => {
 	resetTraitLayerCaches();
 	resetNestedSubagentRoots();
 	for (const id of created) {
+		getExecutionOwner(id)?.release();
 		setRunHold(id, undefined);
 		backgroundTaskService.unregisterAbortController(id);
 	}
@@ -562,7 +569,117 @@ describe("approvals reach the root", () => {
 	});
 });
 
+function parkedRun(id: string, cancel = new AbortController()) {
+	const owner = tryClaimExecution(id, "run");
+	if (!owner) throw new Error("Fixture already owns an execution");
+	const wakes: string[] = [];
+	setRunControl(owner, {
+		startedAt: Date.now(),
+		cancel,
+		timedOut: false,
+		terminal: Promise.withResolvers<import("../agent-runtime/ownership").RunResult>().promise,
+		wake: (reason) => wakes.push(reason),
+	});
+	setExecutionSuspended(owner, true);
+	return { cancel, wakes };
+}
+
 describe("stop and restart", () => {
+	test("idle helpers with a suspended owner are stopped, completed and uncontrolled sessions survive", async () => {
+		const { worker, helper, helperSibling } = await tree();
+		await narratorService.updateStatus(helper, "idle");
+		const live = parkedRun(helper);
+		const held = parkedRun(helperSibling);
+		await narratorService.updateStatus(helperSibling, "idle");
+		setRunHold(helperSibling, { released: false });
+		const completed = await subagent(worker, "general");
+		const completedTask = await backgroundRun(worker, completed);
+		await db
+			.update(backgroundTasks)
+			.set({ status: "completed" })
+			.where(eq(backgroundTasks.id, completed));
+		await narratorService.updateStatus(completed, "idle");
+		const unrelated = await subagent(worker, "general");
+		const unrelatedTask = await backgroundRun(worker, unrelated);
+		const row = await narratorService.getById(unrelated);
+		const { readRuntimeRegistrationColumn } = await import(
+			"../../lib/validators/runtime-registration"
+		);
+		const registration = readRuntimeRegistrationColumn(row.runtimeRegistrationJson);
+		if (!registration) throw new Error("Missing fixture registration");
+		await db
+			.update(narrators)
+			.set({ runtimeRegistrationJson: { ...registration, controller: undefined } })
+			.where(eq(narrators.id, unrelated));
+		expect(await stopSubagentHelpers(worker, "test")).toBe(1);
+		expect(live.cancel.signal.aborted).toBe(true);
+		expect(live.wakes).toEqual(["cancel"]);
+		expect(held.cancel.signal.aborted).toBe(false);
+		expect(completedTask.signal.aborted).toBe(false);
+		expect(unrelatedTask.signal.aborted).toBe(false);
+	});
+
+	test("helper takeover during the task lookup prevents both task and run cancellation", async () => {
+		const { worker, helper } = await tree();
+		const task = await backgroundRun(worker, helper);
+		const live = parkedRun(helper, task);
+		await narratorService.updateStatus(helper, "idle");
+		const get = backgroundTaskService.getById.bind(backgroundTaskService);
+		const read = spyOn(backgroundTaskService, "getById").mockImplementation(async (...args) => {
+			const row = await get(...args);
+			if (args[0] === helper) setRunHold(helper, { released: false });
+			return row;
+		});
+		try {
+			expect(await stopSubagentHelpers(worker, "test")).toBe(0);
+			expect(task.signal.aborted).toBe(false);
+			expect(live.wakes).toEqual([]);
+			expect((await get(helper))?.status).toBe("running");
+		} finally {
+			read.mockRestore();
+		}
+	});
+
+	test.each([
+		"takeover",
+		"grant revoked",
+		"task completed during takeover",
+	] as const)("Stop refuses %s after authorization but before cancellation", async (race) => {
+		const { primary, worker } = await tree();
+		const task = await backgroundRun(primary, worker);
+		const live = parkedRun(worker, task);
+		const get = backgroundTaskService.getById.bind(backgroundTaskService);
+		let reads = 0;
+		const read = spyOn(backgroundTaskService, "getById").mockImplementation(async (...args) => {
+			const row = await get(...args);
+			if (args[0] === worker && ++reads === 2) {
+				if (race === "grant revoked") {
+					await db
+						.update(narrators)
+						.set({ runtimeRegistrationJson: null })
+						.where(eq(narrators.id, worker));
+				} else setRunHold(worker, { released: false });
+				if (race === "task completed during takeover" && row)
+					return { ...row, status: "completed" };
+			}
+			return row;
+		});
+		try {
+			const { stopTool } = await import("../../lib/agent/tools/stop");
+			const result = await stopTool.execute({ type: "agent", id: worker }, ctx(primary));
+			expect(result.isError).toBe(true);
+			expect(result.output).toContain(
+				race === "grant revoked" ? "not a direct child" : "taken over",
+			);
+			expect(reads).toBe(2);
+			expect(task.signal.aborted).toBe(false);
+			expect(live.wakes).toEqual([]);
+			expect((await get(worker))?.status).toBe("running");
+		} finally {
+			read.mockRestore();
+		}
+	});
+
 	test("stopping a worker stops its helpers, except one a person has taken over", async () => {
 		const { primary, worker, sibling, helper, helperSibling } = await tree();
 		for (const id of [sibling, helper, helperSibling])
@@ -779,7 +896,11 @@ describe("review round 1", () => {
 			await writeFile(join(root, "general", "SUBAGENT.md"), file("General"));
 			await mkdir(outside, { recursive: true });
 			await writeFile(join(outside, "SUBAGENT.md"), file("explore"));
-			await symlink(outside, join(root, "explore"));
+			await symlink(
+				outside,
+				join(root, "explore"),
+				process.platform === "win32" ? "junction" : "dir",
+			);
 
 			// A failing write moves nothing and leaves the original untouched.
 			const failing = await service.moveAsideReservedTemplates({

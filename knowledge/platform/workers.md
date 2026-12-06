@@ -19,6 +19,11 @@ anchors:
   - server/lib/db-reader-readiness.ts
   - server/lib/db-reader-startup.ts
   - server/lib/compiled-worker.guard.test.ts
+  - server/lib/redaction/worker-client.ts
+  - server/lib/redaction/worker-entry.ts
+  - server/services/data-import-client.ts
+  - server/services/data-import-worker.ts
+  - server/services/data-import-core.ts
   - tests/worker-main-thread-fallback.guard.test.ts
   - server/lib/__tests__/db-reader-readiness.test.ts
   - server/lib/__tests__/db-reader-startup.test.ts
@@ -61,6 +66,9 @@ verified_at: fac3988333435e3fc3b5a4a6ace226c72ce14745
 - 其他使用 `WorkerPool` 的地方：gen-ui 编译、git 行统计、大纲文本编辑、编辑器文档任务、前缀快照、历史重写、token 重算等（`grep WorkerPool server`）。
 - 其他隔离形态：只读完整性探测与快照构建用独立子进程，在 `server/index.ts` 中于 `./main` 之前分流；启动状态页用 Worker 线程。
 - 发送附件的稳定 SHA256 由 `attachment-digest-worker.ts` 计算，客户端限制并发、排队、字节、超时和取消；上传 stage 保存摘要以便已消费后的提交对账。Worker 创建、就绪、执行、退出、禁用或超时失败均明确失败，不在 HTTP 主线程重算；入口也登记到编译清单并有真实编译产物测试。
+
+- 隐私脱敏匹配与自定义正则校验由 `redaction/worker-client.ts` 的并发 1、有界队列 Worker 完成；输入/输出/结构/时间均有限制，超时销毁执行 Worker，任何失败均不发送原文。
+- 快照导入的数据库合并在 `data-import-worker.ts` 的单次 Worker 中执行，写连接经 `openDatabase` 保留测试数据库隔离守卫。主线程协调设置保存和提交确认；未确认提交结果不重放原 token。主线程不导入数据库合并核心。
 
 ## 从哪读起
 - `server/lib/worker-runtime/pool.ts`、`queue.ts`、`lifecycle.ts`：通用运行时。

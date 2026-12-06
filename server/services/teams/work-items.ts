@@ -49,9 +49,10 @@ import {
 	type TeamWorkEventKind,
 	type TeamWorkItemState,
 } from "@shared/project-teams";
-import { and, asc, desc, eq, gte, inArray, isNotNull, notInArray } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, notInArray } from "drizzle-orm";
 import { activeDatabaseBackend, db } from "../../db";
 import {
+	narratorMessages,
 	narrators,
 	narratorWorktreeResources,
 	projectTeams,
@@ -103,8 +104,6 @@ export interface WorkActor {
 	id: string | null;
 }
 
-/** How long one check-in event is looked back for at startup (the longest delay). */
-const CHECKIN_LOOKBACK_MS = TEAM_CHECKIN_MAX_MINUTES * 60_000;
 /** Retries of an isolated item's cleanup while its subagent's run is still unwinding. */
 const SETTLE_RETRY_DELAYS_MS = [250, 1000, 3000, 10_000] as const;
 const SETTLE_BLOCKERS_TO_RETRY = new Set([
@@ -2018,6 +2017,8 @@ const realClock: CheckinClock = {
 };
 
 export interface CheckinWakeInput {
+	/** Stable event/message identity, preserved across retries and restarts. */
+	eventId: string;
 	teamId: string;
 	minutes: number;
 	note: string | null;
@@ -2030,6 +2031,7 @@ type CheckinWake = (input: CheckinWakeInput) => Promise<void>;
 interface PendingCheckin {
 	eventId: string;
 	cancel: () => void;
+	running: boolean;
 }
 
 /** Pinned across `--hot` reloads: one map of pending timers, one lifecycle subscription. */
@@ -2073,11 +2075,17 @@ export function setCheckinSeamsForTests(seams: {
 }
 
 export function resetCheckinsForTests(): void {
+	checkins.controller.abort();
 	for (const pending of checkins.pending.values()) pending.cancel();
 	checkins.pending.clear();
 	checkins.stopped = false;
 	checkins.controller = new AbortController();
 	checkins.failed = false;
+}
+
+/** Wait for admitted deliveries, without advancing or running scheduled retry timers. */
+export async function drainCheckinsForTests(): Promise<void> {
+	while (checkins.pendingWork.size) await Promise.allSettled([...checkins.pendingWork]);
 }
 
 /** Pending check-ins (tests and status). */
@@ -2094,20 +2102,60 @@ export function cancelCheckin(teamId: string): boolean {
 	return true;
 }
 
-async function defaultCheckinWake(input: CheckinWakeInput, signal: AbortSignal): Promise<void> {
-	if (signal.aborted) return;
+class CheckinDeliveryCancelled extends Error {}
+
+/** A durable acknowledgement is written only after the delivery accepts this identity. */
+function acknowledgeCheckin(input: CheckinWakeInput): void {
+	db.insert(teamWorkEvents)
+		.values({
+			id: `team-checkin-ack:${input.eventId}`,
+			teamId: input.teamId,
+			workItemId: null,
+			kind: "team.checkin",
+			actorKind: "system",
+			actorId: null,
+			detailJson: { fired: input.eventId },
+			createdAt: new Date(checkins.clock.now()).toISOString(),
+		})
+		.onConflictDoNothing({ target: teamWorkEvents.id })
+		.run();
+}
+
+async function defaultCheckinWake(
+	input: CheckinWakeInput,
+	assertCurrent: () => void,
+): Promise<void> {
 	const { checkinText } = await import("../../lib/prompts/team-lead");
-	if (signal.aborted) return;
-	const text = checkinText(input.locale === "zh-CN" ? "zh-CN" : "en", input.minutes, input.note);
-	const { deliverInjection } = await import("../narrator-injection");
-	if (signal.aborted) return;
+	const { deliverInjection, wakeIdleAfterDelivery } = await import("../narrator-injection");
+	assertCurrent();
+	const locale = input.locale === "zh-CN" ? "zh-CN" : "en";
+	const messageId = `team-checkin:${input.eventId}`;
+	const existing = db
+		.select({ id: narratorMessages.id })
+		.from(narratorMessages)
+		.where(and(eq(narratorMessages.id, messageId), eq(narratorMessages.narratorId, input.teamId)))
+		.get();
+	const executionPrincipal = { version: 1 as const, userId: input.userId };
+	if (existing) {
+		// A crash after persistence but before acknowledgement owes only the wake/ack.
+		await wakeIdleAfterDelivery(input.teamId, locale, executionPrincipal);
+		return;
+	}
+	const text = checkinText(locale, input.minutes, input.note);
 	await deliverInjection(input.teamId, {
+		messageId,
 		content: text,
 		source: "team_checkin",
 		body: { kind: "prose", text },
 		schedule: "wakeIfIdle",
+		locale,
 		createdBy: input.userId,
-		executionPrincipal: { version: 1, userId: input.userId },
+		executionPrincipal,
+		// Admission and message persistence can yield. Stop/replacement/archive must
+		// still roll back the message when they win before its transaction commits.
+		onPersist: () => {
+			assertCurrent();
+		},
 	});
 }
 
@@ -2123,40 +2171,57 @@ function teamIsActive(teamId: string): boolean {
 	return row?.status === "active" && row.coordinator !== "archived";
 }
 
-function arm(eventId: string, dueAt: number, input: CheckinWakeInput): void {
+function arm(
+	eventId: string,
+	dueAt: number,
+	input: Omit<CheckinWakeInput, "eventId">,
+	retry = 0,
+): void {
 	const { teamId } = input;
 	const signal = checkins.controller.signal;
 	if (checkins.stopped || signal.aborted) return;
 	checkins.pending.get(teamId)?.cancel();
-	const cancel = checkins.clock.after(Math.max(0, dueAt - checkins.clock.now()), () => {
-		if (checkins.stopped || signal.aborted) return;
-		const current = checkins.pending.get(teamId);
-		if (current?.eventId !== eventId) return;
-		checkins.pending.delete(teamId);
-		try {
-			// Archived or deleted meanwhile: nothing to wake.
-			if (!teamIsActive(teamId)) return;
-			recordWorkEvent(db, {
-				teamId,
-				workItemId: null,
-				kind: "team.checkin",
-				actor: { kind: "system", id: null },
-				detail: { fired: eventId },
-			});
-		} catch (error) {
-			logger.warn("Team check-in could not fire", { teamId, error: String(error) });
-			return;
-		}
-		void trackTeamLifecycleWork(
-			Promise.resolve().then(() => {
-				if (signal.aborted) return;
-				return checkins.wake ? checkins.wake(input) : defaultCheckinWake(input, signal);
-			}),
-		).catch((error) => {
-			logger.warn("Team check-in wake failed", { teamId, error: String(error) });
+	const pending: PendingCheckin = { eventId, cancel: () => {}, running: false };
+	const isCurrent = () =>
+		!checkins.stopped && !signal.aborted && checkins.pending.get(teamId) === pending;
+	const assertCurrent = () => {
+		if (!isCurrent() || !teamIsActive(teamId)) throw new CheckinDeliveryCancelled();
+	};
+	pending.cancel = checkins.clock.after(Math.max(0, dueAt - checkins.clock.now()), () => {
+		if (!isCurrent() || pending.running) return;
+		pending.running = true;
+		const delivery = { ...input, eventId };
+		const work = Promise.resolve().then(async () => {
+			try {
+				assertCurrent();
+				if (checkins.wake) await checkins.wake(delivery);
+				else await defaultCheckinWake(delivery, assertCurrent);
+				assertCurrent();
+				acknowledgeCheckin(delivery);
+			} catch (error) {
+				// These paths retain the durable intent for restart/unarchive, without
+				// claiming that a skipped wake succeeded or marking shutdown as failed.
+				if (!(error instanceof CheckinDeliveryCancelled)) throw error;
+			}
 		});
+		void trackTeamLifecycleWork(work).then(
+			() => {
+				if (checkins.pending.get(teamId) === pending) checkins.pending.delete(teamId);
+			},
+			(error) => {
+				logger.warn("Team check-in wake failed", { teamId, error: String(error) });
+				if (!isCurrent()) return;
+				// Retry the same durable identity, with a bounded delay and one timer per team.
+				arm(
+					eventId,
+					checkins.clock.now() + Math.min(1_000 * 2 ** retry, 60_000),
+					input,
+					Math.min(retry + 1, 6),
+				);
+			},
+		);
 	});
-	checkins.pending.set(teamId, { eventId, cancel });
+	checkins.pending.set(teamId, pending);
 }
 
 /**
@@ -2214,11 +2279,11 @@ export function scheduleCheckin(input: {
 	return { dueAt, replaced };
 }
 
-/** Check-in events of one team a restart looks at (newest first, within the last day). */
+/** Indexed check-in events of one team a restart looks at, newest first. */
 const CHECKIN_REARM_SCAN = 200;
 
 /**
- * Re-arm one team's pending check-in of the last day; true when one was armed.
+ * Re-arm one team's latest pending check-in, including after a long outage.
  *
  * Pending is decided by references, never by which row sorts last: events written in the same
  * millisecond have no order. A scheduling event (`dueAt`) is pending unless a firing names it
@@ -2229,17 +2294,10 @@ export function rearmCheckin(teamId: string): boolean {
 	if (checkins.stopped || activeDatabaseBackend !== "sqlite" || checkins.pending.has(teamId))
 		return false;
 	if (!teamIsActive(teamId)) return false;
-	const since = new Date(checkins.clock.now() - CHECKIN_LOOKBACK_MS).toISOString();
 	const rows = db
 		.select({ id: teamWorkEvents.id, detail: teamWorkEvents.detailJson })
 		.from(teamWorkEvents)
-		.where(
-			and(
-				eq(teamWorkEvents.teamId, teamId),
-				eq(teamWorkEvents.kind, "team.checkin"),
-				gte(teamWorkEvents.createdAt, since),
-			),
-		)
+		.where(and(eq(teamWorkEvents.teamId, teamId), eq(teamWorkEvents.kind, "team.checkin")))
 		.orderBy(desc(teamWorkEvents.createdAt), desc(teamWorkEvents.id))
 		.limit(CHECKIN_REARM_SCAN)
 		.all();
@@ -2271,9 +2329,9 @@ export function rearmCheckin(teamId: string): boolean {
 }
 
 /**
- * Re-arm the check-ins a restart dropped: per active team, its newest `team.checkin` event of
- * the last day, unless that event is a firing. A due time already passed fires at once.
- * Bounded: at most 500 teams, and per team a `(team_id, created_at)` range of one day.
+ * Re-arm the check-ins a restart dropped. A due time already passed fires at once;
+ * downtime does not expire an unacknowledged delivery. Bounded to 500 active teams
+ * and the latest CHECKIN_REARM_SCAN indexed check-in records per team.
  */
 export function rearmCheckins(): number {
 	if (checkins.stopped || activeDatabaseBackend !== "sqlite") return 0;

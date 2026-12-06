@@ -1,6 +1,6 @@
 import { applyMcpLoadingPatch } from "@shared/mcp-loading-mode";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { api } from "../lib/api";
 import i18n from "../lib/i18n";
 import { reportMutationError } from "../lib/query-client";
@@ -176,6 +176,14 @@ export function useAuthorizeMcpServer() {
 		onError: (err) => reportMutationError(err),
 	});
 	const { mutate } = mutation;
+	const timersRef = useRef<Set<number>>(new Set());
+	useEffect(() => {
+		const timers = timersRef.current;
+		return () => {
+			for (const timer of timers) window.clearInterval(timer);
+			timers.clear();
+		};
+	}, []);
 	const authorize = useCallback(
 		(id: string) => {
 			const popup = window.open("about:blank", "_blank");
@@ -193,11 +201,14 @@ export function useAuthorizeMcpServer() {
 						return;
 					}
 					popup.location.href = result.authorizationUrl;
+					const startedAt = Date.now();
 					const timer = window.setInterval(() => {
-						if (!popup.closed) return;
+						if (!popup.closed && Date.now() - startedAt < 10 * 60_000) return;
 						window.clearInterval(timer);
-						void refresh();
+						timersRef.current.delete(timer);
+						if (popup.closed) void refresh();
 					}, 1000);
+					timersRef.current.add(timer);
 				},
 				onError: () => popup?.close(),
 			});

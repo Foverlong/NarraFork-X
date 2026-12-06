@@ -79,6 +79,7 @@ export const ADMIN_PATHS: ReadonlySet<string> = new Set([
 	"/settings/agent",
 	// 提示词 (prompt) settings: instance-wide, admin-only.
 	"/settings/prompts",
+	"/settings/redaction",
 	"/settings/authentication",
 	"/settings/oauth-apps",
 	"/settings/users",
@@ -137,6 +138,7 @@ const instanceItems: readonly SettingsNavItem[] = [
 	{ to: "/settings/models", labelKey: "modelsSection", Icon: IconCpu },
 	{ to: "/settings/agent", labelKey: "agentSection", Icon: IconBrain },
 	{ to: "/settings/prompts", labelKey: "promptsSection", Icon: IconFileText },
+	{ to: "/settings/redaction", labelKey: "redactionSection", Icon: IconShieldLock },
 	{ to: "/settings/search", labelKey: "searchSection", Icon: IconSearch },
 	{ to: "/settings/proxy", labelKey: "proxyManagementSection", Icon: IconShield },
 	{ to: "/settings/workspace", labelKey: "workspaceAndContainersSection", Icon: IconBox },

@@ -303,13 +303,27 @@ export async function scanSshKnownHost(
 
 export async function trustSshKnownHost(
 	id: string,
-	options: { timeoutMs?: number } = {},
+	options: { expectedFingerprint: string; timeoutMs?: number },
 ): Promise<SshKnownHostState> {
+	if (!options || !/^SHA256:[A-Za-z0-9+/]{43}$/.test(options.expectedFingerprint)) {
+		throw new ValidationError("Confirm the scanned host key fingerprint before trusting it");
+	}
 	const host = getStoredSshHost(id);
 	const observed = await observeHostKeyFingerprint(
 		host,
 		options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS,
 	);
+	const current = getStoredSshHost(id);
+	if (
+		current.host !== host.host ||
+		current.port !== host.port ||
+		observed !== options.expectedFingerprint
+	) {
+		throw new ValidationError(
+			"SSH host key or target changed after scanning; scan and confirm it again",
+			"SSH_HOST_KEY_CHANGED",
+		);
+	}
 	trustKnownHostFingerprint({ host: host.host, port: host.port, fingerprint: observed });
 	return getSshKnownHostState(id);
 }

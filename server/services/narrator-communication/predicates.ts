@@ -1,4 +1,5 @@
-import type { NarratorPrincipal } from "../narrator-acl";
+type NarratorPrincipal = { userId: string; isAdmin: boolean };
+
 import { narratorReadableText, narratorWritableText, projectReadableText } from "../read/acl-sql";
 
 export function communicationProjectReadableText(alias: string): string {

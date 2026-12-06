@@ -364,7 +364,7 @@ export class LocalStorage implements StorageBackend {
 					if (entry.isDirectory()) {
 						walk(entryPath);
 					} else {
-						results.push(relative(this.baseDir, entryPath));
+						results.push(relative(this.baseDir, entryPath).replaceAll("\\", "/"));
 					}
 				}
 			} catch {
@@ -377,7 +377,7 @@ export class LocalStorage implements StorageBackend {
 			if (stat.isDirectory()) {
 				walk(fullPath);
 			} else {
-				results.push(relative(this.baseDir, fullPath));
+				results.push(relative(this.baseDir, fullPath).replaceAll("\\", "/"));
 			}
 		} catch {
 			// ignore

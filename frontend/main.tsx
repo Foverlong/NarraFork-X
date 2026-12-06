@@ -20,6 +20,7 @@ import "@mantine/tiptap/styles.css";
  * would win over it and silently disable OLED). See the stylesheet's header.
  */
 import "@frontend/styles/tokens.css";
+import "@frontend/styles/surfaces.css";
 import "@frontend/styles/background.css";
 // Patches a Mantine Slider layout detail: mark labels must not widen the
 // scroll container they sit in. Global because every `marks` slider needs it —

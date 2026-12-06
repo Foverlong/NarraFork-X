@@ -34,7 +34,7 @@ export function EntryPageFrame({
 			</Container>
 		);
 	}
-	if (!entry.data) {
+	if (entry.isError || !entry.data) {
 		return (
 			<Container size="lg" py="lg">
 				<Paper withBorder p="xl" radius="md" ta="center">

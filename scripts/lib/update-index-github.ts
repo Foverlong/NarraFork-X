@@ -6,6 +6,7 @@ import { isValidGitHubRepository } from "../../shared/github-repository";
 import { parseReleasePatchName, validateReleasePatchMetadata } from "../../shared/release-patch";
 import { compareReleaseVersions, isValidReleaseVersion } from "../../shared/release-version";
 import {
+	assertUpdateIndexPlatformCoverage,
 	MAX_UPDATE_INDEX_BYTES,
 	MAX_UPDATE_NOTES_BYTES,
 	mergeUpdateIndex,
@@ -594,7 +595,9 @@ export async function publishUpdateIndex(options: {
 		let index: UpdateIndexV1 | null = null;
 		for (const entry of bootstrap) index = mergeUpdateIndex(index, entry, repository);
 		// Bootstrap assembles several records, but publishes one catalog generation.
-		return { ...mergeUpdateIndex(index, current, repository), generation: 1 };
+		const merged = mergeUpdateIndex(index, current, repository);
+		assertUpdateIndexPlatformCoverage(index, merged);
+		return { ...merged, generation: 1 };
 	}
 	async function blob(content: string): Promise<string> {
 		const result = await write("git/blobs", "POST", { content, encoding: "utf-8" });
@@ -618,6 +621,7 @@ export async function publishUpdateIndex(options: {
 		const priorNotes = before?.releases.find((entry) => entry.version === current.version)?.notes;
 		const incoming = !current.notes && priorNotes ? { ...current, notes: priorNotes } : current;
 		const index = before ? mergeUpdateIndex(before, incoming, repository) : await initial();
+		assertUpdateIndexPlatformCoverage(before, index);
 		const oldNotes =
 			head && notes ? await readFile(notes.path, head, MAX_UPDATE_NOTES_BYTES) : null;
 		if (notes && oldNotes !== null && oldNotes !== notes.content)

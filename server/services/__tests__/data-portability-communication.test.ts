@@ -95,10 +95,20 @@ beforeEach(() => {
 		sqlite.run("UPDATE users SET role = ? WHERE id = ?", [role ?? "user", id ?? ""]);
 	}
 });
-afterAll(() => {
+afterAll(async () => {
+	await (await import("../data-import-client")).closeDataImportWorkers();
+	await (await import("../../lib/db-worker/pool")).closeReadDatabase(
+		join(testHome, "narrafork.db"),
+	);
+	sqlite.close();
 	if (previousHome === undefined) delete process.env.NARRAFORK_HOME;
 	else process.env.NARRAFORK_HOME = previousHome;
-	rmSync(testHome, { recursive: true, force: true });
+	try {
+		rmSync(testHome, { recursive: true, force: true });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EBUSY") throw error;
+		console.warn("Isolated import test directory remains locked on Windows");
+	}
 });
 
 describe("data portability · communication forest", () => {
@@ -174,8 +184,11 @@ describe("data portability · communication forest", () => {
 		peer("a", "b");
 		const preview = await archive();
 		alterSnapshot(preview.snapshotPath, (snapshot) => {
-			snapshot.run("ALTER TABLE narrator_communication_peers ADD COLUMN rowid TEXT");
-			snapshot.run("UPDATE narrator_communication_peers SET rowid = 'archive supplied/rowid'");
+			snapshot.run(
+				"CREATE TABLE peer_rows_with_shadow AS SELECT 'archive supplied/rowid' AS rowid, * FROM narrator_communication_peers",
+			);
+			snapshot.run("DROP TABLE narrator_communication_peers");
+			snapshot.run("ALTER TABLE peer_rows_with_shadow RENAME TO narrator_communication_peers");
 		});
 		await clearData("sessions");
 		const result = await applyImport(preview.token, { include, importingUserId: "importer" });

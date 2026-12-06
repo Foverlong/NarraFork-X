@@ -298,3 +298,40 @@ export function parseUpdateNotes(
 		notes: n.notes as UpdateNotesV1["notes"],
 	};
 }
+
+/** A partially published target cannot hide an older verified binary for this platform. */
+export function selectPlatformUpdateRelease(
+	index: UpdateIndexV1,
+	channel: "stable" | "beta",
+	platform: string,
+): UpdateIndexRelease | undefined {
+	return [...index.releases]
+		.filter(
+			(release) =>
+				(channel === "beta" || !release.prerelease) &&
+				release.files.some((file) => file.platform === platform),
+		)
+		.sort(precedence)[0];
+}
+
+/** Keep v1 readers viable: advancing a channel cannot withdraw a previously supported platform. */
+export function assertUpdateIndexPlatformCoverage(
+	before: UpdateIndexV1 | null,
+	after: UpdateIndexV1,
+): void {
+	if (!before) return;
+	for (const channel of ["stable", "beta"] as const) {
+		const previous = before.releases.find(
+			(release) => release.version === before.channels[channel],
+		);
+		const current = after.releases.find((release) => release.version === after.channels[channel]);
+		if (!previous || !current || compareReleaseVersions(current.version, previous.version) <= 0)
+			continue;
+		const platforms = new Set(current.files.map((file) => file.platform));
+		if (previous.files.some((file) => !platforms.has(file.platform))) {
+			throw new Error(
+				"Canonical update channel cannot drop platforms; use a standalone platform rebuild",
+			);
+		}
+	}
+}
