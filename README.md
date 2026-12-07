@@ -12,23 +12,23 @@ NarraFork-X 基于 [NarraFork](https://github.com/NarraFork/NarraFork) 持续维
 
 ## 本分支的功能与版本
 
-**当前源码版本为 v0.9.21，配套 executor 为 0.9.10。** 本轮同步升级主程序与有代码修复的执行器组件，发布通道为 **Beta / Pre-release**。程序文件仍使用 `narrafork-*` 名称，默认数据目录仍为 `~/.narrafork/`。
+**当前发行版为 v0.9.21，配套 executor 为 0.9.10。** 主程序已发布 Windows、Linux、macOS 八个平台安装包，通道为 **Beta / Pre-release**。程序文件仍使用 `narrafork-*` 名称，默认数据目录仍为 `~/.narrafork/`。
 
 ### 已核验的构建状态
 
-以下是本轮功能与修复在版本升级前的验证记录（**2026-12-07**）；v0.9.21 与 executor 0.9.10 的发布流程另行执行构建、原生启动与资产校验：
+**2026-12-07**，主程序 v0.9.21 与 executor 0.9.10 已从源码提交 [`63537e5`](https://github.com/Foverlong/NarraFork-X/commit/63537e54fdf0c25402405524bd536823f8cfa9b4) 完成发布：
 
 | 验证范围 | 提交 | 结果 |
 | --- | --- | --- |
-| CI：静态检查、构建与类型检查、四个测试分片及总门禁 | `63b2d37` | [全部通过](https://github.com/Foverlong/NarraFork-X/actions/runs/47760095424) |
-| 插件：三平台安全、契约、升级回滚、iframe 隔离及发布完整性 | `63b2d37` | [全部通过](https://github.com/Foverlong/NarraFork-X/actions/runs/47760224163) |
-| 远程执行器：Go 检查、交叉构建、Windows 与 macOS 原生回归 | `b5ce187` | [全部通过](https://github.com/Foverlong/NarraFork-X/actions/runs/47659671121)；0.9.10 组件另行构建与验证 |
+| 主程序：全量 CI、八平台构建、原生启动检查、发布包与更新索引 | `63537e5` | [全部通过并已发布](https://github.com/Foverlong/NarraFork-X/actions/runs/47777137503) |
+| 插件：三平台安全、契约、升级回滚、iframe 隔离及发布完整性 | `63537e5` | [全部通过](https://github.com/Foverlong/NarraFork-X/actions/runs/47774922754) |
+| executor：六平台构建与原生启动检查、原产物恢复及公开资产校验 | `63537e5` | [全部通过并已发布](https://github.com/Foverlong/NarraFork-X/actions/runs/47776144092) |
 
-**v0.9.21 与 executor 0.9.10 正在准备发布，下载以 Releases 中已公开的资产为准。** 已有 v0.9.20 及其 Windows 修订包继续保留。下载时请同时核对版本、源码提交和校验值；CI 通过不会自动替换 Release 里的程序。
+**[v0.9.21 主程序](https://github.com/Foverlong/NarraFork-X/releases/tag/v0.9.21) 与 [executor 0.9.10](https://github.com/Foverlong/NarraFork-X/releases/tag/executor-v0.9.10) 均可下载。** 主程序 Release 共 36 项资产，包含八个平台程序、元数据、差分补丁、校验文件及独立远程前端；Beta 更新索引已指向 0.9.21。下载时请核对版本、源码提交与校验值。
 
-### 当前 main 的功能概览
+### 当前版本的功能概览
 
-下表及后文新增功能按当前源码说明；已有 Release 的功能以其构建提交为准。
+下表及后文新增功能对应 v0.9.21；旧 Release 的功能以各自构建提交为准。
 
 | 本分支重点 | 当前提供的能力 |
 | --- | --- |
@@ -65,20 +65,20 @@ NarraFork-X 基于 [NarraFork](https://github.com/NarraFork/NarraFork) 持续维
 
 前往 [Foverlong/NarraFork-X Releases](https://github.com/Foverlong/NarraFork-X/releases)。使用预构建程序不需要安装 Bun；项目和版本管理需要 Git，模型调用需要你自己的供应商账号或 API 凭据。
 
-本次 **v0.9.21** 主程序计划发布以下八个平台目标。发布完成后可从 [v0.9.21 下载页](https://github.com/Foverlong/NarraFork-X/releases/tag/v0.9.21) 的 Assets 获取；尚未公开时，请查看 [已有 Release](https://github.com/Foverlong/NarraFork-X/releases)，不要将旧包当成本轮构建：
+从 [v0.9.21 下载页](https://github.com/Foverlong/NarraFork-X/releases/tag/v0.9.21) 的 Assets 下载，或使用下表中的直达链接：
 
 | 系统与架构 | 文件 |
 | --- | --- |
-| Windows x64 | `narrafork-0.9.21-windows-x64.exe` |
-| Windows x64 baseline | `narrafork-0.9.21-windows-x64-baseline.exe` |
-| Windows ARM64 | `narrafork-0.9.21-windows-arm64.exe` |
-| Linux x64 | `narrafork-0.9.21-linux-x64` |
-| Linux x64 baseline | `narrafork-0.9.21-linux-x64-baseline` |
-| Linux ARM64 | `narrafork-0.9.21-linux-arm64` |
-| macOS Intel | `narrafork-0.9.21-macos-x64` |
-| macOS Apple Silicon | `narrafork-0.9.21-macos-arm64` |
+| Windows x64 | [narrafork-0.9.21-windows-x64.exe](https://github.com/Foverlong/NarraFork-X/releases/download/v0.9.21/narrafork-0.9.21-windows-x64.exe) |
+| Windows x64 baseline | [narrafork-0.9.21-windows-x64-baseline.exe](https://github.com/Foverlong/NarraFork-X/releases/download/v0.9.21/narrafork-0.9.21-windows-x64-baseline.exe) |
+| Windows ARM64 | [narrafork-0.9.21-windows-arm64.exe](https://github.com/Foverlong/NarraFork-X/releases/download/v0.9.21/narrafork-0.9.21-windows-arm64.exe) |
+| Linux x64 | [narrafork-0.9.21-linux-x64](https://github.com/Foverlong/NarraFork-X/releases/download/v0.9.21/narrafork-0.9.21-linux-x64) |
+| Linux x64 baseline | [narrafork-0.9.21-linux-x64-baseline](https://github.com/Foverlong/NarraFork-X/releases/download/v0.9.21/narrafork-0.9.21-linux-x64-baseline) |
+| Linux ARM64 | [narrafork-0.9.21-linux-arm64](https://github.com/Foverlong/NarraFork-X/releases/download/v0.9.21/narrafork-0.9.21-linux-arm64) |
+| macOS Intel | [narrafork-0.9.21-macos-x64](https://github.com/Foverlong/NarraFork-X/releases/download/v0.9.21/narrafork-0.9.21-macos-x64) |
+| macOS Apple Silicon | [narrafork-0.9.21-macos-arm64](https://github.com/Foverlong/NarraFork-X/releases/download/v0.9.21/narrafork-0.9.21-macos-arm64) |
 
-各平台产物须完成独立构建与原生启动验证后公开。也可按下方步骤从源码启动，或参考 [构建指南](docs/BUILD.md) 自行构建。
+各平台产物已通过独立构建与原生启动验证。也可按下方步骤从源码启动，或参考 [构建指南](docs/BUILD.md) 自行构建。
 
 `baseline` 是单独提供的 x64 构建目标；在现代 runner 上通过测试，不等于已覆盖所有旧 CPU。平台要求与签名说明见 [构建指南](docs/BUILD.md) 和 [发布说明](docs/RELEASE.md)。
 

@@ -12,23 +12,23 @@ NarraFork-X is a maintained fork of [NarraFork](https://github.com/NarraFork/Nar
 
 ## This Fork at a Glance
 
-**The current source version is v0.9.21, paired with executor 0.9.10.** This update advances the application and the executor component containing code fixes. The release channel is **Beta / Pre-release**. Executables retain the `narrafork-*` names, and the default data directory remains `~/.narrafork/`.
+**The current release is v0.9.21, paired with executor 0.9.10.** Application binaries are available for eight Windows, Linux and macOS targets on the **Beta / Pre-release** channel. Executables retain the `narrafork-*` names, and the default data directory remains `~/.narrafork/`.
 
 ### Verified Build Status
 
-These are the verification results for this round of features and fixes before the version bump (**December 7, 2026**). The v0.9.21 and executor 0.9.10 release workflows separately build, run native smoke tests and validate assets:
+On **December 7, 2026**, application v0.9.21 and executor 0.9.10 were published from source commit [`63537e5`](https://github.com/Foverlong/NarraFork-X/commit/63537e54fdf0c25402405524bd536823f8cfa9b4):
 
 | Scope | Commit | Result |
 | --- | --- | --- |
-| CI: static checks, build and typecheck, all four test shards and the final gate | `63b2d37` | [All passed](https://github.com/Foverlong/NarraFork-X/actions/runs/47760095424) |
-| Plugins: security on three platforms, contracts, upgrade/rollback, iframe isolation and release integrity | `63b2d37` | [All passed](https://github.com/Foverlong/NarraFork-X/actions/runs/47760224163) |
-| Remote executor: Go checks, cross-builds and native Windows/macOS regressions | `b5ce187` | [All passed](https://github.com/Foverlong/NarraFork-X/actions/runs/47659671121); component 0.9.10 is built and verified separately |
+| Application: full CI, eight platform builds, native smoke checks, release bundle and update index | `63537e5` | [All passed and published](https://github.com/Foverlong/NarraFork-X/actions/runs/47777137503) |
+| Plugins: security on three platforms, contracts, upgrade/rollback, iframe isolation and release integrity | `63537e5` | [All passed](https://github.com/Foverlong/NarraFork-X/actions/runs/47774922754) |
+| Executor: six platform builds and native smoke checks, original artifact recovery and public asset verification | `63537e5` | [All passed and published](https://github.com/Foverlong/NarraFork-X/actions/runs/47776144092) |
 
-**v0.9.21 and executor 0.9.10 are being prepared for publication. Downloads are available only when their Release assets are public.** Existing v0.9.20 and its Windows rebuild remain available. Check the commit and checksum as well as the version; successful CI does not replace Release assets automatically.
+**[Application v0.9.21](https://github.com/Foverlong/NarraFork-X/releases/tag/v0.9.21) and [executor 0.9.10](https://github.com/Foverlong/NarraFork-X/releases/tag/executor-v0.9.10) are available for download.** The application Release has 36 assets covering eight binaries, metadata, delta patches, checksum files and the standalone remote frontend. The Beta update index points to 0.9.21. Check the version, source commit and checksum when downloading.
 
-### Features in Current main
+### Features in This Release
 
-The table and new features described below refer to current source. Features in an existing Release depend on its build commit.
+The table and new features below apply to v0.9.21. Features in older Releases depend on their build commits.
 
 | Focus | Available functionality |
 | --- | --- |
@@ -65,20 +65,20 @@ The table and new features described below refer to current source. Features in 
 
 Open [Foverlong/NarraFork-X Releases](https://github.com/Foverlong/NarraFork-X/releases). Prebuilt executables do not require Bun. Git is required for project and version operations, and model calls require your own provider account or API credentials.
 
-This **v0.9.21** application release is planned for the following eight targets. Once published, download them from Assets on the [v0.9.21 Release page](https://github.com/Foverlong/NarraFork-X/releases/tag/v0.9.21). Until then, consult [existing Releases](https://github.com/Foverlong/NarraFork-X/releases); earlier packages do not contain this round of changes:
+Download from Assets on the [v0.9.21 Release page](https://github.com/Foverlong/NarraFork-X/releases/tag/v0.9.21), or use the direct links below:
 
 | Operating system and architecture | File |
 | --- | --- |
-| Windows x64 | `narrafork-0.9.21-windows-x64.exe` |
-| Windows x64 baseline | `narrafork-0.9.21-windows-x64-baseline.exe` |
-| Windows ARM64 | `narrafork-0.9.21-windows-arm64.exe` |
-| Linux x64 | `narrafork-0.9.21-linux-x64` |
-| Linux x64 baseline | `narrafork-0.9.21-linux-x64-baseline` |
-| Linux ARM64 | `narrafork-0.9.21-linux-arm64` |
-| macOS Intel | `narrafork-0.9.21-macos-x64` |
-| macOS Apple Silicon | `narrafork-0.9.21-macos-arm64` |
+| Windows x64 | [narrafork-0.9.21-windows-x64.exe](https://github.com/Foverlong/NarraFork-X/releases/download/v0.9.21/narrafork-0.9.21-windows-x64.exe) |
+| Windows x64 baseline | [narrafork-0.9.21-windows-x64-baseline.exe](https://github.com/Foverlong/NarraFork-X/releases/download/v0.9.21/narrafork-0.9.21-windows-x64-baseline.exe) |
+| Windows ARM64 | [narrafork-0.9.21-windows-arm64.exe](https://github.com/Foverlong/NarraFork-X/releases/download/v0.9.21/narrafork-0.9.21-windows-arm64.exe) |
+| Linux x64 | [narrafork-0.9.21-linux-x64](https://github.com/Foverlong/NarraFork-X/releases/download/v0.9.21/narrafork-0.9.21-linux-x64) |
+| Linux x64 baseline | [narrafork-0.9.21-linux-x64-baseline](https://github.com/Foverlong/NarraFork-X/releases/download/v0.9.21/narrafork-0.9.21-linux-x64-baseline) |
+| Linux ARM64 | [narrafork-0.9.21-linux-arm64](https://github.com/Foverlong/NarraFork-X/releases/download/v0.9.21/narrafork-0.9.21-linux-arm64) |
+| macOS Intel | [narrafork-0.9.21-macos-x64](https://github.com/Foverlong/NarraFork-X/releases/download/v0.9.21/narrafork-0.9.21-macos-x64) |
+| macOS Apple Silicon | [narrafork-0.9.21-macos-arm64](https://github.com/Foverlong/NarraFork-X/releases/download/v0.9.21/narrafork-0.9.21-macos-arm64) |
 
-Each target must complete its build and native smoke verification before publication. You can also run from source using the steps below or compile a binary with the [Build Guide](docs/BUILD.md).
+Each target has passed its build and native smoke verification. You can also run from source using the steps below or compile a binary with the [Build Guide](docs/BUILD.md).
 
 `baseline` is a separately provided x64 build target. Passing tests on a modern runner does not establish compatibility with every older CPU. See [Build Guide](docs/BUILD.md) and [Release Guide](docs/RELEASE.md) for platform and signing details.
 
