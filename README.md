@@ -12,19 +12,19 @@ NarraFork-X 基于 [NarraFork](https://github.com/NarraFork/NarraFork) 持续维
 
 ## 本分支的功能与版本
 
-**当前软件版本保持为 v0.9.20。** 本轮源码修复与 README 更新不增加版本号。该版本以 **Beta / Pre-release** 发布；程序文件仍使用 `narrafork-*` 名称，默认数据目录仍为 `~/.narrafork/`。
+**当前源码版本为 v0.9.21，配套 executor 为 0.9.10。** 本轮同步升级主程序与有代码修复的执行器组件，发布通道为 **Beta / Pre-release**。程序文件仍使用 `narrafork-*` 名称，默认数据目录仍为 `~/.narrafork/`。
 
 ### 已核验的构建状态
 
-截至 **2026-12-07**，源码提交 [`63b2d37`](https://github.com/Foverlong/NarraFork-X/commit/63b2d379c3394ab3b98cee544772558b1c07ac63) 已完成以下验证：
+以下是本轮功能与修复在版本升级前的验证记录（**2026-12-07**）；v0.9.21 与 executor 0.9.10 的发布流程另行执行构建、原生启动与资产校验：
 
 | 验证范围 | 提交 | 结果 |
 | --- | --- | --- |
 | CI：静态检查、构建与类型检查、四个测试分片及总门禁 | `63b2d37` | [全部通过](https://github.com/Foverlong/NarraFork-X/actions/runs/47760095424) |
 | 插件：三平台安全、契约、升级回滚、iframe 隔离及发布完整性 | `63b2d37` | [全部通过](https://github.com/Foverlong/NarraFork-X/actions/runs/47760224163) |
-| 远程执行器：Go 检查、交叉构建、Windows 与 macOS 原生回归 | `b5ce187` | [全部通过](https://github.com/Foverlong/NarraFork-X/actions/runs/47659671121)；相关代码此后未变 |
+| 远程执行器：Go 检查、交叉构建、Windows 与 macOS 原生回归 | `b5ce187` | [全部通过](https://github.com/Foverlong/NarraFork-X/actions/runs/47659671121)；0.9.10 组件另行构建与验证 |
 
-**上述最新源码尚未重新发布为可下载的主程序。** 最近的 Windows 同版本修订包发布于 **2026-12-02**，其 `.metadata.json` 记录源码提交 `5b413dd218c5`，产品版本仍为 `0.9.20`。下载时请同时核对版本、提交和校验值；CI 通过不会自动替换 Release 里的程序。
+**v0.9.21 与 executor 0.9.10 正在准备发布，下载以 Releases 中已公开的资产为准。** 已有 v0.9.20 及其 Windows 修订包继续保留。下载时请同时核对版本、源码提交和校验值；CI 通过不会自动替换 Release 里的程序。
 
 ### 当前 main 的功能概览
 
@@ -39,8 +39,8 @@ NarraFork-X 基于 [NarraFork](https://github.com/NarraFork/NarraFork) 持续维
 | 隐私脱敏 | 可选的 Magpie 风格出站脱敏，内置密钥与个人信息规则、自定义词与规则、实时测试及响应还原 |
 | 账号与权限 | 切换账号清理旧缓存，OAuth 按实时项目权限校验，撤权与子 Agent 取消保留权限检查 |
 | 数据导入 | 在独立 Worker 中合并 SQLite 快照，支持失败回滚与取消 |
-| 独立发布 | 支持八平台主程序构建、固定版本辅助组件与更新索引；当前 v0.9.20 主程序下载资产为三个 Windows 目标 |
-| 组件版本对齐 | v0.9.20 锁定 executor 0.9.9，包含主程序所需的会话管理实现 |
+| 独立发布 | 主程序提供 Windows、Linux、macOS 八个平台目标，executor 独立提供六平台资产 |
+| 组件版本对齐 | v0.9.21 锁定 executor 0.9.10，包含旧 Git RPC 禁用 shell 的权限修复 |
 
 ### 工作台能力一览
 
@@ -65,27 +65,41 @@ NarraFork-X 基于 [NarraFork](https://github.com/NarraFork/NarraFork) 持续维
 
 前往 [Foverlong/NarraFork-X Releases](https://github.com/Foverlong/NarraFork-X/releases)。使用预构建程序不需要安装 Bun；项目和版本管理需要 Git，模型调用需要你自己的供应商账号或 API 凭据。
 
-截至 **2026-12-07**，较新的 Windows 包位于 [v0.9.20 同版本修订下载页](https://github.com/Foverlong/NarraFork-X/releases/tag/windows-rebuild-0.9.20-5b413dd218c5)，对应源码 `5b413dd218c5`。原 [v0.9.20 下载页](https://github.com/Foverlong/NarraFork-X/releases/tag/v0.9.20) 仍保留此前构建。两个页面的主程序资产均为以下三个 Windows 目标：
+本次 **v0.9.21** 主程序计划发布以下八个平台目标。发布完成后可从 [v0.9.21 下载页](https://github.com/Foverlong/NarraFork-X/releases/tag/v0.9.21) 的 Assets 获取；尚未公开时，请查看 [已有 Release](https://github.com/Foverlong/NarraFork-X/releases)，不要将旧包当成本轮构建：
 
 | 系统与架构 | 文件 |
 | --- | --- |
-| Windows x64 | `narrafork-0.9.20-windows-x64.exe` |
-| Windows x64 baseline | `narrafork-0.9.20-windows-x64-baseline.exe` |
-| Windows ARM64 | `narrafork-0.9.20-windows-arm64.exe` |
+| Windows x64 | `narrafork-0.9.21-windows-x64.exe` |
+| Windows x64 baseline | `narrafork-0.9.21-windows-x64-baseline.exe` |
+| Windows ARM64 | `narrafork-0.9.21-windows-arm64.exe` |
+| Linux x64 | `narrafork-0.9.21-linux-x64` |
+| Linux x64 baseline | `narrafork-0.9.21-linux-x64-baseline` |
+| Linux ARM64 | `narrafork-0.9.21-linux-arm64` |
+| macOS Intel | `narrafork-0.9.21-macos-x64` |
+| macOS Apple Silicon | `narrafork-0.9.21-macos-arm64` |
 
-当前 v0.9.20 Release 没有 Linux / macOS 主程序资产；这两个系统可按下方步骤从源码启动，或参考 [构建指南](docs/BUILD.md) 自行构建。构建脚本支持八个平台目标，并不表示每个 Release 都已发布全部目标。
+各平台产物须完成独立构建与原生启动验证后公开。也可按下方步骤从源码启动，或参考 [构建指南](docs/BUILD.md) 自行构建。
 
 `baseline` 是单独提供的 x64 构建目标；在现代 runner 上通过测试，不等于已覆盖所有旧 CPU。平台要求与签名说明见 [构建指南](docs/BUILD.md) 和 [发布说明](docs/RELEASE.md)。
 
 Windows 可直接运行下载的 `.exe`，或在 PowerShell 中执行：
 
 ```powershell
-.\narrafork-0.9.20-windows-x64.exe
+.\narrafork-0.9.21-windows-x64.exe
 ```
+
+Linux x64 示例：
+
+```sh
+chmod +x ./narrafork-0.9.21-linux-x64
+./narrafork-0.9.21-linux-x64
+```
+
+macOS 同样先添加执行权限，再运行对应的 `macos-x64` 或 `macos-arm64` 文件。
 
 启动后访问 `http://localhost:7778`，实际地址以启动日志为准。
 
-每个程序都有同名 `.metadata.json`，记录版本、源码提交和摘要。同版本修订页提供 `SHA256SUMS`；原 v0.9.20 页提供 `narrafork-0.9.20-SHA256SUMS` 和 `narrafork-0.9.20-checksums.txt`。请使用与程序来自**同一 Release** 的校验文件，在 PowerShell 中用 `Get-FileHash -Algorithm SHA256` 比对。
+每个程序都有同名 `.metadata.json`，记录版本、源码提交和摘要。v0.9.21 Release 随包提供 `narrafork-0.9.21-SHA256SUMS` 和 `narrafork-0.9.21-checksums.txt`。请使用与程序来自**同一 Release** 的校验文件，在 PowerShell 中用 `Get-FileHash -Algorithm SHA256` 比对。
 
 ### 第一次配置
 
@@ -248,14 +262,14 @@ remote-peer 是独立可选组件，远程访问默认关闭，默认配置不�
 
 在 **设置 → 关于（`/settings/about`）** 核对更新来源。使用本仓库构建的新安装以 `Foverlong/NarraFork-X` 为默认 GitHub 仓库；已有实例显式保存的来源不会自动改写。
 
-v0.9.20 属于 **Beta** 通道，Stable 通道不会将它列为稳定更新。请通过对应 Release 手动下载，或选择 Beta 通道。本仓库的 `narrafork-updates` 分支保存自己的更新索引。
+v0.9.21 属于 **Beta** 通道，Stable 通道不会将它列为稳定更新。请通过对应 Release 手动下载，或选择 Beta 通道。本仓库的 `narrafork-updates` 分支保存自己的更新索引。
 
 主程序与辅助组件分别发布：
 
-| v0.9.20 使用的组件 | Tag | 用途 |
+| v0.9.21 使用的组件 | Tag | 用途 |
 | --- | --- | --- |
 | helpers | `helpers-v1.0.0` | ripgrep / zstd 辅助工具 |
-| executor | `executor-v0.9.9` | 远程执行设备 |
+| executor | `executor-v0.9.10` | 远程执行设备 |
 | remote-peer | `remote-peer-v0.2.0-alpha.3` | 可选远程访问组件 |
 
 需要辅助工具时按固定组件版本获取，不能只复制主程序 Release 来代替组件发布。使用独立更新服务器时，服务器必须提供相应版本和组件；该方式不会在下载失败时自动切回上游仓库。
@@ -328,7 +342,7 @@ docs/              功能、部署与开发文档
 | 主题 | 文档 |
 | --- | --- |
 | 构建与运行 | [构建指南](docs/BUILD.md) |
-| 发布与升级 | [发布说明](docs/RELEASE.md)、[v0.9.20 更新说明](changelogs/v0.9.20.json) |
+| 发布与升级 | [发布说明](docs/RELEASE.md)、[v0.9.21 更新说明](changelogs/v0.9.21.json) |
 | SSH | [SSH 主机、认证、终端与转发](docs/SSH_HOSTS.md) |
 | 提示词 | [提示词、模型覆盖与指令注入](knowledge/narrator/prompts.md) |
 | 团队知识 | [知识库与权限模型](docs/KNOWLEDGE_BASE.md) |

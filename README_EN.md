@@ -12,19 +12,19 @@ NarraFork-X is a maintained fork of [NarraFork](https://github.com/NarraFork/Nar
 
 ## This Fork at a Glance
 
-**The application version remains v0.9.20.** These source fixes and README updates do not increment it. This version is published as a **Beta / Pre-release**. Executables retain the `narrafork-*` names, and the default data directory remains `~/.narrafork/`.
+**The current source version is v0.9.21, paired with executor 0.9.10.** This update advances the application and the executor component containing code fixes. The release channel is **Beta / Pre-release**. Executables retain the `narrafork-*` names, and the default data directory remains `~/.narrafork/`.
 
 ### Verified Build Status
 
-As of **December 7, 2026**, source commit [`63b2d37`](https://github.com/Foverlong/NarraFork-X/commit/63b2d379c3394ab3b98cee544772558b1c07ac63) has the following verification:
+These are the verification results for this round of features and fixes before the version bump (**December 7, 2026**). The v0.9.21 and executor 0.9.10 release workflows separately build, run native smoke tests and validate assets:
 
 | Scope | Commit | Result |
 | --- | --- | --- |
 | CI: static checks, build and typecheck, all four test shards and the final gate | `63b2d37` | [All passed](https://github.com/Foverlong/NarraFork-X/actions/runs/47760095424) |
 | Plugins: security on three platforms, contracts, upgrade/rollback, iframe isolation and release integrity | `63b2d37` | [All passed](https://github.com/Foverlong/NarraFork-X/actions/runs/47760224163) |
-| Remote executor: Go checks, cross-builds and native Windows/macOS regressions | `b5ce187` | [All passed](https://github.com/Foverlong/NarraFork-X/actions/runs/47659671121); the relevant code has not changed since |
+| Remote executor: Go checks, cross-builds and native Windows/macOS regressions | `b5ce187` | [All passed](https://github.com/Foverlong/NarraFork-X/actions/runs/47659671121); component 0.9.10 is built and verified separately |
 
-**These latest source changes have not yet been published as downloadable application binaries.** The most recent Windows rebuild was published on **December 2, 2026**. Its `.metadata.json` records source commit `5b413dd218c5` and application version `0.9.20`. Check the commit and checksum as well as the version when downloading; successful CI does not replace Release assets automatically.
+**v0.9.21 and executor 0.9.10 are being prepared for publication. Downloads are available only when their Release assets are public.** Existing v0.9.20 and its Windows rebuild remain available. Check the commit and checksum as well as the version; successful CI does not replace Release assets automatically.
 
 ### Features in Current main
 
@@ -39,8 +39,8 @@ The table and new features described below refer to current source. Features in 
 | Privacy redaction | Optional Magpie-style outbound redaction, built-in secret and personal-data rules, custom words and rules, live testing and response restoration |
 | Accounts and permissions | Clear stale caches on account changes, enforce current OAuth project access, and check authorization during revocation and subagent cancellation |
 | Data import | Merge SQLite snapshots in a separate Worker with rollback and cancellation support |
-| Independent distribution | Build support for eight application targets, pinned components and an independent update index; current v0.9.20 application downloads cover three Windows targets |
-| Component alignment | v0.9.20 pins executor 0.9.9, including the session-management implementation required by the application |
+| Independent distribution | Eight application targets across Windows, Linux and macOS, with a separate six-platform executor release |
+| Component alignment | v0.9.21 pins executor 0.9.10, including the shell-disabled permission fix for legacy Git RPC handlers |
 
 ### Workspace Capabilities
 
@@ -65,27 +65,41 @@ The table and new features described below refer to current source. Features in 
 
 Open [Foverlong/NarraFork-X Releases](https://github.com/Foverlong/NarraFork-X/releases). Prebuilt executables do not require Bun. Git is required for project and version operations, and model calls require your own provider account or API credentials.
 
-As of **December 7, 2026**, the newer Windows packages are on the [v0.9.20 Windows rebuild page](https://github.com/Foverlong/NarraFork-X/releases/tag/windows-rebuild-0.9.20-5b413dd218c5), built from `5b413dd218c5`. The original [v0.9.20 Release](https://github.com/Foverlong/NarraFork-X/releases/tag/v0.9.20) retains its earlier build. Both pages provide these three Windows application targets:
+This **v0.9.21** application release is planned for the following eight targets. Once published, download them from Assets on the [v0.9.21 Release page](https://github.com/Foverlong/NarraFork-X/releases/tag/v0.9.21). Until then, consult [existing Releases](https://github.com/Foverlong/NarraFork-X/releases); earlier packages do not contain this round of changes:
 
 | Operating system and architecture | File |
 | --- | --- |
-| Windows x64 | `narrafork-0.9.20-windows-x64.exe` |
-| Windows x64 baseline | `narrafork-0.9.20-windows-x64-baseline.exe` |
-| Windows ARM64 | `narrafork-0.9.20-windows-arm64.exe` |
+| Windows x64 | `narrafork-0.9.21-windows-x64.exe` |
+| Windows x64 baseline | `narrafork-0.9.21-windows-x64-baseline.exe` |
+| Windows ARM64 | `narrafork-0.9.21-windows-arm64.exe` |
+| Linux x64 | `narrafork-0.9.21-linux-x64` |
+| Linux x64 baseline | `narrafork-0.9.21-linux-x64-baseline` |
+| Linux ARM64 | `narrafork-0.9.21-linux-arm64` |
+| macOS Intel | `narrafork-0.9.21-macos-x64` |
+| macOS Apple Silicon | `narrafork-0.9.21-macos-arm64` |
 
-The current v0.9.20 Releases have no Linux or macOS application assets. On those systems, run from source using the steps below or compile a binary with the [Build Guide](docs/BUILD.md). The scripts support eight targets; this does not mean every Release includes all eight.
+Each target must complete its build and native smoke verification before publication. You can also run from source using the steps below or compile a binary with the [Build Guide](docs/BUILD.md).
 
 `baseline` is a separately provided x64 build target. Passing tests on a modern runner does not establish compatibility with every older CPU. See [Build Guide](docs/BUILD.md) and [Release Guide](docs/RELEASE.md) for platform and signing details.
 
 On Windows, run the downloaded `.exe` directly or use PowerShell:
 
 ```powershell
-.\narrafork-0.9.20-windows-x64.exe
+.\narrafork-0.9.21-windows-x64.exe
 ```
+
+For Linux x64:
+
+```sh
+chmod +x ./narrafork-0.9.21-linux-x64
+./narrafork-0.9.21-linux-x64
+```
+
+On macOS, make the corresponding `macos-x64` or `macos-arm64` file executable before running it.
 
 Open `http://localhost:7778` after startup; the startup log is authoritative if your address differs.
 
-Each executable has a matching `.metadata.json` recording its version, source commit and digests. The Windows rebuild page supplies `SHA256SUMS`; the original v0.9.20 page supplies `narrafork-0.9.20-SHA256SUMS` and `narrafork-0.9.20-checksums.txt`. Use the checksum file from **the same Release** as your executable and compare it with PowerShell's `Get-FileHash -Algorithm SHA256`.
+Each executable has a matching `.metadata.json` recording its version, source commit and digests. The v0.9.21 Release supplies `narrafork-0.9.21-SHA256SUMS` and `narrafork-0.9.21-checksums.txt`. Use the checksum file from **the same Release** as your executable and compare it with PowerShell's `Get-FileHash -Algorithm SHA256`.
 
 ### Initial Setup
 
@@ -248,14 +262,14 @@ remote-peer is an independent, optional component. Remote access is disabled by 
 
 Check the source under **Settings → About (`/settings/about`)**. A fresh installation built from this repository defaults to `Foverlong/NarraFork-X`; a source explicitly saved by an existing installation is preserved.
 
-v0.9.20 belongs to the **Beta** channel. The Stable channel will not offer it as a stable update. Download it from its Release or select Beta. This repository's `narrafork-updates` branch holds its own update index.
+v0.9.21 belongs to the **Beta** channel. The Stable channel will not offer it as a stable update. Download it from its Release or select Beta. This repository's `narrafork-updates` branch holds its own update index.
 
 Application and auxiliary releases are separate:
 
-| Component used by v0.9.20 | Tag | Purpose |
+| Component used by v0.9.21 | Tag | Purpose |
 | --- | --- | --- |
 | helpers | `helpers-v1.0.0` | ripgrep / zstd tools |
-| executor | `executor-v0.9.9` | Remote execution devices |
+| executor | `executor-v0.9.10` | Remote execution devices |
 | remote-peer | `remote-peer-v0.2.0-alpha.3` | Optional remote access component |
 
 Auxiliary tools are acquired at pinned component versions when needed. Copying only an application Release does not supply those component releases. An independent update server must provide the corresponding versions and components; a failed download does not automatically switch to the upstream repository.
@@ -328,7 +342,7 @@ The main stack is Bun, TypeScript, React, Mantine, Hono, Drizzle ORM and SQLite.
 | Topic | Guide |
 | --- | --- |
 | Building and running | [Build Guide](docs/BUILD.md) |
-| Releases and upgrades | [Release Guide](docs/RELEASE.md), [v0.9.20 Notes](changelogs/v0.9.20.json) |
+| Releases and upgrades | [Release Guide](docs/RELEASE.md), [v0.9.21 Notes](changelogs/v0.9.21.json) |
 | SSH | [Hosts, Authentication, Terminals and Forwarding](docs/SSH_HOSTS.md) |
 | Prompts | [Prompts, Model Overrides and Instruction Injection](knowledge/narrator/prompts.md) |
 | Team knowledge | [Knowledge Base and Permissions](docs/KNOWLEDGE_BASE.md) |
