@@ -20,6 +20,7 @@ import { integrationAuthorityService } from "../integration-authority-service";
 import { integrationResourceBindingService } from "../integration-resource-binding-service";
 import { createOAuthGrant, revokeOAuthGrantForUser } from "../oauth-grant-service";
 import { resolveOAuthNarratorRuntimePolicy } from "../oauth-narrator-runtime-policy";
+import { captureWorkerRejection, captureWorkerRejectionThrower } from "./narrator-worker-fixture";
 
 const ids = {
 	user: generateId(),
@@ -314,9 +315,11 @@ describe("OAuth narrator runtime policy", () => {
 				},
 			})
 			.where(eq(narrators.id, ids.narrator));
-		await expect(resolveOAuthNarratorRuntimePolicy(ids.narrator, ids.user)).rejects.toThrow(
-			"must be reprovisioned with a valid runtime snapshot",
-		);
+		expect(
+			await captureWorkerRejectionThrower(
+				resolveOAuthNarratorRuntimePolicy(ids.narrator, ids.user),
+			),
+		).toThrow("must be reprovisioned with a valid runtime snapshot");
 		await db
 			.update(narrators)
 			.set({
@@ -376,9 +379,11 @@ describe("OAuth narrator runtime policy", () => {
 					eq(integrationResourceBindings.resourceId, ids.narrator),
 				),
 			);
-		await expect(resolveOAuthNarratorRuntimePolicy(ids.narrator, ids.user)).rejects.toThrow(
-			"OAuth narrator provenance is missing",
-		);
+		expect(
+			await captureWorkerRejectionThrower(
+				resolveOAuthNarratorRuntimePolicy(ids.narrator, ids.user),
+			),
+		).toThrow("OAuth narrator provenance is missing");
 		await integrationResourceBindingService.create({
 			resourceType: "narrator",
 			resourceId: ids.narrator,
@@ -500,9 +505,11 @@ describe("OAuth narrator runtime policy", () => {
 			.update(integrationResourceBindings)
 			.set({ authorityId: generateId() })
 			.where(eq(integrationResourceBindings.resourceId, ids.device));
-		await expect(resolveOAuthNarratorRuntimePolicy(ids.narrator, ids.user)).rejects.toThrow(
-			"OAuth narrator device binding is inactive",
-		);
+		expect(
+			await captureWorkerRejectionThrower(
+				resolveOAuthNarratorRuntimePolicy(ids.narrator, ids.user),
+			),
+		).toThrow("OAuth narrator device binding is inactive");
 		await db
 			.update(integrationResourceBindings)
 			.set({ authorityId: ids.grant })
@@ -685,9 +692,10 @@ describe("OAuth narrator runtime policy", () => {
 			bufferedAt: new Date().toISOString(),
 		});
 		await revokeOAuthGrantForUser({ grantId: ids.grant, userId: ids.user });
-		await expect(resolveOAuthNarratorRuntimePolicy(ids.narrator, ids.user)).rejects.toMatchObject({
-			code: "OAUTH_RUNTIME_FORBIDDEN",
-		});
+		// Settle Worker I/O before Bun's matcher so reused readers can deliver their replies.
+		expect(
+			await captureWorkerRejection(resolveOAuthNarratorRuntimePolicy(ids.narrator, ids.user)),
+		).toMatchObject({ code: "OAUTH_RUNTIME_FORBIDDEN" });
 		const buffered = await db.query.narratorBufferedMessages.findMany({
 			where: eq(narratorBufferedMessages.narratorId, ids.narrator),
 		});
