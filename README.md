@@ -6,21 +6,40 @@
 
 NarraFork-X 基于 [NarraFork](https://github.com/NarraFork/NarraFork) 持续维护，面向个人开发者和团队：在浏览器里接入模型、组织多个 Agent、管理任务上下文、审阅代码改动，并连接本地或远程开发环境。本分支提供独立的源码、Release 和更新索引，保留上游的许可与贡献历史。
 
-[下载发行版](https://github.com/Foverlong/NarraFork-X/releases) · [快速开始](#快速开始) · [SSH 主机与终端](#ssh-主机与终端) · [提示词与模型配置](#提示词与模型配置) · [开发与发布](#开发与发布) · [文档导航](#文档导航)
+[下载发行版](https://github.com/Foverlong/NarraFork-X/releases) · [快速开始](#快速开始) · [SSH 主机与终端](#ssh-主机与终端) · [提示词与模型配置](#提示词与模型配置) · [隐私脱敏](#隐私脱敏) · [开发与发布](#开发与发布) · [文档导航](#文档导航)
 
 ![会话与文件预览界面示例](docs/images/overview.png)
 
 ## 本分支的功能与版本
 
-本文以 **v0.9.20** 为说明基线。该版本在本仓库以 **Beta / Pre-release** 发布；下载请进入具体 Release 的 Assets。程序文件仍使用 `narrafork-*` 名称，默认数据目录仍为 `~/.narrafork/`。
+**当前软件版本保持为 v0.9.20。** 本轮源码修复与 README 更新不增加版本号。该版本以 **Beta / Pre-release** 发布；程序文件仍使用 `narrafork-*` 名称，默认数据目录仍为 `~/.narrafork/`。
+
+### 已核验的构建状态
+
+截至 **2026-12-07**，源码提交 [`63b2d37`](https://github.com/Foverlong/NarraFork-X/commit/63b2d379c3394ab3b98cee544772558b1c07ac63) 已完成以下验证：
+
+| 验证范围 | 提交 | 结果 |
+| --- | --- | --- |
+| CI：静态检查、构建与类型检查、四个测试分片及总门禁 | `63b2d37` | [全部通过](https://github.com/Foverlong/NarraFork-X/actions/runs/47760095424) |
+| 插件：三平台安全、契约、升级回滚、iframe 隔离及发布完整性 | `63b2d37` | [全部通过](https://github.com/Foverlong/NarraFork-X/actions/runs/47760224163) |
+| 远程执行器：Go 检查、交叉构建、Windows 与 macOS 原生回归 | `b5ce187` | [全部通过](https://github.com/Foverlong/NarraFork-X/actions/runs/47659671121)；相关代码此后未变 |
+
+**上述最新源码尚未重新发布为可下载的主程序。** 最近的 Windows 同版本修订包发布于 **2026-12-02**，其 `.metadata.json` 记录源码提交 `5b413dd218c5`，产品版本仍为 `0.9.20`。下载时请同时核对版本、提交和校验值；CI 通过不会自动替换 Release 里的程序。
+
+### 当前 main 的功能概览
+
+下表及后文新增功能按当前源码说明；已有 Release 的功能以其构建提交为准。
 
 | 本分支重点 | 当前提供的能力 |
 | --- | --- |
 | SSH 主机管理 | 管理连接、密码与私钥，扫描并确认主机指纹，测试连接，从会话终端建立 SSH 会话 |
 | SSH 配套工具 | 基于 SFTP 的只读目录浏览，以及绑定服务端本机回环地址的本地端口转发 |
-| 提示词设置 | 独立的设置页面，支持实例默认提示词、按模型覆盖、启停和删除覆盖项 |
+| 提示词设置 | 独立设置页、实例默认与模型覆盖；可预览导入 UTF-8 文本，再替换或追加到草稿 |
 | 提示词复用 | 提示词库、项目提示词编辑器，以及单独管理的项目与全局指令文件 |
-| 独立发布 | 本仓库的八平台主程序、固定版本辅助组件、校验文件和更新索引 |
+| 隐私脱敏 | 可选的 Magpie 风格出站脱敏，内置密钥与个人信息规则、自定义词与规则、实时测试及响应还原 |
+| 账号与权限 | 切换账号清理旧缓存，OAuth 按实时项目权限校验，撤权与子 Agent 取消保留权限检查 |
+| 数据导入 | 在独立 Worker 中合并 SQLite 快照，支持失败回滚与取消 |
+| 独立发布 | 支持八平台主程序构建、固定版本辅助组件与更新索引；当前 v0.9.20 主程序下载资产为三个 Windows 目标 |
 | 组件版本对齐 | v0.9.20 锁定 executor 0.9.9，包含主程序所需的会话管理实现 |
 
 ### 工作台能力一览
@@ -46,18 +65,15 @@ NarraFork-X 基于 [NarraFork](https://github.com/NarraFork/NarraFork) 持续维
 
 前往 [Foverlong/NarraFork-X Releases](https://github.com/Foverlong/NarraFork-X/releases)。使用预构建程序不需要安装 Bun；项目和版本管理需要 Git，模型调用需要你自己的供应商账号或 API 凭据。
 
-[v0.9.20 下载页](https://github.com/Foverlong/NarraFork-X/releases/tag/v0.9.20) 提供以下可执行文件：
+截至 **2026-12-07**，较新的 Windows 包位于 [v0.9.20 同版本修订下载页](https://github.com/Foverlong/NarraFork-X/releases/tag/windows-rebuild-0.9.20-5b413dd218c5)，对应源码 `5b413dd218c5`。原 [v0.9.20 下载页](https://github.com/Foverlong/NarraFork-X/releases/tag/v0.9.20) 仍保留此前构建。两个页面的主程序资产均为以下三个 Windows 目标：
 
 | 系统与架构 | 文件 |
 | --- | --- |
 | Windows x64 | `narrafork-0.9.20-windows-x64.exe` |
 | Windows x64 baseline | `narrafork-0.9.20-windows-x64-baseline.exe` |
 | Windows ARM64 | `narrafork-0.9.20-windows-arm64.exe` |
-| Linux x64 | `narrafork-0.9.20-linux-x64` |
-| Linux x64 baseline | `narrafork-0.9.20-linux-x64-baseline` |
-| Linux ARM64 | `narrafork-0.9.20-linux-arm64` |
-| macOS Intel | `narrafork-0.9.20-macos-x64` |
-| macOS Apple Silicon | `narrafork-0.9.20-macos-arm64` |
+
+当前 v0.9.20 Release 没有 Linux / macOS 主程序资产；这两个系统可按下方步骤从源码启动，或参考 [构建指南](docs/BUILD.md) 自行构建。构建脚本支持八个平台目标，并不表示每个 Release 都已发布全部目标。
 
 `baseline` 是单独提供的 x64 构建目标；在现代 runner 上通过测试，不等于已覆盖所有旧 CPU。平台要求与签名说明见 [构建指南](docs/BUILD.md) 和 [发布说明](docs/RELEASE.md)。
 
@@ -67,16 +83,9 @@ Windows 可直接运行下载的 `.exe`，或在 PowerShell 中执行：
 .\narrafork-0.9.20-windows-x64.exe
 ```
 
-Linux x64 示例：
+启动后访问 `http://localhost:7778`，实际地址以启动日志为准。
 
-```sh
-chmod +x ./narrafork-0.9.20-linux-x64
-./narrafork-0.9.20-linux-x64
-```
-
-macOS 同样先添加执行权限，再运行对应的 `macos-x64` 或 `macos-arm64` 文件。启动后访问 `http://localhost:7778`，实际地址以启动日志为准。
-
-每个程序都有同名 `.metadata.json`；Release 还提供 `narrafork-0.9.20-SHA256SUMS` 和 `narrafork-0.9.20-checksums.txt`。可用 PowerShell 的 `Get-FileHash -Algorithm SHA256`、Linux 的 `sha256sum` 或 macOS 的 `shasum -a 256` 计算下载文件摘要并比对。
+每个程序都有同名 `.metadata.json`，记录版本、源码提交和摘要。同版本修订页提供 `SHA256SUMS`；原 v0.9.20 页提供 `narrafork-0.9.20-SHA256SUMS` 和 `narrafork-0.9.20-checksums.txt`。请使用与程序来自**同一 Release** 的校验文件，在 PowerShell 中用 `Get-FileHash -Algorithm SHA256` 比对。
 
 ### 第一次配置
 
@@ -167,7 +176,7 @@ SSH 主机凭据默认由 secret store 加密保存。界面显示“是否已�
 3. 按需启用、停用或删除覆盖项，然后保存。
 4. 对仓库有专属要求时，从新建会话弹窗打开项目提示词编辑器，并单独保存文件。
 
-v0.9.20 的设置页新增“导入文件”，默认提示词和模型卡片均可使用。选择 UTF-8 编码的 `.txt`、`.md` 或 `.markdown` 文件（最大 1 MiB），预览后选择替换或追加到草稿，再点击保存。文件在浏览器本地读取；取消或读取失败不会改写现有草稿。页面会提示未保存修改、字段问题和保存失败。
+当前 main 的设置页提供“导入文件”，默认提示词和模型卡片均可使用。选择 UTF-8 编码的 `.txt`、`.md` 或 `.markdown` 文件（最大 1 MiB），预览后选择替换或追加到草稿，再点击保存。文件在浏览器本地读取；取消或读取失败不会改写现有草稿。页面会提示未保存修改、字段问题和保存失败。
 
 模型标识按去除首尾空白、忽略大小写后的完整名称匹配；不会把一个模型的规则自动应用到名称相似的其他模型。按配置顺序查找第一个启用且匹配的条目：该条目为空白或没有匹配项时，回落实例默认；停用条目会被跳过，后续同模型条目仍可能生效。
 
@@ -180,6 +189,17 @@ v0.9.20 的设置页新增“导入文件”，默认提示词和模型卡片均
 - **例程页中的全局提示词**编辑全局指令文件，与“设置 → 提示词”的实例默认基础提示词是不同配置。
 
 实例默认和按模型覆盖的正文已移除原有字段长度上限，但仍受模型上下文与请求限制影响。会话自定义提示词和提示词库条目当前各有 **10,000 字符**上限。更长并不必然更有效，适合长期复用的规则可以放入项目指令或按需加载的技能。
+
+## 隐私脱敏
+
+**入口：设置 → 隐私脱敏（`/settings/redaction`），由管理员配置，默认关闭。** 当前 main 集成了 Magpie 风格的脱敏规则，在已接入的模型请求发出前替换命中的敏感内容，并在返回响应中还原已知占位符。
+
+- **密钥与凭证**：识别 API Key、私钥、JWT / Token、URL 密码与常见配置密钥。
+- **个人信息**：可单独启用邮箱、手机号、身份证号和银行卡号类别。
+- **自定义规则**：支持敏感词、大小写与整词匹配、白名单，以及最多 32 条前缀或正则规则。
+- **实时测试**：无需保存即可试跑当前草稿，查看脱敏文本、还原结果与命中条目；确认后再保存配置。
+
+脱敏使用 HMAC 占位符，并支持跨流式分片的还原；规则执行由独立 Worker 承担。规则效果取决于配置和匹配范围，可先用实际数据格式验证。此功能不代替本地数据加密或访问权限设置。
 
 ## 会话、Agent 与上下文
 
@@ -281,6 +301,8 @@ v0.9.20 属于 **Beta** 通道，Stable 通道不会将它列为稳定更新。�
 5. 核验 Release、校验文件和更新索引；只有读回验证成功才算发布完成。
 
 Fork 首次发布还需准备自己的辅助 Release，以及带 required reviewers、仅允许默认分支的 `release` 环境。若复制了上游 `narrafork-updates` 分支，应先保留归档并腾出正式索引分支，由本仓库发布器生成正确身份的索引。详细步骤与失败恢复见 [发布说明](docs/RELEASE.md)。
+
+同版本 Windows 重构建可使用 [Windows rebuild 工作流](.github/workflows/windows-rebuild.yml)：沿用 `package.json` 的版本，以源码提交区分构建。验证模式默认不发布；发布模式经 `release` 环境审批后创建独立的 `windows-rebuild-<版本>-<提交>` 预发布页。当前源码通过 CI 后，仍须执行相应的打包和发布流程才能提供新的安装包。
 
 ### 仓库结构
 

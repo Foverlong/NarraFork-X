@@ -6,21 +6,40 @@
 
 NarraFork-X is a maintained fork of [NarraFork](https://github.com/NarraFork/NarraFork) for individual developers and teams. Connect model providers, organize agents, manage task context, review code changes, and work with local or remote environments from a browser. This fork maintains its own source, Releases, and update index while preserving upstream licensing and contribution history.
 
-[Download](https://github.com/Foverlong/NarraFork-X/releases) · [Quick Start](#quick-start) · [SSH Hosts and Terminals](#ssh-hosts-and-terminals) · [Prompts and Model Configuration](#prompts-and-model-configuration) · [Development and Releases](#development-and-releases) · [Documentation](#documentation)
+[Download](https://github.com/Foverlong/NarraFork-X/releases) · [Quick Start](#quick-start) · [SSH Hosts and Terminals](#ssh-hosts-and-terminals) · [Prompts and Model Configuration](#prompts-and-model-configuration) · [Privacy Redaction](#privacy-redaction) · [Development and Releases](#development-and-releases) · [Documentation](#documentation)
 
 ![Conversation and file preview example](docs/images/overview.png)
 
 ## This Fork at a Glance
 
-This guide uses **v0.9.20** as its reference version. It is published in this repository as a **Beta / Pre-release**; open the specific Release and expand Assets to download it. Executables retain the `narrafork-*` names, and the default data directory remains `~/.narrafork/`.
+**The application version remains v0.9.20.** These source fixes and README updates do not increment it. This version is published as a **Beta / Pre-release**. Executables retain the `narrafork-*` names, and the default data directory remains `~/.narrafork/`.
+
+### Verified Build Status
+
+As of **December 7, 2026**, source commit [`63b2d37`](https://github.com/Foverlong/NarraFork-X/commit/63b2d379c3394ab3b98cee544772558b1c07ac63) has the following verification:
+
+| Scope | Commit | Result |
+| --- | --- | --- |
+| CI: static checks, build and typecheck, all four test shards and the final gate | `63b2d37` | [All passed](https://github.com/Foverlong/NarraFork-X/actions/runs/47760095424) |
+| Plugins: security on three platforms, contracts, upgrade/rollback, iframe isolation and release integrity | `63b2d37` | [All passed](https://github.com/Foverlong/NarraFork-X/actions/runs/47760224163) |
+| Remote executor: Go checks, cross-builds and native Windows/macOS regressions | `b5ce187` | [All passed](https://github.com/Foverlong/NarraFork-X/actions/runs/47659671121); the relevant code has not changed since |
+
+**These latest source changes have not yet been published as downloadable application binaries.** The most recent Windows rebuild was published on **December 2, 2026**. Its `.metadata.json` records source commit `5b413dd218c5` and application version `0.9.20`. Check the commit and checksum as well as the version when downloading; successful CI does not replace Release assets automatically.
+
+### Features in Current main
+
+The table and new features described below refer to current source. Features in an existing Release depend on its build commit.
 
 | Focus | Available functionality |
 | --- | --- |
 | SSH host management | Store connections, passwords and private keys; inspect and trust host fingerprints; test connections and open SSH terminals |
 | SSH utilities | Read-only SFTP directory browsing and local port forwarding bound to the server's loopback interface |
-| Prompt settings | A dedicated settings page with an instance default, per-model overrides, and controls to enable, disable or remove overrides |
+| Prompt settings | Instance defaults and per-model overrides, with previews for importing UTF-8 files to replace or append to drafts |
 | Reusable instructions | A prompt library, project prompt editor, and separately managed project and global instruction files |
-| Independent distribution | Eight application targets, pinned auxiliary components, checksums, and this repository's own update index |
+| Privacy redaction | Optional Magpie-style outbound redaction, built-in secret and personal-data rules, custom words and rules, live testing and response restoration |
+| Accounts and permissions | Clear stale caches on account changes, enforce current OAuth project access, and check authorization during revocation and subagent cancellation |
+| Data import | Merge SQLite snapshots in a separate Worker with rollback and cancellation support |
+| Independent distribution | Build support for eight application targets, pinned components and an independent update index; current v0.9.20 application downloads cover three Windows targets |
 | Component alignment | v0.9.20 pins executor 0.9.9, including the session-management implementation required by the application |
 
 ### Workspace Capabilities
@@ -46,18 +65,15 @@ This guide uses **v0.9.20** as its reference version. It is published in this re
 
 Open [Foverlong/NarraFork-X Releases](https://github.com/Foverlong/NarraFork-X/releases). Prebuilt executables do not require Bun. Git is required for project and version operations, and model calls require your own provider account or API credentials.
 
-The [v0.9.20 Release](https://github.com/Foverlong/NarraFork-X/releases/tag/v0.9.20) includes these executables:
+As of **December 7, 2026**, the newer Windows packages are on the [v0.9.20 Windows rebuild page](https://github.com/Foverlong/NarraFork-X/releases/tag/windows-rebuild-0.9.20-5b413dd218c5), built from `5b413dd218c5`. The original [v0.9.20 Release](https://github.com/Foverlong/NarraFork-X/releases/tag/v0.9.20) retains its earlier build. Both pages provide these three Windows application targets:
 
 | Operating system and architecture | File |
 | --- | --- |
 | Windows x64 | `narrafork-0.9.20-windows-x64.exe` |
 | Windows x64 baseline | `narrafork-0.9.20-windows-x64-baseline.exe` |
 | Windows ARM64 | `narrafork-0.9.20-windows-arm64.exe` |
-| Linux x64 | `narrafork-0.9.20-linux-x64` |
-| Linux x64 baseline | `narrafork-0.9.20-linux-x64-baseline` |
-| Linux ARM64 | `narrafork-0.9.20-linux-arm64` |
-| macOS Intel | `narrafork-0.9.20-macos-x64` |
-| macOS Apple Silicon | `narrafork-0.9.20-macos-arm64` |
+
+The current v0.9.20 Releases have no Linux or macOS application assets. On those systems, run from source using the steps below or compile a binary with the [Build Guide](docs/BUILD.md). The scripts support eight targets; this does not mean every Release includes all eight.
 
 `baseline` is a separately provided x64 build target. Passing tests on a modern runner does not establish compatibility with every older CPU. See [Build Guide](docs/BUILD.md) and [Release Guide](docs/RELEASE.md) for platform and signing details.
 
@@ -67,16 +83,9 @@ On Windows, run the downloaded `.exe` directly or use PowerShell:
 .\narrafork-0.9.20-windows-x64.exe
 ```
 
-For Linux x64:
+Open `http://localhost:7778` after startup; the startup log is authoritative if your address differs.
 
-```sh
-chmod +x ./narrafork-0.9.20-linux-x64
-./narrafork-0.9.20-linux-x64
-```
-
-On macOS, make the corresponding `macos-x64` or `macos-arm64` file executable before running it. Open `http://localhost:7778` after startup; the startup log is authoritative if your address differs.
-
-Each executable has a matching `.metadata.json`. The Release also includes `narrafork-0.9.20-SHA256SUMS` and `narrafork-0.9.20-checksums.txt`. Calculate the downloaded file's digest with PowerShell's `Get-FileHash -Algorithm SHA256`, Linux's `sha256sum`, or macOS's `shasum -a 256`, and compare it with the published value.
+Each executable has a matching `.metadata.json` recording its version, source commit and digests. The Windows rebuild page supplies `SHA256SUMS`; the original v0.9.20 page supplies `narrafork-0.9.20-SHA256SUMS` and `narrafork-0.9.20-checksums.txt`. Use the checksum file from **the same Release** as your executable and compare it with PowerShell's `Get-FileHash -Algorithm SHA256`.
 
 ### Initial Setup
 
@@ -167,7 +176,7 @@ To configure prompts:
 3. Enable, disable or remove overrides as needed, then save.
 4. For repository-specific instructions, open the project prompt editor from the new-conversation dialog and save the file separately.
 
-The v0.9.20 settings page offers **Import file** on both the default prompt and model cards. Choose a UTF-8 `.txt`, `.md` or `.markdown` file (up to 1 MiB), preview it, then replace or append to the draft before saving. Files are read locally in the browser; cancellation or a read failure leaves the existing draft intact. The page reports unsaved changes, field problems and save failures.
+The settings page in current main offers **Import file** on both the default prompt and model cards. Choose a UTF-8 `.txt`, `.md` or `.markdown` file (up to 1 MiB), preview it, then replace or append to the draft before saving. Files are read locally in the browser; cancellation or a read failure leaves the existing draft intact. The page reports unsaved changes, field problems and save failures.
 
 Model identifiers match exactly after trimming whitespace and ignoring case. Similar model names do not inherit each other's overrides. The first enabled matching entry is selected in configuration order. If that entry is blank, or no entry matches, the instance default applies. Disabled entries are skipped, so a later entry for the same model may still apply.
 
@@ -180,6 +189,17 @@ Saved changes apply to the next model request without restarting; a conversation
 - The **global prompt tab under Routines** edits a global instruction file. It is separate from the instance-default base prompt under Settings → Prompts.
 
 The instance default and per-model prompt bodies no longer have the previous field-level length cap. Model context and request limits still apply. Conversation prompts and prompt-library entries currently each have a **10,000-character** limit. Repository instructions and on-demand Skills can hold rules intended for longer-term reuse.
+
+## Privacy Redaction
+
+**Entry point: Settings → Privacy Redaction (`/settings/redaction`). Administrators configure it, and it is disabled by default.** Current main integrates Magpie-style rules that replace matched sensitive content before integrated model requests are sent and restore known placeholders in responses.
+
+- **Secrets and credentials:** recognize API keys, private keys, JWTs/tokens, URL passwords and common configuration secrets.
+- **Personal data:** enable email, mobile phone, identity-card and bank-card categories independently.
+- **Custom rules:** configure sensitive words, case and whole-word matching, an allowlist, and up to 32 prefix or regular-expression rules.
+- **Live testing:** test the current draft without saving, inspect masked text, restored text and matched entries, then save the configuration.
+
+Redaction uses HMAC placeholders and supports restoration across streaming chunks. Rules execute in a separate Worker. Coverage depends on configured rules and matching scope, so test representative data formats first. This feature does not replace local data encryption or access controls.
 
 ## Conversations, Agents and Context
 
@@ -281,6 +301,8 @@ Prefer tests related to your change locally; CI runs the full suite in shards. S
 5. Verify the public Release, checksums and update index. Publication is complete after readback verification succeeds.
 
 A fork's first publication also needs its own auxiliary releases and a `release` Environment with required reviewers and a policy allowing only the default branch. If the upstream `narrafork-updates` branch was copied, archive it before freeing the canonical index branch so this repository's publisher can create an index with the correct identity. See [Release Guide](docs/RELEASE.md) for details and recovery procedures.
+
+For a Windows rebuild without a version change, use the [Windows rebuild workflow](.github/workflows/windows-rebuild.yml). It retains the version from `package.json` and distinguishes builds by source commit. Verification mode does not publish by default; publication mode creates a separate `windows-rebuild-<version>-<commit>` prerelease after the `release` Environment review. Passing source CI still requires a separate packaging and publication run before new binaries are available.
 
 ### Repository Layout
 
