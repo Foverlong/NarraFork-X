@@ -16,6 +16,7 @@
  * blob), so the trust file stores fingerprints — see `ssh-known-hosts.ts`.
  */
 import { readFileSync } from "node:fs";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import {
 	Client,
@@ -99,11 +100,16 @@ export interface SshShellHandlers {
 
 export interface SshSession {
 	readonly hostKeyFingerprint: string;
+	/** Resolves once for the whole connection, never for a failed individual channel. */
+	readonly closed: Promise<SshFailure>;
 	exec(
 		command: string,
 		options?: { timeoutMs?: number; maxBytes?: number },
 	): Promise<SshExecResult>;
-	readdir(path: string): Promise<SshDirectoryEntry[]>;
+	readdir(
+		path: string,
+		options?: { timeoutMs?: number; signal?: AbortSignal },
+	): Promise<SshDirectoryEntry[]>;
 	openShell(handlers: SshShellHandlers): Promise<SshShellStream>;
 	forwardOut(destinationHost: string, destinationPort: number): Promise<ClientChannel>;
 	close(): void;
@@ -136,6 +142,7 @@ export interface OpenSshSessionOptions {
 
 const DEFAULT_READY_TIMEOUT_MS = 15_000;
 const DEFAULT_EXEC_TIMEOUT_MS = 20_000;
+const DEFAULT_READDIR_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_BYTES = 512 * 1024;
 
 function hostKeyFingerprint(hashedKey: string): string {
@@ -266,26 +273,27 @@ export async function openSshSession(
 	let observedFingerprint = "";
 	let verdictFailure: SshFailure | null = null;
 	let keyboardHandler = options.onKeyboardPrompt;
-	let sftp: Promise<SFTPWrapper> | null = null;
+	const disconnected = Promise.withResolvers<SshFailure>();
 	let closed = false;
 	let resourcesReleased = false;
 	let connectionFailure: SshFailure | undefined;
 	let rejectHandshake: (error: SshFailure) => void = () => {};
 	let removeReadyListener = () => {};
-	const pendingShells = new Set<(error: SshFailure) => void>();
+	const pendingChannels = new Set<(error: SshFailure) => void>();
 	const connectionClosed = () =>
 		new SshFailure("unreachable", `The SSH connection to ${spec.host} is closed`);
 	const closeConnection = (error = connectionClosed()) => {
 		closed = true;
 		connectionFailure ??= error;
+		disconnected.resolve(connectionFailure);
 		keyboardHandler = undefined;
 		options.signal?.removeEventListener("abort", onAbort);
 		removeReadyListener();
 		client.removeAllListeners("keyboard-interactive");
 		rejectHandshake(connectionFailure);
 		rejectHandshake = () => {};
-		for (const cancel of pendingShells) cancel(connectionFailure);
-		pendingShells.clear();
+		for (const cancel of pendingChannels) cancel(connectionFailure);
+		pendingChannels.clear();
 		if (resourcesReleased) return;
 		resourcesReleased = true;
 		// end() alone can leave an unresponsive peer's socket and ready timer alive.
@@ -397,6 +405,7 @@ export async function openSshSession(
 
 	return {
 		hostKeyFingerprint: observedFingerprint,
+		closed: disconnected.promise,
 
 		exec(command, execOptions = {}) {
 			const timeoutMs = execOptions.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS;
@@ -417,7 +426,7 @@ export async function openSshSession(
 					if (settled) return;
 					settled = true;
 					clearTimeout(timer);
-					pendingShells.delete(cancel);
+					pendingChannels.delete(cancel);
 					channel?.off("data", out);
 					channel?.stderr.off("data", err);
 					channel?.off("close", onClose);
@@ -443,7 +452,7 @@ export async function openSshSession(
 					// A pending channel request has no separate cancellation handle.
 					if (opening) closeConnection(failure);
 				}, timeoutMs);
-				pendingShells.add(cancel);
+				pendingChannels.add(cancel);
 				try {
 					ensureOpen();
 					client.exec(command, (error, stream) => {
@@ -470,46 +479,70 @@ export async function openSshSession(
 			});
 		},
 
-		async readdir(path) {
+		async readdir(path, { timeoutMs = DEFAULT_READDIR_TIMEOUT_MS, signal } = {}) {
 			ensureOpen();
-			sftp ??= new Promise<SFTPWrapper>((resolve, reject) => {
+			if (signal?.aborted) throw aborted();
+			// Own a channel per operation: cancelling a listing must not close a borrowed session.
+			const listing = Promise.withResolvers<FileEntry[]>();
+			let channel: SFTPWrapper | undefined;
+			let finished = false;
+			const cancel = (failure: SshFailure) => listing.reject(failure);
+			const onCancel = () => cancel(aborted());
+			const timer = setTimeout(() => {
+				cancel(
+					new SshFailure("timeout", `Remote directory listing timed out after ${timeoutMs} ms`),
+				);
+			}, timeoutMs);
+			pendingChannels.add(cancel);
+			signal?.addEventListener("abort", onCancel, { once: true });
+			try {
 				client.sftp((error, wrapper) => {
-					if (error) reject(failureFor(error));
-					else resolve(wrapper);
-				});
-			});
-			const wrapper = await sftp;
-			return new Promise<SshDirectoryEntry[]>((resolve, reject) => {
-				wrapper.readdir(path, (error, entries: FileEntry[]) => {
-					if (error) {
-						const failure = failureFor(error);
-						reject(
-							/no such file/i.test(failure.message)
-								? new SshFailure("error", `No such directory on the remote host: ${path}`)
-								: /not a directory/i.test(failure.message)
-									? new SshFailure("error", `Not a directory on the remote host: ${path}`)
-									: failure,
-						);
+					if (error) return cancel(failureFor(error));
+					wrapper.on("error", (err: unknown) => cancel(failureFor(err)));
+					if (finished || closed || signal?.aborted) {
+						wrapper.end();
 						return;
 					}
-					resolve(
-						entries
-							.map((entry) => ({
-								name: entry.filename,
-								// SFTP always sends full Stats, but the published typings describe only the
-								// streaming attribute shape, so fall back to the POSIX mode bits.
-								type: isDirectoryEntry(entry)
-									? ("dir" as const)
-									: isLinkEntry(entry)
-										? ("link" as const)
-										: isFileEntry(entry)
-											? ("file" as const)
-											: ("other" as const),
-							}))
-							.filter((entry) => entry.name !== "." && entry.name !== ".."),
-					);
+					channel = wrapper;
+					wrapper.once("close", () => cancel(new SshFailure("error", "SFTP channel closed")));
+					try {
+						wrapper.readdir(path, (err, entries: FileEntry[]) => {
+							if (err) cancel(failureFor(err));
+							else listing.resolve(entries);
+						});
+					} catch (err) {
+						cancel(failureFor(err));
+					}
 				});
-			});
+				const entries = await listing.promise;
+				return entries
+					.filter((entry) => entry.filename !== "." && entry.filename !== "..")
+					.map<SshDirectoryEntry>((entry) => ({
+						name: entry.filename,
+						type: isDirectoryEntry(entry)
+							? "dir"
+							: isLinkEntry(entry)
+								? "link"
+								: isFileEntry(entry)
+									? "file"
+									: "other",
+					}));
+			} catch (error) {
+				const failure = failureFor(error);
+				if (/no such file/i.test(failure.message)) {
+					throw new SshFailure("error", `No such directory on the remote host: ${path}`);
+				}
+				if (/not a directory/i.test(failure.message)) {
+					throw new SshFailure("error", `Not a directory on the remote host: ${path}`);
+				}
+				throw failure;
+			} finally {
+				finished = true;
+				clearTimeout(timer);
+				signal?.removeEventListener("abort", onCancel);
+				pendingChannels.delete(cancel);
+				channel?.end();
+			}
 		},
 
 		openShell(handlers) {
@@ -521,23 +554,32 @@ export async function openSshSession(
 					return;
 				}
 				const cancel = (error: SshFailure) => {
-					pendingShells.delete(cancel);
+					pendingChannels.delete(cancel);
 					reject(error);
 				};
-				pendingShells.add(cancel);
+				pendingChannels.add(cancel);
 				try {
 					client.shell(
 						{ term: handlers.term ?? "xterm-256color", cols: handlers.cols, rows: handlers.rows },
 						(error, stream) => {
-							pendingShells.delete(cancel);
+							pendingChannels.delete(cancel);
 							if (error) {
 								reject(failureFor(error));
 								return;
 							}
 							let channelClosed = false;
+							const stdout = new StringDecoder("utf8");
+							const stderr = new StringDecoder("utf8");
+							const decode = (decoder: StringDecoder, chunk: Buffer) => {
+								if (channelClosed) return;
+								const text = decoder.write(chunk);
+								if (text) handlers.onData(text);
+							};
 							const notifyClose = (code: number | null) => {
 								if (channelClosed) return;
 								channelClosed = true;
+								const tail = stdout.end() + stderr.end();
+								if (tail) handlers.onData(tail);
 								handlers.onClose?.(code);
 							};
 							// Also guard a channel returned after cancellation: destroying it may emit error.
@@ -555,8 +597,8 @@ export async function openSshSession(
 								reject(connectionFailure ?? connectionClosed());
 								return;
 							}
-							stream.on("data", (chunk: Buffer) => handlers.onData(chunk.toString("utf8")));
-							stream.stderr.on("data", (chunk: Buffer) => handlers.onData(chunk.toString("utf8")));
+							stream.on("data", (chunk: Buffer) => decode(stdout, chunk));
+							stream.stderr.on("data", (chunk: Buffer) => decode(stderr, chunk));
 							stream.once("close", (code: number | null) => notifyClose(code ?? null));
 							resolve({
 								write: (data) => {

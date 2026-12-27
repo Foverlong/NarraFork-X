@@ -17,8 +17,10 @@ export interface BuiltinRule {
 	kind: string;
 	category: "secret" | PersonalRedactionKind;
 	pattern: RegExp;
-	/** When true, group 1 (or first non-empty group) is the secret value; otherwise whole match. */
-	captureGroup?: number;
+	/** Custom rules need a distinct identity even if their display kind matches a builtin. */
+	customKey?: string;
+	/** A declared but unmatched or empty capture never falls back to the full match. */
+	captureGroup?: number | "firstOrWhole";
 	/** Optional boundary characters that must NOT touch the match on either side. */
 	boundChars?: string;
 	/** Optional predicate verifying whether the matched value is a real secret/PII. */
@@ -320,11 +322,13 @@ export function compileCustomRule(rule: RedactionRule): BuiltinRule | null {
 	try {
 		const pattern = compileRedactionRuleRegex(rule);
 		if (pattern.test("")) return null;
+		const kind = normalizeRedactionRuleKind(rule.kind);
 		return {
-			kind: normalizeRedactionRuleKind(rule.kind),
+			kind,
 			category: "secret",
+			customKey: `${kind}:${rule.prefix ? "prefix" : "regex"}:${pattern.source}`,
 			pattern,
-			captureGroup: rule.regex ? 1 : undefined,
+			captureGroup: rule.regex ? "firstOrWhole" : undefined,
 		};
 	} catch {
 		return null;

@@ -123,7 +123,7 @@ async function bootstrap() {
 	 * Returns null (and installs nothing) unless this document is a deliberately embedded
 	 * panel; see `lib/host-bridge.ts` for the guards.
 	 */
-	if (!isPublicShare) installHostBridge();
+	const hostBridge = isPublicShare ? null : installHostBridge();
 	// Before React mounts, so the first gesture on the first paint is already
 	// covered. Safari in a browser tab ignores index.html's `user-scalable=no`, and
 	// a component-level handler is structurally too late (see pinch-zoom-guard.ts).
@@ -140,6 +140,7 @@ async function bootstrap() {
 
 	// Wait only for global common/errors copy; localized route gates load the rest.
 	await initI18n(getInitialNamespaces(window.location.pathname));
+	if (hostBridge) await hostBridge.ready;
 	// App's authenticated plugin hosts share the React Query-owned snapshot.
 	// A separate bootstrap fetch would duplicate their first cold read.
 

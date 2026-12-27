@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { EventEmitter } from "node:events";
 import { createServer, type Socket } from "node:net";
 import { PassThrough } from "node:stream";
 import { Client, type ClientChannel, type ConnectConfig } from "ssh2";
@@ -210,6 +211,88 @@ describe("SSH transport cancellation", () => {
 		await waitFor(() => onClose.mock.calls.length === 1);
 		expect(() => clients[0]?.emit("error", new Error("late socket error"))).not.toThrow();
 		expect(onClose).toHaveBeenCalledTimes(1);
+	});
+
+	test("connection-wide failure resolves the lifecycle once, retaining the original error", async () => {
+		const session = await openSshSession(await fixtureSpec());
+		clients[0].emit("error", new Error("connection lost"));
+		clients[0].emit("close");
+		session.close();
+		expect((await session.closed).message).toBe("connection lost");
+	});
+
+	test("shell decodes interleaved stdout and stderr independently and flushes once before close", async () => {
+		const session = await openSshSession(await fixtureSpec());
+		const stream = Object.assign(new PassThrough(), { stderr: new PassThrough() });
+		spyOn(Client.prototype, "shell").mockImplementation(function (
+			this: Client,
+			...args: unknown[]
+		) {
+			const complete = args.at(-1) as (error: undefined, channel: ClientChannel) => void;
+			complete(undefined, stream as unknown as ClientChannel);
+			return this;
+		});
+		const output: string[] = [];
+		await session.openShell({
+			cols: 80,
+			rows: 24,
+			onData: (text) => output.push(text),
+			onClose: () => output.push("closed"),
+		});
+		const first = Buffer.from("中文");
+		const second = Buffer.from("\u{1f642}");
+		stream.emit("data", first.subarray(0, 1));
+		stream.stderr.emit("data", second.subarray(0, 2));
+		stream.emit("data", first.subarray(1));
+		stream.stderr.emit("data", second.subarray(2));
+		stream.emit("data", first.subarray(0, 1));
+		stream.emit("close", 0);
+		stream.emit("error", new Error("late event"));
+		stream.emit("data", first);
+		expect(output).toEqual(["中文", "\u{1f642}", "\uFFFD", "closed"]);
+		session.close();
+	});
+
+	test("SFTP deadline covers channel setup and closes a late channel without reading", async () => {
+		const session = await openSshSession(await fixtureSpec());
+		let complete!: (error: undefined, wrapper: unknown) => void;
+		spyOn(Client.prototype, "sftp").mockImplementation(function (this: Client, ...args: unknown[]) {
+			complete = args.at(-1) as typeof complete;
+			return this;
+		});
+		await expect(session.readdir(".", { timeoutMs: 20 })).rejects.toMatchObject({
+			kind: "timeout",
+		});
+		const late = Object.assign(new EventEmitter(), {
+			end: mock(() => {}),
+			readdir: mock(() => {}),
+		});
+		complete(undefined, late);
+		expect(late.end).toHaveBeenCalledTimes(1);
+		expect(late.readdir).not.toHaveBeenCalled();
+		session.close();
+	});
+
+	test("SFTP read timeout and cancellation close only their own channel", async () => {
+		const session = await openSshSession(await fixtureSpec());
+		const end = mock(() => {});
+		const readdir = mock(() => {});
+		spyOn(Client.prototype, "sftp").mockImplementation(function (this: Client, ...args: unknown[]) {
+			const complete = args.at(-1) as (error: undefined, wrapper: unknown) => void;
+			complete(undefined, Object.assign(new EventEmitter(), { end, readdir }));
+			return this;
+		});
+		await expect(session.readdir(".", { timeoutMs: 20 })).rejects.toMatchObject({
+			kind: "timeout",
+		});
+		const controller = new AbortController();
+		const reading = session.readdir(".", { signal: controller.signal });
+		controller.abort();
+		await expect(reading).rejects.toThrow(/cancelled/);
+		expect(readdir).toHaveBeenCalledTimes(2);
+		expect(end).toHaveBeenCalledTimes(2);
+		expect((await session.exec("still alive")).code).toBe(0);
+		session.close();
 	});
 
 	test("exec bounds stderr accumulation with maxBytes", async () => {

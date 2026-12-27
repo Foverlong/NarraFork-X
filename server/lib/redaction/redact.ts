@@ -12,17 +12,20 @@ import {
 } from "@shared/redaction";
 import { BUILTIN_REDACTION_RULES, type BuiltinRule, compileCustomRule } from "./rules";
 import { mapRedactionValue } from "./value-walker";
+import { mappingBudgetExceeded } from "./worker-protocol";
 
 export interface RedactionMapping {
-	placeholder: string;
-	value: string;
-	kind: string;
+	readonly placeholder: string;
+	readonly value: string;
+	readonly kind: string;
+	/** Builtin category or normalized custom rule key. Unscoped mappings restore only. */
+	readonly source?: string;
 }
 export interface RedactionSnapshot {
 	key: Uint8Array;
 	mappings: RedactionMapping[];
 }
-const MAX_MAPPING_CHARS = 4 * 1024 * 1024;
+const MAX_MAPPING_CHARS = REDACTION_LIMITS.maxMappingChars;
 const MAX_MATCHES = 50_000;
 
 const PLACEHOLDER_REGEX = /\{\{([A-Z][A-Z0-9_]{0,23})_([a-z0-9]{8,12})\}\}/g;
@@ -50,6 +53,7 @@ interface MatchSpan {
 	end: number;
 	kind: string;
 	value: string;
+	source?: string;
 }
 
 function touchesBoundChar(text: string, start: number, end: number, boundChars?: string): boolean {
@@ -72,21 +76,46 @@ function buildPreview(value: string): string {
 	return `${value.slice(0, 4)}…${value.slice(-4)}`;
 }
 
-export class RedactionEngine {
+/** The only operations available while consuming a response. */
+export abstract class RedactionRestorer {
+	abstract lookupOriginal(placeholder: string): string | undefined;
+
+	restoreText(text: string): { text: string; restored: number; unresolved: number } {
+		if (!text?.includes("{{")) return { text, restored: 0, unresolved: 0 };
+		let restored = 0;
+		let unresolved = 0;
+		const output = text.replace(PLACEHOLDER_REGEX, (full) => {
+			const original = this.lookupOriginal(full);
+			if (original !== undefined) {
+				restored += 1;
+				return original;
+			}
+			unresolved += 1;
+			return full;
+		});
+		return { text: output, restored, unresolved };
+	}
+
+	restoreValue<T>(value: T): T {
+		return mapRedactionValue(value, (text) => this.restoreText(text).text);
+	}
+}
+
+export class RedactionEngine extends RedactionRestorer {
 	private readonly secretKey: Buffer;
 	private mappingChars = 0;
-	private readonly placeholderToValue = new Map<string, string>();
-	private readonly valueToPlaceholder = new Map<string, { placeholder: string; kind: string }>();
-	private readonly knownValues = new Map<string, { placeholder: string; kind: string }>();
+	private readonly byPlaceholder = new Map<string, RedactionMapping>();
+	private readonly byValue = new Map<string, RedactionMapping>();
 
 	constructor(secretKey?: Buffer) {
+		super();
 		this.secretKey = secretKey ?? randomBytes(32);
 	}
 
-	makePlaceholder(kind: string, value: string): string {
-		const cached = this.valueToPlaceholder.get(value);
+	makePlaceholder(kind: string, value: string, source?: string): string {
+		const cached = this.byValue.get(value);
 		if (cached && cached.kind === kind) {
-			this.remember(cached.placeholder, value, kind);
+			this.remember(cached.placeholder, value, kind, source);
 			return cached.placeholder;
 		}
 
@@ -98,64 +127,36 @@ export class RedactionEngine {
 		const placeholder = `{{${kind}_${tag}}}`;
 
 		// Keep bounded LRU order
-		this.remember(placeholder, value, kind);
+		this.remember(placeholder, value, kind, source);
 		return placeholder;
 	}
 
-	private remember(placeholder: string, value: string, kind: string): void {
-		if (value.length > MAX_MAPPING_CHARS) throw new Error("Redaction mapping exceeds its budget");
-		const old = this.placeholderToValue.get(placeholder);
-		if (old !== undefined) {
-			if (old !== value) throw new Error("Redaction placeholder collision");
-			this.mappingChars -= old.length;
-			this.placeholderToValue.delete(placeholder);
+	private remember(placeholder: string, value: string, kind: string, source?: string): void {
+		if (value.length > MAX_MAPPING_CHARS) throw mappingBudgetExceeded();
+		const old = this.byPlaceholder.get(placeholder);
+		if (old) {
+			if (old.value !== value) throw new Error("Redaction placeholder collision");
+			this.mappingChars -= old.value.length;
+			this.byPlaceholder.delete(placeholder);
 		}
-		this.placeholderToValue.set(placeholder, value);
+		const mapping = { placeholder, value, kind, source };
+		this.byPlaceholder.set(placeholder, mapping);
 		this.mappingChars += value.length;
-		this.valueToPlaceholder.set(value, { placeholder, kind });
-		if (value.length >= MIN_KNOWN_LENGTH && kind !== "TERM") {
-			this.knownValues.delete(value);
-			this.knownValues.set(value, { placeholder, kind });
-		}
+		this.byValue.set(value, mapping);
 		while (
-			this.placeholderToValue.size > REDACTION_LIMITS.maxKnownValues ||
+			this.byPlaceholder.size > REDACTION_LIMITS.maxKnownValues ||
 			this.mappingChars > MAX_MAPPING_CHARS
 		) {
-			const oldest = this.placeholderToValue.keys().next().value;
+			const oldest = this.byPlaceholder.values().next().value;
 			if (!oldest) break;
-			const oldValue = this.placeholderToValue.get(oldest);
-			this.placeholderToValue.delete(oldest);
-			if (oldValue !== undefined) {
-				this.mappingChars -= oldValue.length;
-				if (this.valueToPlaceholder.get(oldValue)?.placeholder === oldest)
-					this.valueToPlaceholder.delete(oldValue);
-				if (this.knownValues.get(oldValue)?.placeholder === oldest)
-					this.knownValues.delete(oldValue);
-			}
+			this.byPlaceholder.delete(oldest.placeholder);
+			this.mappingChars -= oldest.value.length;
+			if (this.byValue.get(oldest.value) === oldest) this.byValue.delete(oldest.value);
 		}
 	}
 
 	lookupOriginal(placeholder: string): string | undefined {
-		return this.placeholderToValue.get(placeholder);
-	}
-
-	/** Restore all known placeholders inside a plain string. */
-	restoreText(text: string): { text: string; restored: number; unresolved: number } {
-		if (!text?.includes("{{")) {
-			return { text, restored: 0, unresolved: 0 };
-		}
-		let restored = 0;
-		let unresolved = 0;
-		const output = text.replace(PLACEHOLDER_REGEX, (full) => {
-			const original = this.placeholderToValue.get(full);
-			if (original !== undefined) {
-				restored += 1;
-				return original;
-			}
-			unresolved += 1;
-			return full;
-		});
-		return { text: output, restored, unresolved };
+		return this.byPlaceholder.get(placeholder)?.value;
 	}
 
 	private isRuleEnabled(rule: BuiltinRule, config: RedactionSettings): boolean {
@@ -196,9 +197,12 @@ export class RedactionEngine {
 				let start = match.index;
 				let end = start + value.length;
 
-				if (rule.captureGroup) {
-					const captured = match[rule.captureGroup];
-					const indices = match.indices?.[rule.captureGroup];
+				// match.length counts every declared group, even when an optional group did not match.
+				const group =
+					rule.captureGroup === "firstOrWhole" ? (match.length > 1 ? 1 : 0) : rule.captureGroup;
+				if (group) {
+					const captured = match[group];
+					const indices = match.indices?.[group];
 					if (!captured || !indices) continue;
 					[start, end] = indices;
 					value = captured;
@@ -210,7 +214,7 @@ export class RedactionEngine {
 				if (allowSet.has(value.toLowerCase())) continue;
 				if (rule.validate && !rule.validate(value, text, start, end)) continue;
 
-				spans.push({ start, end, kind: rule.kind, value });
+				spans.push({ start, end, kind: rule.kind, value, source: rule.customKey ?? rule.category });
 			}
 		}
 
@@ -239,9 +243,12 @@ export class RedactionEngine {
 			}
 		}
 
-		// Known-value scrubbing: re-mask previously seen secrets even without surrounding markers
-		if (config.secrets && this.knownValues.size > 0) {
-			for (const [knownValue, meta] of this.knownValues) {
+		// Remembered values may lack their original markers. Only reapply a still-active source,
+		// not a different user rule or builtin that happens to have the same display kind.
+		if (activeRules.length && this.byPlaceholder.size) {
+			const activeSources = new Set(activeRules.map((rule) => rule.customKey ?? rule.category));
+			for (const { value: knownValue, kind, source } of this.byPlaceholder.values()) {
+				if (!source || !activeSources.has(source) || knownValue.length < MIN_KNOWN_LENGTH) continue;
 				if (allowSet.has(knownValue.toLowerCase())) continue;
 				let idx = text.indexOf(knownValue);
 				while (idx !== -1) {
@@ -249,8 +256,9 @@ export class RedactionEngine {
 					spans.push({
 						start: idx,
 						end: idx + knownValue.length,
-						kind: meta.kind,
+						kind,
 						value: knownValue,
+						source,
 					});
 					idx = text.indexOf(knownValue, idx + knownValue.length);
 				}
@@ -274,7 +282,7 @@ export class RedactionEngine {
 		let pos = 0;
 		for (const span of chosen) {
 			out += text.slice(pos, span.start);
-			const placeholder = this.makePlaceholder(span.kind, span.value);
+			const placeholder = this.makePlaceholder(span.kind, span.value, span.source);
 			out += placeholder;
 			hits.push({
 				kind: span.kind,
@@ -309,14 +317,8 @@ export class RedactionEngine {
 			protocol,
 		);
 		// Never emit placeholders whose map was evicted while preparing this same request.
-		if (hits.some((hit) => !this.placeholderToValue.has(hit.placeholder)))
-			throw new Error("Redaction mapping budget exceeded");
+		if (hits.some((hit) => !this.byPlaceholder.has(hit.placeholder))) throw mappingBudgetExceeded();
 		return { value: masked, hits };
-	}
-
-	/** Recursively restore placeholders inside a JSON-compatible payload (e.g., tool arguments). */
-	restoreValue<T>(value: T): T {
-		return mapRedactionValue(value, (text) => this.restoreText(text).text);
 	}
 
 	/** A bounded copy; never log or persist this in-memory restoration material. */
@@ -324,22 +326,22 @@ export class RedactionEngine {
 		return { key: new Uint8Array(this.secretKey), mappings: this.exportMappings() };
 	}
 
-	exportMappings(): RedactionMapping[] {
-		return [...this.placeholderToValue].map(([placeholder, value]) => {
-			const kind = /^\{\{([A-Z][A-Z0-9_]{0,23})_[a-z0-9]{8,12}\}\}$/.exec(placeholder)?.[1];
-			if (!kind) throw new Error("Invalid redaction mapping");
-			return { placeholder, value, kind };
-		});
+	exportMappings(hits?: readonly RedactionHit[]): RedactionMapping[] {
+		const requested = hits && new Set(hits.map((hit) => hit.placeholder));
+		const mappings: RedactionMapping[] = [];
+		for (const mapping of this.byPlaceholder.values()) {
+			if (!requested || requested.has(mapping.placeholder)) mappings.push({ ...mapping });
+		}
+		return mappings;
 	}
 
 	/** Merge a completed task, rather than overwriting another task's remembered values. */
 	importMappings(mappings: readonly RedactionMapping[]): void {
-		if (mappings.length > REDACTION_LIMITS.maxKnownValues)
-			throw new Error("Redaction mapping budget exceeded");
+		if (mappings.length > REDACTION_LIMITS.maxKnownValues) throw mappingBudgetExceeded();
 		for (const entry of mappings) {
 			if (typeof entry.value !== "string" || !/^[A-Z][A-Z0-9_]{0,23}$/.test(entry.kind))
 				throw new Error("Invalid redaction mapping");
-			this.remember(entry.placeholder, entry.value, entry.kind);
+			this.remember(entry.placeholder, entry.value, entry.kind, entry.source);
 		}
 	}
 }

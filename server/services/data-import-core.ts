@@ -4,10 +4,8 @@ import {
 	COMMUNICATION_LIMITS,
 	type CommunicationImportReport,
 } from "@shared/narrator-communication";
-import {
-	backfillNarratorAliasSelectors,
-	recomputeNarratorAliasSelectors,
-} from "../db/alias-selector-backfill";
+import { foldHandle, MAX_HANDLE_LENGTH } from "@shared/narrator-handle";
+import { recomputeNarratorAliasSelectors } from "../db/alias-selector-backfill";
 import { AppError } from "../lib/errors";
 import { generateId } from "../lib/id";
 import { logger } from "../lib/logger";
@@ -139,6 +137,16 @@ export function mergeImportDatabase(
 				}>;
 				const column = fks.find((fk) => fk.id === violation.fkid)?.from;
 				if (!column) continue;
+				// These are part of the promised history, not optional cross-instance metadata.
+				if (
+					violation.table === "narrator_message_refs" ||
+					violation.table === "narrator_messages" ||
+					violation.table === "narrator_blocks" ||
+					violation.table === "narrator_tool_calls" ||
+					column === "fork_message_id" ||
+					column === "refs_inherited_from"
+				)
+					incompleteHistory();
 				try {
 					repaired += changesOf(
 						sqlite.run(`UPDATE main.${violation.table} SET "${column}" = NULL WHERE rowid = ?`, [
@@ -174,8 +182,7 @@ export function mergeImportDatabase(
 	 * and keep it on a local coordinator that an overwrite would otherwise strip. Set-based and
 	 * limited to the incoming ids, in the import transaction.
 	 */
-	function reconcileImportedTeamTraits(attachName: string): void {
-		const incoming = `SELECT id FROM ${attachName}.narrators`;
+	function reconcileImportedTeamTraits(incoming: string): void {
 		const hasTeamTrait = `EXISTS (SELECT 1 FROM json_each(main.narrators.traits) WHERE value = 'team')`;
 		const hasTeamRow = `EXISTS (SELECT 1 FROM main.project_teams WHERE narrator_id = main.narrators.id)`;
 		const stripped = changesOf(
@@ -233,14 +240,14 @@ export function mergeImportDatabase(
 	 */
 	function dedupeIncomingHandles(attachName: string, ids: string[]): Map<string, string> {
 		const renamed = new Map<string, string>();
-		const taken = new Set(
+		if (!ids.length || !tableColumns(attachName, "narrators").includes("handle_fold"))
+			return renamed;
+		const taken = new Map(
 			(
 				sqlite
-					.prepare(`SELECT handle_fold FROM main.narrators WHERE handle_fold IS NOT NULL`)
-					.all() as Array<{
-					handle_fold: string;
-				}>
-			).map((row) => row.handle_fold),
+					.prepare(`SELECT id, handle_fold FROM main.narrators WHERE handle_fold IS NOT NULL`)
+					.all() as Array<{ id: string; handle_fold: string }>
+			).map((row) => [row.handle_fold, row.id]),
 		);
 		for (const id of ids) {
 			const row = sqlite
@@ -248,21 +255,22 @@ export function mergeImportDatabase(
 				.get(id) as { handle: string | null; handle_fold: string | null } | undefined;
 			const fold = row?.handle_fold ?? null;
 			if (!fold) continue;
-			if (!taken.has(fold)) {
-				taken.add(fold);
+			if (!taken.has(fold) || taken.get(fold) === id) {
+				taken.set(fold, id);
 				continue;
 			}
-			const base = row?.handle?.trim() || fold;
+			const base = Array.from(row?.handle?.trim() || fold);
 			for (let suffix = 2; suffix < 500; suffix += 1) {
-				const candidate = `${base}-${suffix}`;
-				const candidateFold = candidate.toLowerCase();
-				if (taken.has(candidateFold)) continue;
+				const ending = `-${suffix}`;
+				const candidate = base.slice(0, MAX_HANDLE_LENGTH - ending.length).join("") + ending;
+				const candidateFold = foldHandle(candidate);
+				if (taken.has(candidateFold) && taken.get(candidateFold) !== id) continue;
 				sqlite.run(`UPDATE ${attachName}.narrators SET handle = ?, handle_fold = ? WHERE id = ?`, [
 					candidate,
 					candidateFold,
 					id,
 				]);
-				taken.add(candidateFold);
+				taken.set(candidateFold, id);
 				renamed.set(id, candidate);
 				break;
 			}
@@ -285,16 +293,27 @@ export function mergeImportDatabase(
 			excludeNarrators?: string[];
 			/** 无论目标库有没有对应行都置 NULL 的列（会话整类未导入时用）。 */
 			forceNull?: string[];
+			/** Worker-built SQL only. Never take expressions or table names from the archive. */
+			sourceTable?: string;
+			filter?: string;
+			values?: Record<string, string>;
 		},
 	): number {
+		const source = options?.sourceTable ?? table;
 		const target = new Set(tableColumns("main", table));
-		const shared = tableColumns(attachName, table).filter((name) => target.has(name));
+		const shared = tableColumns(attachName, source).filter((name) => target.has(name));
+		for (const name of Object.keys(options?.values ?? {})) {
+			if (target.has(name) && !shared.includes(name)) shared.push(name);
+		}
 		if (shared.length === 0) return 0;
 		const cols = shared.map((name) => `"${name}"`).join(", ");
 		const absentFks = options?.nullAbsentFks ? absentForeignKeyColumns(table) : undefined;
 		const forcedNull = new Set(options?.forceNull ?? []);
 		const select = shared
-			.map((name) => (forcedNull.has(name) ? "NULL" : columnValue(name, absentFks)))
+			.map(
+				(name) =>
+					options?.values?.[name] ?? (forcedNull.has(name) ? "NULL" : columnValue(name, absentFks)),
+			)
 			.join(", ");
 		const where = options?.where;
 		const excluded = options?.excludeNarrators ?? [];
@@ -309,26 +328,252 @@ export function mergeImportDatabase(
 			const absent = groups.map((group) => `narrator_id NOT IN ${group}`).join(" AND ");
 			filters.push(`(narrator_id IS NULL OR (${absent}))`);
 			params.push(...chunkParams);
-		} else if (
-			excluded.length > 0 &&
-			table === "narrator_blocks" &&
-			tableColumns(attachName, "narrator_messages").includes("id")
-		) {
-			// 块行没有 narrator_id。跳过的会话只通过它的消息把块排除掉。
-			const { groups, params: chunkParams } = chunkedInLists(excluded);
-			const owned = groups.map((group) => `narrator_id IN ${group}`).join(" OR ");
-			filters.push(
-				`message_id NOT IN (SELECT id FROM ${attachName}.narrator_messages WHERE ${owned})`,
-			);
-			params.push(...chunkParams);
 		}
+		if (options?.filter) filters.push(options.filter);
 		const clause = filters.length > 0 ? ` WHERE ${filters.join(" AND ")}` : "";
 		return changesOf(
 			sqlite.run(
-				`INSERT OR IGNORE INTO main.${table} (${cols}) SELECT ${select} FROM ${attachName}.${table}${clause}`,
+				`INSERT OR IGNORE INTO main.${table} (${cols}) SELECT ${select} FROM ${attachName}.${source} AS src${clause}`,
 				params,
 			),
 		);
+	}
+
+	function incompleteHistory(): never {
+		throw new AppError(
+			"Cannot restore all session history dependencies. Check the archive and parent sessions before retrying.",
+			409,
+			"IMPORT_HISTORY_INCOMPLETE",
+		);
+	}
+
+	function historyConflict(): never {
+		throw new AppError(
+			"Session histories have conflicting message positions. Skip the conflicting session or restore into an empty instance.",
+			409,
+			"IMPORT_HISTORY_CONFLICT",
+		);
+	}
+
+	// A skipped parent may have an older or unrelated local prefix. Materialize the source
+	// window into the accepted fork, never into that parent. Mirror narrator-refs-backfill:
+	// shrinking upper bounds, no segment-hidden refs, no inherited delivery receipts.
+	function materializeSkippedPrefixes(accepted: string, owners: string, refs: string): void {
+		if (
+			sqlite
+				.prepare(`SELECT 1 FROM main.narrators WHERE id IN (${accepted}) AND (
+			(refs_inherited_from IS NULL) <> (refs_backfill_cursor IS NULL) OR
+			(refs_backfill_cursor IS NOT NULL AND (typeof(refs_backfill_cursor) <> 'integer' OR refs_backfill_cursor < 0))) LIMIT 1`)
+				.get()
+		)
+			incompleteHistory();
+		const roots = `SELECT id, refs_inherited_from, refs_backfill_cursor FROM main.narrators
+			WHERE id IN (${accepted}) AND refs_inherited_from NOT IN (${accepted})`;
+		if (!sqlite.prepare(`SELECT 1 FROM (${roots}) LIMIT 1`).get()) return;
+		const lineage = `temp.${attachName}_lineage`;
+		sqlite.run(`CREATE TEMP TABLE ${lineage} AS WITH RECURSIVE path(child, parent, ceiling, depth) AS (
+			SELECT *, 1 FROM (${roots})
+			UNION ALL SELECT p.child, n.refs_inherited_from, MIN(p.ceiling, n.refs_backfill_cursor), p.depth + 1
+			FROM path p JOIN ${attachName}.narrators n ON n.id = p.parent
+			WHERE n.refs_inherited_from IS NOT NULL AND p.depth <= 32
+		) SELECT * FROM path`);
+		if (
+			sqlite
+				.prepare(`SELECT 1 FROM ${lineage} WHERE depth > 32 OR typeof(ceiling) <> 'integer'
+			OR ceiling < 0 OR parent NOT IN (SELECT id FROM ${owners}) LIMIT 1`)
+				.get()
+		)
+			incompleteHistory();
+		const source = `${attachName}.narrator_message_refs`;
+		const columns = tableColumns(attachName, "narrator_message_refs");
+		if (!columns.length) incompleteHistory();
+		// Avoid unbounded fan-out if many forks share a long prefix.
+		const limit = 100_000;
+		const copied = sqlite.run(
+			`INSERT INTO temp.${refs} (id, narrator_id, message_id, seq, is_compact)
+			SELECT ? || '_' || ROW_NUMBER() OVER (), p.child, r.message_id, r.seq,
+			${columns.includes("is_compact") ? "r.is_compact" : "0"}
+			FROM ${lineage} p JOIN ${source} r ON r.narrator_id = p.parent AND r.seq < p.ceiling
+			${columns.includes("segment_compact_id") ? "WHERE r.segment_compact_id IS NULL" : ""}
+			LIMIT ${limit + 1}`,
+			[generateId()],
+		);
+		if (copied.changes > limit) incompleteHistory();
+		sqlite.run(`UPDATE main.narrators SET refs_inherited_from = NULL, refs_backfill_cursor = NULL
+			WHERE id IN (SELECT child FROM ${lineage})`);
+		sqlite.run(`DROP TABLE ${lineage}`);
+	}
+
+	/** Keep history planning on the import worker. Temp tables contain keys, never bodies. */
+	function copyHistory(touchedIds: string[], skippedByChoice: string[], refBaseline: number): void {
+		if (touchedIds.length === 0) return;
+		const owners = `temp.${attachName}_owners`;
+		const accepted = `SELECT id FROM ${owners} WHERE accepted`;
+		const authorized = `SELECT id FROM ${owners}`;
+		const refs = `${attachName}_refs`;
+		const plan = `temp.${attachName}_messages`;
+		const source = `${attachName}.narrator_messages`;
+		const exists = (query: string) => !!sqlite.prepare(`SELECT 1 FROM ${query} LIMIT 1`).get();
+		sqlite.run(`CREATE TEMP TABLE ${owners} (id TEXT PRIMARY KEY, accepted INTEGER)`);
+		sqlite.run(
+			`INSERT INTO ${owners} SELECT value, 1 FROM json_each(?) UNION ALL SELECT value, 0 FROM json_each(?)`,
+			[JSON.stringify(touchedIds), JSON.stringify(skippedByChoice)],
+		);
+		// Use the destination columns/defaults for old archives, add materialized refs separately.
+		const columns = tableColumns(attachName, "narrator_message_refs");
+		sqlite.run(`CREATE TEMP TABLE ${refs} (id TEXT, narrator_id TEXT, message_id TEXT, seq INTEGER,
+			is_compact INTEGER DEFAULT 0, segment_compact_id TEXT, injection_consumed_at INTEGER)`);
+		if (columns.length) {
+			const shared = tableColumns("temp", refs)
+				.filter((c) => columns.includes(c))
+				.join(", ");
+			sqlite.run(`INSERT INTO temp.${refs} (${shared}) SELECT ${shared} FROM ${attachName}.narrator_message_refs
+				WHERE narrator_id IN (${accepted})`);
+		}
+		materializeSkippedPrefixes(accepted, owners, refs);
+		if (exists(`temp.${refs} WHERE id IS NULL OR message_id IS NULL OR typeof(seq) <> 'integer'`))
+			incompleteHistory();
+
+		// Owner and reader are independent. Shared, missing bodies move to ONE accepted holder;
+		// inserting with the skipped owner would mutate it through history revision triggers.
+		// Protect existing skipped bodies (also when referenced by more than one session).
+		sqlite.run(
+			`CREATE TEMP TABLE ${plan} (id TEXT PRIMARY KEY, owner TEXT, holder TEXT, protected INTEGER)`,
+		);
+		sqlite.run(`INSERT INTO ${plan}
+			SELECT m.id, m.narrator_id, CASE WHEN m.narrator_id IN (${accepted}) THEN m.narrator_id ELSE r.holder END,
+			 old.id IS NOT NULL AND (old.narrator_id NOT IN (${accepted}) OR m.narrator_id NOT IN (${accepted}) OR EXISTS (
+				SELECT 1 FROM main.narrator_message_refs h WHERE h.message_id = m.id AND h.narrator_id NOT IN (${accepted})))
+			FROM ${source} m LEFT JOIN (
+				SELECT message_id, MIN(narrator_id) holder FROM (
+					SELECT message_id, narrator_id FROM temp.${refs}
+					UNION ALL SELECT fork_message_id, id FROM main.narrators WHERE id IN (${accepted}) AND fork_message_id IS NOT NULL
+				) GROUP BY message_id
+			) r ON r.message_id = m.id LEFT JOIN main.narrator_messages old ON old.id = m.id
+			WHERE r.holder IS NOT NULL OR m.narrator_id IN (${accepted})`);
+		const planned = `SELECT id FROM ${plan}`;
+		const writable = `${planned} WHERE NOT protected`;
+		if (
+			exists(`${plan} p LEFT JOIN main.narrator_messages old ON old.id = p.id
+			WHERE p.owner NOT IN (${authorized}) OR p.owner IS NULL OR old.narrator_id NOT IN (${authorized})`) ||
+			exists(`temp.${refs} WHERE message_id NOT IN (${planned})`) ||
+			exists(
+				`main.narrators WHERE id IN (${accepted}) AND fork_message_id IS NOT NULL AND fork_message_id NOT IN (${planned})`,
+			)
+		)
+			incompleteHistory();
+		const messageColumns = tableColumns(attachName, "narrator_messages");
+		const author = messageColumns.includes("author_narrator_id")
+			? "src.author_narrator_id"
+			: "NULL";
+		if (
+			exists(`${source} src JOIN ${plan} p ON p.id = src.id JOIN main.narrator_messages old ON old.id = p.id
+			WHERE p.protected AND (old.role IS NOT src.role OR old.content_json IS NOT src.content_json OR
+			COALESCE(old.author_narrator_id, old.narrator_id) IS NOT COALESCE(${author}, src.narrator_id))`)
+		)
+			incompleteHistory();
+		copyTable(attachName, "narrator_messages", {
+			nullAbsentFks: true,
+			filter: `src.id IN (${writable})`,
+			values: {
+				narrator_id: `(SELECT holder FROM ${plan} WHERE id = src.id)`,
+				author_narrator_id: `CASE WHEN src.narrator_id IN (${accepted}) THEN ${author} ELSE COALESCE(${author}, src.narrator_id) END`,
+			},
+		});
+		if (exists(`${plan} p LEFT JOIN main.narrator_messages m ON m.id = p.id WHERE m.id IS NULL`))
+			incompleteHistory();
+
+		// Insert tools before blocks: an insert trigger reopens an existing bound block.
+		const tools = tableColumns(attachName, "narrator_tool_calls");
+		if (tools.length) {
+			const origin = tools.includes("execution_origin_tool_call_id")
+				? "src.execution_origin_tool_call_id"
+				: "NULL";
+			if (
+				exists(`${attachName}.narrator_tool_calls t JOIN ${plan} p ON t.message_id = p.id
+				WHERE t.narrator_id NOT IN (${authorized}) OR t.narrator_id IS NULL`)
+			)
+				incompleteHistory();
+			// An existing bound block belongs to the same envelope or the tool INSERT
+			// trigger could reopen a completely unrelated (possibly skipped) message.
+			if (
+				tools.includes("block_id") &&
+				exists(`${attachName}.narrator_tool_calls t
+				JOIN ${plan} p ON p.id = t.message_id JOIN main.narrator_blocks b ON b.id = t.block_id
+				WHERE b.message_id IS NOT t.message_id`)
+			)
+				incompleteHistory();
+			copyTable(attachName, "narrator_tool_calls", {
+				nullAbsentFks: true,
+				filter: `src.message_id IN (${writable})`,
+				values: {
+					narrator_id: `CASE WHEN src.narrator_id IN (${accepted}) THEN src.narrator_id ELSE (SELECT holder FROM ${plan} WHERE id = src.message_id) END`,
+					// A transferred tool is history, not authority to execute a parent attempt.
+					execution_origin_tool_call_id: `CASE WHEN src.narrator_id IN (${accepted}) THEN ${origin} ELSE COALESCE(${origin}, src.id) END`,
+				},
+			});
+		}
+		copyTable(attachName, "narrator_blocks", { filter: `src.message_id IN (${writable})` });
+		for (const table of ["narrator_blocks", "narrator_tool_calls"]) {
+			const fields = tableColumns(attachName, table);
+			if (!fields.length) continue;
+			// A skipped owner may have additional local rows that were not visible in
+			// this archive. Never expose them by reusing its message for another fork.
+			if (
+				exists(`${plan} WHERE protected`) &&
+				exists(`${plan} p JOIN main.${table} d ON p.id = d.message_id
+				WHERE p.protected AND (d.id, d.message_id) NOT IN (SELECT id, message_id FROM ${attachName}.${table}
+				WHERE id IS NOT NULL AND message_id IS NOT NULL)`)
+			)
+				incompleteHistory();
+			const identity =
+				table === "narrator_blocks"
+					? ["ordinal", "kind", "subtype", "wire_id", "model_text", "payload"]
+					: ["tool_use_id", "block_id", "tool_name", "input_json", "output_json", "status"];
+			const mismatch = identity
+				.filter((c) => fields.includes(c))
+				.map((c) => `d.${c} IS NOT s.${c}`);
+			if (
+				exists(`${attachName}.${table} s JOIN ${plan} p ON p.id = s.message_id
+				LEFT JOIN main.${table} d ON d.id = s.id WHERE d.message_id IS NOT s.message_id
+				OR (p.protected AND (${mismatch.join(" OR ") || "0"}))`)
+			)
+				incompleteHistory();
+		}
+		// Empty assistant envelopes legitimately split into zero rows. Nonempty rows-only
+		// bodies must retain their entire advertised byte count, not just one surviving block.
+		if (
+			exists(`${plan} p JOIN main.narrator_messages m ON m.id = p.id WHERE m.body_rows_only = 1 AND (
+				(m.role <> 'assistant' AND NOT EXISTS (SELECT 1 FROM main.narrator_blocks b WHERE b.message_id = p.id)) OR
+				(m.body_bytes > 0 AND m.body_bytes IS NOT (SELECT SUM(byte_size) FROM main.narrator_blocks b WHERE b.message_id = p.id)))`) ||
+			// Attempt revisions are bumped by the destination's INSERT trigger. Compare
+			// the immutable ID plus separator, not the revision or a global wire ID.
+			exists(`${plan} p JOIN main.narrator_blocks b ON b.message_id = p.id
+			WHERE b.kind = 'tool' AND b.ledger_revision IS NOT NULL AND NOT EXISTS (
+				SELECT 1 FROM main.narrator_tool_calls t WHERE t.message_id = b.message_id
+				AND t.tool_use_id = b.wire_id AND substr(b.ledger_revision, 1, length(t.id)+1) = t.id || ':')`)
+		)
+			incompleteHistory();
+
+		// Preserve identical (session, message) refs across restores, even if ref IDs differ.
+		// Never renumber an ambiguous merge: compact and inherited boundaries also use seq.
+		copyTable("temp", "narrator_message_refs", { sourceTable: refs });
+		// Do not reject an idempotent overwrite solely because a historical tie was
+		// already present. Check the positions added by this transaction, not old pairs.
+		if (
+			exists(`temp.${refs} i LEFT JOIN main.narrator_message_refs d
+				ON d.narrator_id = i.narrator_id AND d.message_id = i.message_id WHERE d.seq IS NOT i.seq`) ||
+			sqlite
+				.prepare(`SELECT 1 FROM main.narrator_message_refs i WHERE i.rowid > ? AND EXISTS (
+				SELECT 1 FROM main.narrator_message_refs r WHERE r.narrator_id = i.narrator_id
+				AND r.seq = i.seq AND r.message_id <> i.message_id) LIMIT 1`)
+				.get(refBaseline)
+		)
+			historyConflict();
+		sqlite.run(`UPDATE main.narrators SET next_seq = MAX(next_seq, COALESCE((SELECT MAX(r.seq) + 1
+			FROM main.narrator_message_refs r WHERE r.narrator_id = main.narrators.id), 0)) WHERE id IN (${accepted})`);
+		reconcileImportedTeamTraits(accepted);
+		for (const table of [owners, `temp.${refs}`, plan]) sqlite.run(`DROP TABLE ${table}`);
 	}
 
 	/** Hard import budgets, separate from the much smaller topology display budgets. */
@@ -592,7 +837,9 @@ export function mergeImportDatabase(
 		const columnAssignments = narratorColumns
 			.map((name) => {
 				const value = columnValue(name, absentNarratorFks);
-				return `"${name}" = (SELECT ${value} FROM ${attachName}.narrators WHERE id = main.narrators.id)`;
+				const incoming = `(SELECT ${value} FROM ${attachName}.narrators WHERE id = main.narrators.id)`;
+				// Imported history may be older than a local reservation or removed tail.
+				return `"${name}" = ${name === "next_seq" ? `MAX(next_seq, ${incoming})` : incoming}`;
 			})
 			.join(", ");
 
@@ -623,15 +870,6 @@ export function mergeImportDatabase(
 						sqlite.prepare(`SELECT id FROM ${attachName}.narrators`).all() as Array<{ id: string }>
 					).map((row) => row.id)
 				: [];
-			const renamedHandles = include.sessions
-				? dedupeIncomingHandles(attachName, incomingIds)
-				: new Map<string, string>();
-			if (renamedHandles.size > 0) {
-				logger.info("Import renamed conflicting narrator handles", {
-					count: renamedHandles.size,
-					samples: [...renamedHandles].slice(0, 5),
-				});
-			}
 
 			// 自检只修本次新增的行：库里原有的悬空引用不是这次导入造成的，不能顺手动它们。
 			const baselines = new Map<string, number>();
@@ -644,6 +882,7 @@ export function mergeImportDatabase(
 
 			const rejected: string[] = [];
 			const skipped: string[] = [];
+			const skippedByChoice: string[] = [];
 			const touchedNarratorIds: string[] = [];
 			const principal = include.sessions
 				? resolveCommunicationImportPrincipal(options.importingUserId)
@@ -668,8 +907,26 @@ export function mergeImportDatabase(
 						(row) => row.id,
 					),
 				);
-				for (const id of incomingIds) {
+				const accepted = incomingIds.filter((id) => {
+					if (!existing.has(id)) return true;
 					const decision = options.conflictById?.[id] ?? options.conflictDefault ?? "skip";
+					const authorized =
+						options.importingUserId === undefined ||
+						(principal && (!writableBeforeImport || writableBeforeImport.has(id)));
+					if (authorized && decision === "overwrite") return true;
+					if (authorized) skippedByChoice.push(id);
+					skipped.push(id);
+					return false;
+				});
+				counts.sessionsSkipped = skipped.length;
+				const renamedHandles = dedupeIncomingHandles(attachName, accepted);
+				if (renamedHandles.size > 0) {
+					logger.info("Import renamed conflicting narrator handles", {
+						count: renamedHandles.size,
+						samples: [...renamedHandles].slice(0, 5),
+					});
+				}
+				for (const id of accepted) {
 					if (!existing.has(id)) {
 						copyTable(attachName, "narrators", {
 							where: { column: "id", value: id },
@@ -682,15 +939,6 @@ export function mergeImportDatabase(
 						} else {
 							rejected.push(id);
 						}
-						continue;
-					}
-					if (
-						decision === "skip" ||
-						(options.importingUserId !== undefined &&
-							(!principal || (writableBeforeImport && !writableBeforeImport.has(id))))
-					) {
-						counts.sessionsSkipped += 1;
-						skipped.push(id);
 						continue;
 					}
 					// 覆盖只更新会话行本身：删掉本地 refs/tool_calls 会级联抹掉其它表对它们的引用，
@@ -735,25 +983,17 @@ export function mergeImportDatabase(
 			// 2) 消息、引用、工具调用、消息块：按主键追加。
 			//    `body_rows_only = 1` 时正文只在块行里，漏掉块就等于丢了会话内容。
 			if (include.sessions) {
-				copyTable(attachName, "narrator_messages", {
-					nullAbsentFks: true,
-					excludeNarrators: excludedNarrators,
-				});
-				copyTable(attachName, "narrator_message_refs", { excludeNarrators: excludedNarrators });
-				copyTable(attachName, "narrator_tool_calls", {
-					nullAbsentFks: true,
-					excludeNarrators: excludedNarrators,
-				});
-				copyTable(attachName, "narrator_blocks", { excludeNarrators: excludedNarrators });
+				copyHistory(
+					touchedNarratorIds,
+					skippedByChoice,
+					baselines.get("narrator_message_refs") ?? 0,
+				);
 				copyTable(attachName, "recent_tab_archive_marks", {
 					excludeNarrators: excludedNarrators,
 				});
-				reconcileImportedTeamTraits(attachName);
-				// Overwrite keeps destination selector columns when the snapshot predates
-				// them. Recompute from the title and traits just written; skip leaves
-				// those rows alone. The null-only backfill still fills every other row.
+				// A legacy archive can change a title without sending selector columns.
+				// Leave all skipped rows alone, including uninitialized selectors.
 				recomputeNarratorAliasSelectors(sqlite, touchedNarratorIds);
-				backfillNarratorAliasSelectors(sqlite, { ownTransaction: false });
 				copyTable(attachName, "folder_git_identity_bindings");
 				removeInvalidFolderIdentityBindings(baselines.get("folder_git_identity_bindings") ?? 0);
 				if (
@@ -797,11 +1037,7 @@ export function mergeImportDatabase(
 			if (include.requests)
 				addImportedRequestsToUsageDaily(sqlite, baselines.get("api_requests") ?? 0);
 
-			if (include.sessions)
-				remapImportedNarratorModels(
-					incomingIds.filter((id) => !excludedNarrators.includes(id)),
-					prefixRemaps,
-				);
+			if (include.sessions) remapImportedNarratorModels(touchedNarratorIds, prefixRemaps);
 			return counts;
 		});
 		return transaction();

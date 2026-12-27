@@ -6,7 +6,7 @@ import { getSshHostStore, resetSshHostStoreForTests } from "../../lib/ssh-hosts-
 import { knownHostsFilePath } from "../../lib/ssh-known-hosts";
 import type { SshDirectoryEntry, SshSession } from "../../lib/ssh-transport";
 import { createSshHostSchema } from "../../lib/validators/ssh-hosts";
-import { createSshHost } from "../ssh-host-service";
+import { createSshHost, setSshHostTransportForTests } from "../ssh-host-service";
 import { listSshRemoteDirectory, remoteParentPath } from "../ssh-remote-fs-service";
 
 const TREE: Record<string, SshDirectoryEntry[]> = {
@@ -37,6 +37,7 @@ function profile() {
 function sessionWith(readdir: (path: string) => Promise<SshDirectoryEntry[]>): SshSession {
 	return {
 		hostKeyFingerprint: "SHA256:fixture",
+		closed: new Promise<never>(() => {}),
 		exec: async () => ({ code: 0, stdout: "", stderr: "" }),
 		readdir,
 		openShell: async () => {
@@ -62,6 +63,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	setSshHostTransportForTests();
 	rmSync(getSshHostStore().filePath, { force: true });
 	rmSync(knownHostsFilePath(), { force: true });
 	resetSshHostStoreForTests();
@@ -76,7 +78,12 @@ describe("remote parent paths", () => {
 		expect(remoteParentPath("/srv")).toBe("/");
 		expect(remoteParentPath("/")).toBeNull();
 		expect(remoteParentPath("")).toBeNull();
-		expect(remoteParentPath("relative")).toBeNull();
+		expect(remoteParentPath("relative")).toBe(".");
+		expect(remoteParentPath("relative/")).toBe(".");
+		expect(remoteParentPath(".")).toBeNull();
+		expect(remoteParentPath("..")).toBeNull();
+		expect(remoteParentPath("../src")).toBe("..");
+		expect(remoteParentPath("///")).toBeNull();
 	});
 });
 
@@ -126,6 +133,89 @@ describe("listing a remote directory", () => {
 		});
 		expect(askedPath()).toBe(".");
 		expect(listing.entries).toEqual([]);
+	});
+
+	test("the first child of the login directory can navigate back to it", async () => {
+		const session = sessionWith(async (path) =>
+			path === "." ? [{ name: "projects", type: "dir" }] : [],
+		);
+		const home = await listSshRemoteDirectory("fixture", "", { session });
+		expect(home.path).toBe(".");
+		const child = await listSshRemoteDirectory("fixture", home.entries[0].name, { session });
+		expect(child.parent).toBe(home.path);
+		expect(await listSshRemoteDirectory("fixture", child.parent ?? "invalid", { session })).toEqual(
+			home,
+		);
+	});
+
+	test("a stalled directory read times out, aborts its transport and closes its owned session", async () => {
+		const host = profile();
+		let closed = 0;
+		let aborted = false;
+		let reads = 0;
+		setSshHostTransportForTests({
+			connect: async (_host, options) => {
+				options?.signal?.addEventListener("abort", () => {
+					aborted = true;
+				});
+				return {
+					...sessionWith(async () => {
+						reads++;
+						return new Promise<never>(() => {});
+					}),
+					close() {
+						closed++;
+					},
+				};
+			},
+		});
+		await expect(listSshRemoteDirectory(host.id, "", { timeoutMs: 20 })).rejects.toMatchObject({
+			code: "SSH_DIRECTORY_TIMEOUT",
+			statusCode: 504,
+		});
+		expect({ reads, aborted, closed }).toEqual({ reads: 1, aborted: true, closed: 1 });
+	});
+
+	test("aborting during handshake rejects immediately and closes a late session without reading", async () => {
+		const host = profile();
+		const opening = Promise.withResolvers<SshSession>();
+		const closed = Promise.withResolvers<void>();
+		const controller = new AbortController();
+		let reads = 0;
+		setSshHostTransportForTests({ connect: () => opening.promise });
+		const listing = listSshRemoteDirectory(host.id, "", { signal: controller.signal });
+		controller.abort();
+		await expect(listing).rejects.toThrow(/cancelled/);
+		opening.resolve({
+			...sessionWith(async () => {
+				reads++;
+				return [];
+			}),
+			close: closed.resolve,
+		});
+		await closed.promise;
+		expect(reads).toBe(0);
+	});
+
+	test("cancelling an active listing propagates to readdir without closing a borrowed session", async () => {
+		const controller = new AbortController();
+		let closed = false;
+		let aborted = false;
+		const session = sessionWith(async () => []);
+		session.close = () => {
+			closed = true;
+		};
+		session.readdir = (_path, options) => {
+			options?.signal?.addEventListener("abort", () => {
+				aborted = true;
+			});
+			return new Promise<never>(() => {});
+		};
+		const listing = listSshRemoteDirectory("fixture", "", { session, signal: controller.signal });
+		controller.abort();
+		await expect(listing).rejects.toThrow(/cancelled/);
+		expect(aborted).toBe(true);
+		expect(closed).toBe(false);
 	});
 
 	test("a Windows-style path is refused instead of being mangled", async () => {

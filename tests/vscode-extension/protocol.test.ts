@@ -31,6 +31,9 @@ describe("message names agree across the two builds", () => {
 	it("the shell relays every name the SPA listens for", () => {
 		// The SPA accepts `bootstrap` and `sign-out`; both must survive the relay hop or the
 		// corresponding feature is inert.
+		expect(SHELL_HTML).toContain(`"${HOST_BRIDGE_MESSAGES.probe}"`);
+		expect(SHELL_HTML).toContain(`"${HOST_BRIDGE_MESSAGES.ready}"`);
+		expect(SHELL_HTML).toContain(`"${HOST_BRIDGE_MESSAGES.ack}"`);
 		expect(SHELL_HTML).toContain(`"${HOST_BRIDGE_MESSAGES.bootstrap}"`);
 		expect(SHELL_HTML).toContain(`"${HOST_BRIDGE_MESSAGES.signOut}"`);
 	});

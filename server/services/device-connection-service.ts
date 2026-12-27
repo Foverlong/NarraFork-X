@@ -273,6 +273,14 @@ export class DeviceOfflineError extends Error {
 	}
 }
 
+/** Only for an already-dispatched RPC. A spent budget before send has no remote effect. */
+export class DeviceRpcTimeoutError extends Error {
+	constructor(deviceId: string, method: string, timeoutMs: number) {
+		super(`RPC ${method} to device ${deviceId} timed out after ${timeoutMs}ms`);
+		this.name = "DeviceRpcTimeoutError";
+	}
+}
+
 export class DeviceConnectionChangedError extends Error {
 	constructor(deviceId: string, expected: number, actual: number) {
 		super(
@@ -443,7 +451,7 @@ export function sendRpc(
 			: setTimeout(() => {
 					cleanupPending(conn, id);
 					sendCancel(conn, id);
-					reject(new Error(`RPC ${method} to device ${deviceId} timed out after ${timeoutMs}ms`));
+					reject(new DeviceRpcTimeoutError(deviceId, method, timeoutMs));
 				}, timeoutMs);
 
 		const pending: PendingRpc = {

@@ -1,8 +1,29 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import type { PreparedUpdateIdentity } from "../../../shared/update-identity";
 import { downloadUpdate } from "../update-client";
 import { MANAGER_UPDATE_DOWNLOAD_LIMIT, managerUpdateDownloadBody } from "../update-download-body";
 
 const originalFetch = globalThis.fetch;
+const preparedIdentity: PreparedUpdateIdentity = {
+	id: "a".repeat(64),
+	version: "1.2.3",
+	sha512: Buffer.alloc(64).toString("base64"),
+	sizeBytes: 1024,
+	sourceIdentity: {
+		source: "github",
+		repository: "fixture/fork",
+		channel: "beta",
+		platform: "win-x64",
+	},
+	recoveryManifestVersions: [1, 2, 3],
+};
+
+function complete(identity: unknown) {
+	const data = { success: true, version: "1.2.3", preparedIdentity: identity };
+	return new Response(`event: complete\ndata: ${JSON.stringify(data)}\n\n`, {
+		headers: { "content-type": "text/event-stream" },
+	});
+}
 
 afterEach(() => {
 	globalThis.fetch = originalFetch;
@@ -34,17 +55,7 @@ describe("managerUpdateDownloadBody", () => {
 		globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
 			body = String(init?.body ?? "");
 			tls = (init as { tls?: unknown } | undefined)?.tls;
-			const stream = new ReadableStream({
-				start(controller) {
-					controller.enqueue(
-						new TextEncoder().encode(
-							'event: complete\ndata: {"success":true,"version":"1.2.3"}\n\n',
-						),
-					);
-					controller.close();
-				},
-			});
-			return new Response(stream, { status: 200 });
+			return complete(preparedIdentity);
 		}) as typeof fetch;
 
 		const outcome = await downloadUpdate(
@@ -58,12 +69,27 @@ describe("managerUpdateDownloadBody", () => {
 			() => {},
 		);
 
-		expect(outcome.success).toBe(true);
 		expect(body).not.toContain("releaseNotes");
 		expect(JSON.parse(body)).toEqual({
 			releaseInfo: { version: "1.2.3", sha512: "digest" },
 		});
 		expect(tls).toEqual({ rejectUnauthorized: false });
+		expect(outcome).toEqual({ success: true, version: "1.2.3", preparedId: preparedIdentity.id });
+	});
+
+	test("缺失、格式错误或版本不一致的身份不能进入应用阶段", async () => {
+		for (const identity of [
+			undefined,
+			null,
+			preparedIdentity.id,
+			{ ...preparedIdentity, id: "f".repeat(63) },
+			{ ...preparedIdentity, id: "G".repeat(64) },
+			{ ...preparedIdentity, version: "1.2.4" },
+		]) {
+			globalThis.fetch = (async () => complete(identity)) as unknown as typeof fetch;
+			const outcome = await downloadUpdate("http://127.0.0.1:7779", "token", {}, () => {});
+			expect(outcome.success).toBe(false);
+		}
 	});
 
 	test("没有发布信息时字段留空", () => {

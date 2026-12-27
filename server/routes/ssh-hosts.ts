@@ -173,5 +173,7 @@ sshHostRoutes.get("/:id/remote-fs", async (c) => {
 	if (!id) throw new NotFoundError("SSH host", "");
 	const parsed = sshRemotePathSchema.safeParse({ path: c.req.query("path") });
 	if (!parsed.success) throw new ValidationError(parsed.error.message);
-	return c.json(await listSshRemoteDirectory(id, parsed.data.path ?? ""));
+	return c.json(
+		await listSshRemoteDirectory(id, parsed.data.path ?? "", { signal: c.req.raw.signal }),
+	);
 });

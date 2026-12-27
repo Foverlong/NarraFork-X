@@ -33,15 +33,27 @@ import { connectSshHost, getStoredSshHost } from "./ssh-host-service";
 const LISTEN_HOST = "127.0.0.1";
 const CONNECT_TIMEOUT_MS = 12_000;
 const MAX_PENDING_BYTES = 64 * 1024;
+const MAX_OUTBOUND_BYTES = 256 * 1024;
 
 interface LocalSocket {
-	write(data: string | Uint8Array): number;
+	write(data: Uint8Array): number;
+	pause(): void;
+	resume(): void;
 	end(): void;
 }
 
 interface ForwardedChannel {
 	write(data: Uint8Array): void;
+	drain(): void;
 	close(): void;
+}
+
+interface TunnelSocketHandlers {
+	open(socket: LocalSocket): void;
+	data(socket: LocalSocket, data: Uint8Array): void;
+	drain(socket: LocalSocket): void;
+	close(socket: LocalSocket): void;
+	error(socket: LocalSocket): void;
 }
 
 interface TunnelListener {
@@ -54,13 +66,12 @@ interface ActiveTunnel extends SshTunnelSummary {
 	listener: TunnelListener | null;
 	/** Resolves once the connection attempt settled, so early sockets can wait instead of crash. */
 	ready: Promise<void>;
-	channels: number;
+	resolveReady(): void;
+	controller: AbortController;
+	sockets: Map<LocalSocket, ForwardedChannel>;
 }
 
 const tunnels = new Map<string, ActiveTunnel>();
-/** Per-socket channel and its pre-open buffer. */
-const socketChannels = new WeakMap<object, ForwardedChannel>();
-const socketPending = new WeakMap<object, { chunks: Uint8Array[]; bytes: number }>();
 let shutdownHookRegistered = false;
 
 /**
@@ -69,15 +80,25 @@ let shutdownHookRegistered = false;
  * Exposed for tests: they substitute a session whose `forwardOut` returns an in-memory stream,
  * so the forwarding logic runs without a server.
  */
-export type SshTunnelConnector = (hostId: string) => Promise<SshSession>;
+export type SshTunnelConnector = (hostId: string, signal: AbortSignal) => Promise<SshSession>;
 
-const defaultConnector: SshTunnelConnector = (hostId) =>
-	connectSshHost(hostId, { timeoutMs: CONNECT_TIMEOUT_MS });
+type Listen = (options: {
+	hostname: string;
+	port: number;
+	socket: TunnelSocketHandlers;
+}) => TunnelListener;
+const defaultConnector: SshTunnelConnector = (hostId, signal) =>
+	connectSshHost(hostId, { timeoutMs: CONNECT_TIMEOUT_MS, signal });
+const defaultListen: Listen = (options) => Bun.listen(options);
+let connectTunnel = defaultConnector;
+let listen = defaultListen;
 
-let connectTunnel: SshTunnelConnector = defaultConnector;
-
-export function setSshTunnelTransportForTests(transport?: { connect?: SshTunnelConnector }): void {
+export function setSshTunnelTransportForTests(transport?: {
+	connect?: SshTunnelConnector;
+	listen?: Listen;
+}): void {
 	connectTunnel = transport?.connect ?? defaultConnector;
+	listen = transport?.listen ?? defaultListen;
 }
 
 function toSummary(tunnel: ActiveTunnel): SshTunnelSummary {
@@ -122,18 +143,19 @@ function recordDetail(tunnel: ActiveTunnel, chunk: string): void {
 function ensureShutdownHook(): void {
 	if (shutdownHookRegistered) return;
 	shutdownHookRegistered = true;
-	registerPostShutdownHook("ssh-tunnels", () => {
-		for (const tunnel of tunnels.values()) {
-			if (tunnel.status === "stopped" || tunnel.status === "failed") continue;
-			closeTunnel(tunnel);
-			tunnel.status = "stopped";
-			tunnel.stoppedAt = new Date().toISOString();
-		}
-	});
+	registerPostShutdownHook("ssh-tunnels", stopAllSshTunnels);
 }
 
-/** Close both halves of a tunnel; safe to call twice. */
-function closeTunnel(tunnel: ActiveTunnel): void {
+/** Publish the terminal state before abort/close can re-enter connection callbacks. */
+function closeTunnel(tunnel: ActiveTunnel, failure?: Error): void {
+	if (tunnel.status === "stopped" || tunnel.status === "failed") return;
+	tunnel.status = failure ? "failed" : "stopped";
+	tunnel.stoppedAt = new Date().toISOString();
+	tunnel.error = failure?.message ?? null;
+	if (failure) recordDetail(tunnel, failure.message);
+	tunnel.resolveReady();
+	tunnel.controller.abort();
+	for (const channel of tunnel.sockets.values()) channel.close();
 	try {
 		tunnel.listener?.stop(true);
 	} catch (error) {
@@ -149,103 +171,149 @@ function closeTunnel(tunnel: ActiveTunnel): void {
 		// Already gone.
 	}
 	tunnel.session = null;
-	tunnel.channels = 0;
 }
 
 /** Turn one accepted local socket into a channel, forwarding both directions. */
-async function forwardSocket(
-	tunnel: ActiveTunnel,
-	socket: LocalSocket,
-	key: object,
-): Promise<void> {
-	if (tunnel.channels >= SSH_TUNNEL_LIMITS.channels) {
+async function forwardSocket(tunnel: ActiveTunnel, socket: LocalSocket): Promise<void> {
+	if (tunnel.controller.signal.aborted || tunnel.sockets.size >= SSH_TUNNEL_LIMITS.channels) {
 		socket.end();
 		return;
 	}
-	tunnel.channels++;
+	let channel: Awaited<ReturnType<SshSession["forwardOut"]>> | undefined;
 	let released = false;
-	const release = () => {
+	let remoteClosed = false;
+	const preOpen: Buffer[] = [];
+	let preOpenBytes = 0;
+	const outgoing: Buffer[] = [];
+	let queuedBytes = 0;
+	const release = (endSocket: boolean) => {
 		if (released) return;
 		released = true;
-		tunnel.channels = Math.max(0, tunnel.channels - 1);
+		tunnel.sockets.delete(socket);
+		preOpen.length = outgoing.length = 0;
+		try {
+			if (!remoteClosed) channel?.close();
+		} catch {
+			// The underlying SSH connection may already have gone away.
+		}
+		if (endSocket) socket.end();
 	};
+	const fail = (error: unknown) => {
+		if (released) return;
+		recordDetail(tunnel, classifySshError(error).message);
+		release(true);
+	};
+	const writeRemote = (chunk: Buffer) => {
+		if (!channel || remoteClosed || released) return;
+		try {
+			// Node streams buffer the entire write and return false until drain.
+			if (!channel.write(chunk)) socket.pause();
+		} catch (error) {
+			fail(error);
+		}
+	};
+	const writeLocal = (chunk: Buffer): number => {
+		try {
+			const written = socket.write(chunk);
+			if (written < 0) release(true);
+			return written;
+		} catch (error) {
+			fail(error);
+			return -1;
+		}
+	};
+	const receive = (chunk: Buffer) => {
+		if (released || remoteClosed || !chunk.length) return;
+		// Bun's socket is unbuffered. Only the unwritten suffix belongs to us.
+		const written = queuedBytes ? 0 : writeLocal(chunk);
+		if (released || written === chunk.length) return;
+		if (queuedBytes + chunk.length - written > MAX_OUTBOUND_BYTES) {
+			fail(new Error("Pending tunnel output exceeded 256 KiB while the local socket was blocked"));
+			return;
+		}
+		outgoing.push(Buffer.from(chunk.subarray(written)));
+		queuedBytes += chunk.length - written;
+		channel?.pause();
+	};
+	tunnel.sockets.set(socket, {
+		write(data) {
+			if (channel) return writeRemote(Buffer.from(data));
+			if (preOpenBytes + data.byteLength > MAX_PENDING_BYTES) {
+				fail(new Error("Pending tunnel data exceeded 64 KiB before forwarding opened"));
+				return;
+			}
+			preOpenBytes += data.byteLength;
+			preOpen.push(Buffer.from(data));
+		},
+		drain() {
+			if (!queuedBytes) return;
+			while (outgoing.length) {
+				const chunk = outgoing[0];
+				const written = writeLocal(chunk);
+				if (released) return;
+				queuedBytes -= written;
+				if (written < chunk.length) {
+					outgoing[0] = chunk.subarray(written);
+					return;
+				}
+				outgoing.shift();
+			}
+			if (remoteClosed) release(true);
+			else channel?.resume();
+		},
+		close: () => release(false),
+	});
 
 	await tunnel.ready;
 	const session = tunnel.session;
-	if (!session || tunnel.status !== "running") {
-		release();
-		socket.end();
+	if (released || !session || tunnel.status !== "running") {
+		release(true);
 		return;
 	}
-
 	try {
-		const channel = await session.forwardOut(tunnel.remoteHost, tunnel.remotePort);
-		const queued = socketPending.get(key);
-		socketPending.delete(key);
-		if (queued) {
-			for (const chunk of queued.chunks) {
-				channel.write(chunk);
-			}
+		channel = await session.forwardOut(tunnel.remoteHost, tunnel.remotePort);
+		channel.on("error", fail);
+		if (released || tunnel.session !== session) {
+			channel.close();
+			return;
 		}
-		channel.on("data", (chunk: Buffer) => socket.write(chunk));
 		channel.on("close", () => {
-			release();
-			socket.end();
+			remoteClosed = true;
+			// A clean remote EOF must not discard a suffix still waiting for local drain.
+			if (!queuedBytes) release(true);
 		});
-		channel.on("error", (error: Error) => {
-			recordDetail(tunnel, error.message);
-			release();
-			socket.end();
+		channel.on("drain", () => {
+			if (!released && !remoteClosed) socket.resume();
 		});
-		socketChannels.set(key, {
-			write: (data: Uint8Array) => channel.write(Buffer.from(data)),
-			close: () => channel.close(),
-		});
+		channel.on("data", receive);
+		if (preOpenBytes) writeRemote(Buffer.concat(preOpen, preOpenBytes));
+		preOpen.length = 0;
 	} catch (error) {
-		socketPending.delete(key);
-		recordDetail(tunnel, classifySshError(error).message);
-		release();
-		socket.end();
+		fail(error);
 	}
 }
 
 /** Bind the loopback port first, so a busy port fails before any SSH work happens. */
 function bindListener(tunnel: ActiveTunnel, requestedPort: number): TunnelListener {
 	try {
-		return Bun.listen({
+		return listen({
 			hostname: LISTEN_HOST,
 			port: requestedPort,
 			socket: {
 				open(socket) {
-					void forwardSocket(tunnel, socket, socket);
+					void forwardSocket(tunnel, socket);
 				},
 				data(socket, data) {
-					const channel = socketChannels.get(socket);
-					if (channel) {
-						channel.write(new Uint8Array(data));
-						return;
-					}
-					// Not forwarded yet: keep the bytes until the channel exists, bounded.
-					const queued = socketPending.get(socket) ?? { chunks: [], bytes: 0 };
-					if (queued.bytes + data.byteLength > MAX_PENDING_BYTES) {
-						socketPending.delete(socket);
-						recordDetail(tunnel, "Pending tunnel data exceeded 64 KiB before forwarding opened");
-						socket.end();
-						return;
-					}
-					queued.bytes += data.byteLength;
-					queued.chunks.push(new Uint8Array(data));
-					socketPending.set(socket, queued);
+					tunnel.sockets.get(socket)?.write(data);
+				},
+				drain(socket) {
+					tunnel.sockets.get(socket)?.drain();
 				},
 				close(socket) {
-					socketChannels.get(socket)?.close();
-					socketChannels.delete(socket);
-					socketPending.delete(socket);
+					tunnel.sockets.get(socket)?.close();
 				},
 				error(socket) {
-					socketChannels.get(socket)?.close();
-					socketChannels.delete(socket);
-					socketPending.delete(socket);
+					tunnel.sockets.get(socket)?.close();
 				},
 			},
 		});
@@ -290,10 +358,7 @@ export async function startSshTunnel(
 		);
 	}
 
-	let resolveReady: () => void = () => {};
-	const ready = new Promise<void>((resolve) => {
-		resolveReady = resolve;
-	});
+	const { promise: ready, resolve: resolveReady } = Promise.withResolvers<void>();
 	const tunnel: ActiveTunnel = {
 		id: generateId(),
 		hostId,
@@ -311,7 +376,9 @@ export async function startSshTunnel(
 		session: null,
 		listener: null,
 		ready,
-		channels: 0,
+		resolveReady,
+		controller: new AbortController(),
+		sockets: new Map(),
 	};
 	tunnels.set(tunnel.id, tunnel);
 	pruneFinished();
@@ -327,15 +394,17 @@ export async function startSshTunnel(
 	}
 
 	try {
-		tunnel.session = await connectTunnel(hostId);
+		const session = await connectTunnel(hostId, tunnel.controller.signal);
+		if (tunnel.status !== "starting" || tunnels.get(tunnel.id) !== tunnel) {
+			session.close();
+			return toSummary(tunnel);
+		}
+		tunnel.session = session;
+		void session.closed.then((failure) => {
+			if (tunnel.session === session) closeTunnel(tunnel, failure);
+		});
 	} catch (error) {
-		const failure = classifySshError(error);
-		tunnel.status = "failed";
-		tunnel.error = failure.message;
-		tunnel.stoppedAt = new Date().toISOString();
-		tunnel.detail = failure.message.slice(-SSH_TUNNEL_LIMITS.detailBytes);
-		closeTunnel(tunnel);
-		resolveReady();
+		closeTunnel(tunnel, classifySshError(error));
 		return toSummary(tunnel);
 	}
 
@@ -356,21 +425,13 @@ export function stopSshTunnel(tunnelId: string): SshTunnelSummary {
 	if (!tunnel) throw new NotFoundError("SSH tunnel", tunnelId);
 	if (tunnel.status === "stopped" || tunnel.status === "failed") return toSummary(tunnel);
 	closeTunnel(tunnel);
-	tunnel.status = "stopped";
-	tunnel.stoppedAt = new Date().toISOString();
-	tunnel.error = null;
 	logger.info("SSH tunnel stopped", { tunnelId, listenPort: tunnel.listenPort });
 	return toSummary(tunnel);
 }
 
 /** Stop every tunnel (shutdown hook, tests). */
 export function stopAllSshTunnels(): void {
-	for (const tunnel of tunnels.values()) {
-		if (tunnel.status === "stopped" || tunnel.status === "failed") continue;
-		closeTunnel(tunnel);
-		tunnel.status = "stopped";
-		tunnel.stoppedAt = new Date().toISOString();
-	}
+	for (const tunnel of tunnels.values()) closeTunnel(tunnel);
 }
 
 export function resetSshTunnelsForTests(): void {

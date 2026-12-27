@@ -79,6 +79,7 @@ import {
 	resolveOlderHistoryAutoLoadEnabled,
 } from "../history/older-history-auto-load";
 import { useRenderLod } from "../lod/RenderLodCtx";
+import { MermaidViewMemory, MermaidViewMemoryContext } from "../markdown/mermaid-view-state";
 import { type MessageSelectionResolver, useMessageSelection } from "../message/MessageSelectionCtx";
 import { resolveEditorInitialText } from "../message/message-edit-text";
 import type { MessageListHandle, MessageListTailMeta } from "../message/message-list-handle";
@@ -936,6 +937,15 @@ export const PretextExactMessageList = memo(
 			const dynamicRowKeysRef = useRef<ReadonlySet<string>>(new Set<string>());
 			const rowWidthsRef = useRef<Pick<ReadonlyMap<string, number>, "get">>(new Map());
 			const heightOverrideWidthsRef = useRef(new Map<string, number>());
+			// The reader's per-diagram size choices, kept beside the overrides they produce:
+			// a row that leaves the window unmounts, and a diagram left at "actual size"
+			// must come back at it while its tall override still stands. Cleared wherever
+			// the overrides are forgotten (a narrator switch), or a restored diagram would
+			// grow a row the arithmetic layout had just reset.
+			const mermaidViewMemoryRef = useRef<MermaidViewMemory | null>(null);
+			if (mermaidViewMemoryRef.current === null)
+				mermaidViewMemoryRef.current = new MermaidViewMemory();
+			const mermaidViewMemory = mermaidViewMemoryRef.current;
 			const heightOverridesForResizeRef = useRef<ReadonlyMap<string, number>>(new Map());
 			const readHeightOverrides = useCallback(() => heightOverridesForResizeRef.current, []);
 			// Sub-pixel jitter guard: ignore reports within 1px of the recorded value so a
@@ -2373,6 +2383,7 @@ export const PretextExactMessageList = memo(
 				reflectionTakeOverCacheRef.current.clear();
 				permissionHeightReportersRef.current.clear();
 				heightOverrideWidthsRef.current.clear();
+				mermaidViewMemoryRef.current?.clear();
 				resizeDirtyKeysRef.current.clear();
 				// Closing rows are released by `MotionOp.onDone`, which only runs for
 				// animations this shell still owns. A narrator switch is not an unmount, so
@@ -2639,6 +2650,8 @@ export const PretextExactMessageList = memo(
 					});
 					appliedMessageRevisionRef.current += revisionDelta.appliedRevisionDelta;
 					if (revisionDelta.messageRevisionDelta > 0) bumpMessageRevision();
+					// This reader doesn't stage a separate chunk-manifest reconciliation.
+					return false;
 				},
 				onSyncOk: () => {
 					translationVisibility?.resume();
@@ -4588,6 +4601,25 @@ export const PretextExactMessageList = memo(
 				visibleViewportRef.current.setPinned(false);
 				setPinnedToBottom(false);
 			}, [getSmoothFollower]);
+			const readFromStart = useCallback(
+				(scroller: HTMLElement, top: number) => {
+					if (scroller !== viewportRef.current) return false;
+					// Native smooth scrolling races both the tail chase and item-anchor
+					// corrections. Commit the reading position before the next stream update.
+					jumpTokenRef.current++;
+					detachFromBottom();
+					textReadingDetachedRef.current = true;
+					loadedTopNarratorRef.current = null;
+					olderHistoryIntentAtRef.current = null;
+					writeScrollTop(top);
+					return true;
+				},
+				[detachFromBottom, writeScrollTop],
+			);
+			const viewControls = useMemo(
+				() => ({ ...contentView.controls, readFromStart }),
+				[contentView.controls, readFromStart],
+			);
 			const handleIOSScrollToTop = useCallback(() => {
 				scrollExactListToLoadedTop({
 					jumpTokenRef,
@@ -5577,7 +5609,7 @@ export const PretextExactMessageList = memo(
 						compactCancelTitle: compact.cancelTitle,
 						askInPassingPending,
 						onOpenAskInPassingTarget: askInPassing.openByKey.get(item.spec.key),
-						viewControls: contentView.controls,
+						viewControls,
 						animateStreaming: animateStreamingRows && isStreamingRowKey(item.spec.key),
 						streamAnimMountEpoch,
 						// Accepted document snapshot, never the potentially newer streamingMsg.
@@ -5721,9 +5753,11 @@ export const PretextExactMessageList = memo(
 									);
 								})}
 								<ReasoningTranslationVisibilityContext.Provider value={translationVisibility}>
-									<VListInteractionAdmissionContext.Provider value={interactionAdmission}>
-										{windowRowElements}
-									</VListInteractionAdmissionContext.Provider>
+									<MermaidViewMemoryContext.Provider value={mermaidViewMemory}>
+										<VListInteractionAdmissionContext.Provider value={interactionAdmission}>
+											{windowRowElements}
+										</VListInteractionAdmissionContext.Provider>
+									</MermaidViewMemoryContext.Provider>
 								</ReasoningTranslationVisibilityContext.Provider>
 							</div>
 						) : (

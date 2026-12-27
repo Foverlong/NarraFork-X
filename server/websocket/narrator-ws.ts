@@ -246,13 +246,8 @@ function releaseTranslationDemand(ws: NarratorWS, narratorId?: string): void {
 function setTranslationDemand(ws: NarratorWS, report: ReasoningTranslationVisibilityReport): void {
 	const { narratorId, visibilityId, targets } = report;
 	const userId = ws.data.userId;
-	if (
-		!userId ||
-		!connections.has(ws) ||
-		!ws.data.subscribedNarrators.has(narratorId) ||
-		ws.data.activityOnlyNarrators?.has(narratorId)
-	)
-		return;
+	const current = subscriptionCurrent(ws, narratorId);
+	if (!userId || !current() || ws.data.activityOnlyNarrators?.has(narratorId)) return;
 	const holders = translationHolders.get(ws) ?? new Map<string, { narratorId: string }>();
 	const previous = holders.get(visibilityId);
 	if (previous && previous.narratorId !== narratorId) return;
@@ -297,12 +292,7 @@ function setTranslationDemand(ws: NarratorWS, report: ReasoningTranslationVisibi
 		})),
 		({ target }, status) =>
 			queueMicrotask(() => {
-				if (
-					!connections.has(ws) ||
-					!ws.data.subscribedNarrators.has(narratorId) ||
-					ws.data.activityOnlyNarrators?.has(narratorId)
-				)
-					return;
+				if (!current() || ws.data.activityOnlyNarrators?.has(narratorId)) return;
 				safeSend(ws, {
 					type: "reasoning_translation_status",
 					narratorId,
@@ -330,15 +320,16 @@ const connectionsByUserId = hotSafe(
 // A revoked share link drops its open sockets immediately rather than waiting
 // for the next revalidation: the revoke listener fires post-commit, and closing
 // here is the only place that sees the live connection set.
-onPublicShareRevoked((shareId) => {
+const shareRevocationBridge = hotSafe<{ dispose?: () => void }>(
+	"narrafork.narratorWs.shareRevocationBridge",
+	() => ({}),
+);
+shareRevocationBridge.dispose?.();
+shareRevocationBridge.dispose = onPublicShareRevoked((shareId) => {
 	for (const ws of connections) {
 		if (ws.data.publicShare?.shareId !== shareId) continue;
-		toolInputLaneSender.close(ws);
-		try {
-			ws.close(4001, "Share link revoked");
-		} catch {
-			// An already-closing socket is the outcome we wanted anyway.
-		}
+		// Retire both subscriptions and any pending ACKs before the close callback arrives.
+		removeConnection(ws, 4001);
 	}
 });
 
@@ -354,8 +345,14 @@ function addConnection(ws: NarratorWS): void {
 	userConnections.add(ws);
 }
 
-function removeConnection(ws: NarratorWS): void {
+function removeConnection(ws: NarratorWS, shareCloseCode = 1001): void {
+	const removed = connections.delete(ws);
 	narratorSubscriptionStates.delete(ws);
+	if (ws.data.subscribedStats) {
+		ws.data.subscribedStats = false;
+		removeStatsSubscriber();
+	}
+	removeAllPresence(ws);
 	ws.data.subscribedNarrators.clear();
 	ws.data.activityOnlyNarrators?.clear();
 	ws.data.catchingUpNarrators.clear();
@@ -369,10 +366,12 @@ function removeConnection(ws: NarratorWS): void {
 	releaseOutlinePageSubscriptions(ws);
 	releaseCommunicationSubscriptions(ws);
 	releaseOutlineLive(ws);
-	const removed = connections.delete(ws);
 	if (removed && ws.data.publicShare) {
 		try {
-			ws.close(1001, "Share connection closed");
+			ws.close(
+				shareCloseCode,
+				shareCloseCode === 4001 ? "Share link revoked" : "Share connection closed",
+			);
 		} catch {
 			/* Already closed. */
 		}
@@ -391,11 +390,8 @@ function removeConnection(ws: NarratorWS): void {
 // subscribers instead of the whole connection set (which is what
 // `broadcastToNarrator` has to do, and what makes `broadcastToAll` expensive).
 //
-// Authorization happens exactly once, at subscribe time (`assertCanRead`). That
-// is sufficient because neither room kind's readable set changes over time: a DM's
-// two members are fixed at creation, and a narrator room follows the narrator's
-// visibility. ⚠️ If leaving/kicking is ever added, that path MUST also evict the
-// user's sockets from this index.
+// A discussion follows its narrator's ACL, independently of whether that narrator
+// is also subscribed. DMs and bot conversations follow their own membership.
 const chatRoomSubscribers = hotSafe(
 	"narrafork.narratorWs.chatRoomSubscribers",
 	() => new Map<string, Set<NarratorWS>>(),
@@ -407,9 +403,21 @@ export const MAX_CHAT_ROOM_SUBSCRIPTIONS_PER_CONNECTION = 50;
 // Each owner needs its own ACK. Unsubscribe cancels every pending join for a room,
 // but another simultaneous subscribe must not invalidate an earlier owner's ACK.
 type PendingChatJoin = { requestId?: string };
-const pendingChatJoins = new WeakMap<NarratorWS, Map<string, Set<PendingChatJoin>>>();
+const pendingChatJoins = hotSafe(
+	"narrafork.narratorWs.pendingChatJoins",
+	() => new WeakMap<NarratorWS, Map<string, Set<PendingChatJoin>>>(),
+);
 
-function addChatSubscription(ws: NarratorWS, roomId: string): void {
+interface ChatSubscription {
+	/** null = a personal conversation, undefined = unknown (e.g. after hot reload). */
+	narratorId?: string | null;
+	requestId?: string;
+	refreshing?: boolean;
+	missed?: boolean;
+}
+
+function addChatSubscription(ws: NarratorWS, roomId: string, room: ChatSubscription): void {
+	subscriptionState(ws).rooms.set(roomId, room);
 	ws.data.subscribedChatRooms.add(roomId);
 	let subscribers = chatRoomSubscribers.get(roomId);
 	if (!subscribers) {
@@ -421,6 +429,7 @@ function addChatSubscription(ws: NarratorWS, roomId: string): void {
 
 function removeChatSubscription(ws: NarratorWS, roomId: string): void {
 	pendingChatJoins.get(ws)?.delete(roomId);
+	narratorSubscriptionStates.get(ws)?.rooms?.delete(roomId);
 	ws.data.subscribedChatRooms.delete(roomId);
 	const subscribers = chatRoomSubscribers.get(roomId);
 	if (!subscribers) return;
@@ -429,13 +438,43 @@ function removeChatSubscription(ws: NarratorWS, roomId: string): void {
 }
 
 function removeAllChatSubscriptions(ws: NarratorWS): void {
-	for (const roomId of ws.data.subscribedChatRooms ?? []) {
-		const subscribers = chatRoomSubscribers.get(roomId);
-		if (!subscribers) continue;
-		subscribers.delete(ws);
-		if (subscribers.size === 0) chatRoomSubscribers.delete(roomId);
+	pendingChatJoins.get(ws)?.clear();
+	pendingChatJoins.delete(ws);
+	for (const roomId of ws.data.subscribedChatRooms ?? []) removeChatSubscription(ws, roomId);
+}
+
+function denyChatSubscription(ws: NarratorWS, roomId: string): void {
+	const pending = pendingChatJoins.get(ws)?.get(roomId);
+	const requestIds = new Set([narratorSubscriptionStates.get(ws)?.rooms?.get(roomId)?.requestId]);
+	for (const attempt of pending ?? []) requestIds.add(attempt.requestId);
+	removeChatSubscription(ws, roomId);
+	for (const requestId of requestIds) {
+		if (
+			requestId &&
+			!safeSend(ws, { type: "chat:subscription_denied", roomId, requestId, status: 403 })
+		)
+			break;
 	}
-	ws.data.subscribedChatRooms?.clear();
+}
+
+function failChatSubscription(ws: NarratorWS, roomId: string, error: unknown): void {
+	if (error instanceof AppError && [403, 404].includes(error.statusCode)) {
+		denyChatSubscription(ws, roomId);
+		return;
+	}
+	// Never keep streaming on an uncertain verdict, but don't tell the client to
+	// discard its local history for a transient storage error.
+	removeChatSubscription(ws, roomId);
+	logger.warn("Chat subscribe failed", { roomId, error: String(error) });
+	safeSend(ws, { type: "error", message: "Chat subscription temporarily unavailable" });
+}
+
+function chatSubscriptionPaused(ws: NarratorWS, roomId: string, missed = false): boolean {
+	const state = narratorSubscriptionStates.get(ws);
+	const room = state?.rooms?.get(roomId);
+	if (!state?.paused && !room?.refreshing) return false;
+	if (room && missed) room.missed = true;
+	return true;
 }
 
 /** Deliver a chat frame to every connection subscribed to that room. */
@@ -444,6 +483,7 @@ export function broadcastToChatRoom(roomId: string, message: NarratorServerMessa
 	if (!subscribers || subscribers.size === 0) return;
 	const payload = JSON.stringify(message);
 	for (const ws of subscribers) {
+		if (!connectionOpen(ws) || chatSubscriptionPaused(ws, roomId, true)) continue;
 		if (ws.data.publicShare && ws.data.publicShare.roomId !== roomId) continue;
 		try {
 			ws.send(payload);
@@ -459,7 +499,8 @@ export function getChatRoomSubscriberUserIds(roomId: string): Set<string> {
 	const subscribers = chatRoomSubscribers.get(roomId);
 	if (!subscribers) return result;
 	for (const ws of subscribers) {
-		if (ws.data.userId) result.add(ws.data.userId);
+		if (ws.data.userId && connectionOpen(ws) && !chatSubscriptionPaused(ws, roomId))
+			result.add(ws.data.userId);
 	}
 	return result;
 }
@@ -719,11 +760,15 @@ export class ToolInputLaneSender {
 			if (ws.getBufferedAmount() !== 0) return;
 			state.blocked = false;
 			while (state.frames.length && !state.blocked) {
-				const frame = state.frames.shift();
+				const frame = state.frames[0];
 				if (!frame) break;
-				state.bytes -= frame.bytes;
-				if (frame.identity && !(await this.revalidate(ws, frame.identity))) continue;
+				const allowed = !frame.identity || (await this.revalidate(ws, frame.identity));
 				if (this.states.get(ws) !== state) return;
+				// clearNarrator may have retired this frame while its check awaited.
+				if (state.frames[0] !== frame) continue;
+				state.frames.shift();
+				state.bytes -= frame.bytes;
+				if (!allowed) continue;
 				const result = ws.send(frame.payload);
 				if (result === 0) {
 					this.recover(ws);
@@ -832,11 +877,7 @@ export function broadcastToNarrator(narratorId: string, message: NarratorServerM
 		let opened: string | null | undefined;
 		for (const ws of connections) {
 			if (ws.data.publicShare && ws.data.publicShare.narratorId !== narratorId) continue;
-			if (
-				!ws.data.subscribedNarrators.has(narratorId) ||
-				narratorSubscriptionStates.get(ws)?.paused
-			)
-				continue;
+			if (!narratorSubscriptionLive(ws, narratorId)) continue;
 			if (ws.data.activityOnlyNarrators?.has(narratorId)) continue;
 			if (ws.data.publicShare && !projectPublicNarratorEvent(narratorId, message)) continue;
 			if (opened === undefined) {
@@ -873,8 +914,7 @@ export function broadcastToNarrator(narratorId: string, message: NarratorServerM
 	};
 	for (const ws of connections) {
 		if (ws.data.publicShare && ws.data.publicShare.narratorId !== narratorId) continue;
-		if (!ws.data.subscribedNarrators.has(narratorId) || narratorSubscriptionStates.get(ws)?.paused)
-			continue;
+		if (!narratorSubscriptionLive(ws, narratorId)) continue;
 		if (ws.data.activityOnlyNarrators?.has(narratorId)) {
 			if (activityMessage === undefined) activityMessage = projectNarratorActivityEvent(message);
 			if (!activityMessage) continue;
@@ -1064,6 +1104,10 @@ async function authorizeReadableNarrators(
 				columns: NARRATOR_ACL_COLUMNS,
 			});
 			ok = row ? await canReadNarrator(row, principal) : false;
+			if (ok && row && isCurrent(narratorId)) {
+				subscriptionGeneration(ws, narratorId).rootId =
+					row.type === "subagent" ? (row.aclRootNarratorId ?? undefined) : row.id;
+			}
 		} catch (err) {
 			logger.warn("Narrator subscribe authorization failed", {
 				narratorId,
@@ -1179,11 +1223,18 @@ async function authorizeNarratorId(
 
 interface NarratorSubscriptionGeneration {
 	pending: number;
+	rootId?: string;
+	refreshing?: boolean;
 }
 interface NarratorSubscriptionState {
 	epoch: symbol;
+	/** Only a trusted session read may lift this pause. */
 	paused: boolean;
+	/** A sharing change may supersede a verdict, but never a session pause. */
+	accessEpoch?: symbol;
+	refresh?: Promise<void>;
 	generations: Map<string, NarratorSubscriptionGeneration>;
+	rooms: Map<string, ChatSubscription>;
 }
 const narratorSubscriptionStates = hotSafe(
 	"narrafork.narratorSubscriptionStates",
@@ -1192,10 +1243,23 @@ const narratorSubscriptionStates = hotSafe(
 function subscriptionState(ws: NarratorWS): NarratorSubscriptionState {
 	let state = narratorSubscriptionStates.get(ws);
 	if (!state) {
-		state = { epoch: Symbol(), paused: false, generations: new Map() };
+		state = { epoch: Symbol(), paused: false, generations: new Map(), rooms: new Map() };
 		narratorSubscriptionStates.set(ws, state);
 	}
+	state.rooms ??= new Map(); // Connections can predate a hot reload.
 	return state;
+}
+function connectionOpen(ws: NarratorWS): boolean {
+	return connections.has(ws) && (ws.readyState === undefined || ws.readyState === 1);
+}
+function narratorSubscriptionLive(ws: NarratorWS, id: string): boolean {
+	const state = narratorSubscriptionStates.get(ws);
+	return (
+		connectionOpen(ws) &&
+		ws.data.subscribedNarrators.has(id) &&
+		!state?.paused &&
+		!state?.generations.get(id)?.refreshing
+	);
 }
 function subscriptionGeneration(ws: NarratorWS, id: string): NarratorSubscriptionGeneration {
 	const state = subscriptionState(ws);
@@ -1214,7 +1278,7 @@ function subscriptionIdentityCurrent(ws: NarratorWS): () => boolean {
 	const epoch = state.epoch;
 	const { userId, userRole, sessionId, sessionUserId } = data;
 	return () =>
-		connections.has(ws) &&
+		connectionOpen(ws) &&
 		ws.data === data &&
 		narratorSubscriptionStates.get(ws) === state &&
 		state.epoch === epoch &&
@@ -1231,6 +1295,7 @@ function subscriptionCurrent(ws: NarratorWS, id: string): () => boolean {
 	const identityCurrent = subscriptionIdentityCurrent(ws);
 	return () =>
 		generation !== undefined &&
+		!generation.refreshing &&
 		identityCurrent() &&
 		!state.paused &&
 		state.generations.get(id) === generation &&
@@ -1240,7 +1305,7 @@ function subscriptionCurrent(ws: NarratorWS, id: string): () => boolean {
 /** Reserve pending ids as well as live ids before yielding to ACL queries. */
 function reserveNarratorSubscriptions(ws: NarratorWS, ids: string[]) {
 	const state = subscriptionState(ws);
-	if (!connections.has(ws) || state.paused) return null;
+	if (!connectionOpen(ws) || state.paused) return null;
 	const occupied = new Set([...ws.data.subscribedNarrators, ...state.generations.keys(), ...ids]);
 	if (occupied.size > NARRATOR_WS_MAX_SUBSCRIPTIONS_PER_CONNECTION) {
 		const error = {
@@ -1298,7 +1363,14 @@ export function pauseNarratorSubscriptions(ws: NarratorWS, invalidate = false): 
 			safeSend(ws, { type: "subscribe_denied", narratorId: id });
 		}
 	}
-	for (const id of ws.data.subscribedNarrators) state.generations.set(id, { pending: 0 });
+	state.refresh = undefined;
+	for (const id of ws.data.subscribedNarrators) {
+		const rootId = state.generations.get(id)?.rootId;
+		state.generations.set(id, { pending: 0, rootId, refreshing: true });
+	}
+	for (const id of ws.data.subscribedChatRooms ?? []) {
+		state.rooms.set(id, { ...state.rooms.get(id), refreshing: true });
+	}
 	ws.data.catchingUpNarrators.clear();
 	ws.data.catchUpBuffers.clear();
 	toolInputLaneSender.close(ws);
@@ -1310,35 +1382,86 @@ export async function revalidateNarratorSubscriptions(
 	ws: NarratorWS,
 	isCurrent: () => boolean,
 ): Promise<void> {
-	if (ws.data.publicShare || !isCurrent() || !connections.has(ws)) return;
+	if (ws.data.publicShare || !isCurrent() || !connectionOpen(ws)) return;
 	pauseNarratorSubscriptions(ws);
+	await refreshSubscriptions(ws, isCurrent);
+}
+
+/** A session pause owns the whole socket. Resource changes only fence the affected
+ * generations. Each new access event supersedes any verdict still in flight. */
+async function refreshSubscriptions(ws: NarratorWS, sessionCurrent?: () => boolean): Promise<void> {
 	const state = subscriptionState(ws);
 	const identityCurrent = subscriptionIdentityCurrent(ws);
-	const current = () => isCurrent() && identityCurrent();
+	const current = () => identityCurrent() && (sessionCurrent ? sessionCurrent() : !state.paused);
 	const principal = { userId: ws.data.userId ?? "", isAdmin: ws.data.userRole === "admin" };
-	for (const id of [...ws.data.subscribedNarrators]) {
-		const generation = subscriptionGeneration(ws, id);
-		let allowed = false;
-		try {
-			allowed = !!principal.userId && (await authorizeNarratorId(id, principal, "read"));
-		} catch (error) {
-			logger.warn("Narrator subscription revalidation failed", {
-				narratorId: id,
-				error: String(error),
-			});
+	while (current()) {
+		const epoch = state.accessEpoch;
+		const changed = () => !current() || state.accessEpoch !== epoch;
+		const checked = new Map<string, NarratorSubscriptionGeneration>();
+		const rooms = new Map<string, ChatSubscription>();
+		for (const [id, generation] of [...state.generations]) {
+			if (changed()) break;
+			if (!generation.refreshing || state.generations.get(id) !== generation) continue;
+			let allowed = false;
+			try {
+				allowed = !!principal.userId && (await authorizeNarratorId(id, principal, "read"));
+			} catch (error) {
+				logger.warn("Narrator subscription revalidation failed", {
+					narratorId: id,
+					error: String(error),
+				});
+			}
+			if (changed()) break;
+			if (state.generations.get(id) !== generation || !ws.data.subscribedNarrators.has(id))
+				continue;
+			if (allowed) checked.set(id, generation);
+			else {
+				removeNarratorSubscription(ws, id);
+				safeSend(ws, { type: "subscribe_denied", narratorId: id });
+			}
 		}
-		if (!current()) return;
-		if (state.generations.get(id) !== generation || !ws.data.subscribedNarrators.has(id)) continue;
-		if (!allowed) {
-			removeNarratorSubscription(ws, id);
-			safeSend(ws, { type: "subscribe_denied", narratorId: id });
+		for (const [roomId, room] of [...state.rooms]) {
+			if (changed()) break;
+			if (!room.refreshing || state.rooms.get(roomId) !== room) continue;
+			try {
+				const { assertCanRead } = await import("../services/chat-service");
+				if (changed()) break;
+				if (!principal.userId) throw new ForbiddenError("Discussion unavailable");
+				const access = await assertCanRead(roomId, principal.userId);
+				if (changed()) break;
+				if (state.rooms.get(roomId) !== room) continue;
+				room.narratorId = access.room.kind === "narrator" ? access.room.narratorId : null;
+				rooms.set(roomId, room);
+			} catch (error) {
+				if (changed()) break;
+				if (state.rooms.get(roomId) !== room) continue;
+				failChatSubscription(ws, roomId, error);
+			}
 		}
+		if (changed()) continue;
+		if (sessionCurrent) state.paused = false;
+		for (const [id, generation] of checked) {
+			if (changed()) break;
+			if (state.generations.get(id) !== generation) continue;
+			generation.refreshing = false;
+			safeSend(ws, { type: "full_reload", narratorId: id });
+		}
+		for (const [roomId, room] of rooms) {
+			if (changed()) break;
+			if (state.rooms.get(roomId) !== room) continue;
+			room.refreshing = false;
+			// The client joins again and reads its own ceiling; never replay old frames.
+			if (room.missed && room.narratorId) {
+				room.missed = false;
+				safeSend(ws, {
+					type: "narrator_access_changed",
+					narratorId: room.narratorId,
+					reason: "grant_changed",
+				});
+			}
+		}
+		if (!changed()) return;
 	}
-	if (!current()) return;
-	state.paused = false;
-	// Output was paused and old catch-up tasks were invalidated; allowed readers reconcile.
-	for (const id of ws.data.subscribedNarrators)
-		safeSend(ws, { type: "full_reload", narratorId: id });
 }
 
 type NarratorStatusRow = {
@@ -1848,50 +1971,75 @@ async function sendCatchUpForAnchorUntracked(
 	}
 }
 
-/** Broadcast a typed message to every narrator WS connection belonging to one user. */
-/**
- * Drop live subscriptions to one narrator from every connection whose user may no
- * longer read it.
- *
- * Subscriptions are authorized once, at subscribe time, so un-sharing alone would
- * leave the previous viewer receiving events until they reconnected. Called after
- * any sharing change; each evicted connection also gets `subscribe_denied` so its
- * UI can stop rendering a session it no longer has.
- *
- * Iterates connections rather than querying: the set is small (one per open tab),
- * and only the distinct users actually subscribed are checked.
- */
-export async function dropNarratorSubscriptionsForUnauthorizedUsers(
-	narratorId: string,
-): Promise<void> {
-	editorFileSubscriptions.hint(narratorId);
-	const row = await db.query.narrators.findFirst({
-		where: eq(narrators.id, narratorId),
-		columns: NARRATOR_ACL_COLUMNS,
-	});
-
-	const verdicts = new Map<string, boolean>();
+/** Fence all sockets synchronously. Subagents follow the root read at subscribe time.
+ * Project links can change independently of the connection, and a room can be joined
+ * without a narrator subscription, so never infer their ACL from a recent-tab list. */
+function refreshAfterAccessChange(narratorId?: string): Promise<void> {
+	const tasks = new Set<Promise<void>>();
 	for (const ws of connections) {
-		if (!ws.data.subscribedNarrators.has(narratorId) || narratorSubscriptionStates.get(ws)?.paused)
-			continue;
-		const userId = ws.data.userId;
-		const cacheKey = `${userId ?? ""}:${ws.data.userRole ?? ""}`;
-		let allowed = verdicts.get(cacheKey);
-		if (allowed === undefined) {
-			allowed =
-				row !== undefined &&
-				userId !== undefined &&
-				(await canReadNarrator(row, { userId, isAdmin: ws.data.userRole === "admin" }));
-			verdicts.set(cacheKey, allowed);
+		if (ws.data.publicShare || !connectionOpen(ws)) continue;
+		const state = subscriptionState(ws);
+		state.accessEpoch = Symbol(); // Also fences uncommitted subscriptions and chat ACKs.
+		if (state.paused) continue; // The session round will re-check the latest epoch.
+		let affected = false;
+		for (const id of ws.data.subscribedNarrators) {
+			const rootId = state.generations.get(id)?.rootId;
+			if (narratorId && rootId && id !== narratorId && rootId !== narratorId) continue;
+			affected = true;
+			state.generations.set(id, { pending: 0, rootId, refreshing: true });
+			ws.data.catchingUpNarrators.delete(id);
+			ws.data.catchUpBuffers.delete(id);
+			toolInputLaneSender.clearNarrator(ws, id);
+			releaseTranslationDemand(ws, id);
 		}
-		if (allowed) continue;
-		removeNarratorSubscription(ws, narratorId);
-		safeSend(ws, { type: "subscribe_denied", narratorId });
+		for (const roomId of ws.data.subscribedChatRooms ?? []) {
+			const room = state.rooms.get(roomId);
+			if (room?.narratorId === null) continue;
+			const rootId = room?.narratorId && state.generations.get(room.narratorId)?.rootId;
+			// For a chat-only join the governing root may be unknown. Recheck rather
+			// than assuming the room belongs to a primary session.
+			if (narratorId && rootId && room?.narratorId !== narratorId && rootId !== narratorId)
+				continue;
+			affected = true;
+			state.rooms.set(roomId, { ...room, refreshing: true });
+		}
+		if (!affected) continue;
+		if (!state.refresh) {
+			const current = subscriptionIdentityCurrent(ws);
+			const refresh: Promise<void> = trackNarratorWsRead(async () => {
+				try {
+					while (current() && !state.paused) {
+						const epoch = state.accessEpoch;
+						await refreshSubscriptions(ws);
+						if (epoch === state.accessEpoch) break;
+					}
+				} finally {
+					if (state.refresh === refresh) state.refresh = undefined;
+				}
+			});
+			state.refresh = refresh;
+		}
+		tasks.add(state.refresh);
 	}
+	editorFileSubscriptions.hint(); // A root change also affects delegated file observers.
+	return Promise.all([...tasks]).then(() => {});
 }
 
+export function dropNarratorSubscriptionsForUnauthorizedUsers(narratorId: string): Promise<void> {
+	return refreshAfterAccessChange(narratorId);
+}
+
+if (hotOnce("narrafork.narratorWs.accessListeners")) {
+	eventBus.on("narrator:access_changed", ({ narratorId, reason }) => {
+		// Anonymous links have their own grant and synchronous revoke callback.
+		if (reason === "public_share_created" || reason === "public_share_revoked") return;
+		return dropNarratorSubscriptionsForUnauthorizedUsers(narratorId);
+	});
+	eventBus.on("project:access_changed", () => refreshAfterAccessChange());
+}
+
+/** Broadcast a typed message to every narrator WS connection belonging to one user. */
 export function broadcastToUser(userId: string, data: NarratorServerMessage): void {
-	if (data.type === "project_access_changed") editorFileSubscriptions.hint();
 	const userConnections = connectionsByUserId.get(userId);
 	if (!userConnections) return;
 	const msg = JSON.stringify(data);
@@ -2386,9 +2534,23 @@ export const handleNarratorWS = {
 					// any authenticated user could stream a private narrator's whole timeline by
 					// guessing (or observing) its id — the catch-up path below happily replays
 					// history to whoever is subscribed.
-					const allowedIds = (
-						await authorizeReadableNarrators(ws, msg.narratorIds, requestId, reservation.current)
-					).filter(reservation.current);
+					const state = subscriptionState(ws);
+					let allowedIds: string[];
+					// A first join has no known root yet. Never commit a batch whose ACL
+					// epoch changed between the first lookup and the final commit.
+					for (;;) {
+						const epoch = state.accessEpoch;
+						const current = (id: string) => epoch === state.accessEpoch && reservation.current(id);
+						if (
+							state.refresh &&
+							msg.narratorIds.some((id) => state.generations.get(id)?.refreshing)
+						)
+							await state.refresh;
+						allowedIds = (
+							await authorizeReadableNarrators(ws, msg.narratorIds, requestId, current)
+						).filter(current);
+						if (epoch === state.accessEpoch || !msg.narratorIds.some(reservation.current)) break;
+					}
 					if (allowedIds.length === 0) break;
 
 					const messageNarratorId =
@@ -2713,12 +2875,31 @@ export const handleNarratorWS = {
 				break;
 			}
 			case "chat_subscribe": {
+				if (!connectionOpen(ws)) break;
+				const state = subscriptionState(ws);
+				const identityCurrent = subscriptionIdentityCurrent(ws);
+				if (state.paused) break;
 				let pending = pendingChatJoins.get(ws);
 				if (!pending) {
 					pending = new Map();
 					pendingChatJoins.set(ws, pending);
 				}
-				const intents = [...new Set(msg.roomIds)].map((roomId) => {
+				// Pending owners must not grow without bound while a read is outstanding.
+				const ids = [...new Set(msg.roomIds)];
+				let waiting = ids.length;
+				for (const tokens of pending.values()) waiting += tokens.size;
+				if (
+					waiting > MAX_CHAT_ROOM_SUBSCRIPTIONS_PER_CONNECTION ||
+					new Set([...ws.data.subscribedChatRooms, ...pending.keys(), ...ids]).size >
+						MAX_CHAT_ROOM_SUBSCRIPTIONS_PER_CONNECTION
+				) {
+					safeSend(ws, {
+						type: "error",
+						message: "Too many chat room subscriptions on one connection",
+					});
+					break;
+				}
+				const intents = ids.map((roomId) => {
 					const token: PendingChatJoin = { requestId: msg.requestId };
 					let tokens = pending.get(roomId);
 					if (!tokens) {
@@ -2728,70 +2909,53 @@ export const handleNarratorWS = {
 					tokens.add(token);
 					return { roomId, token };
 				});
-				const { assertCanRead, readChatTailSeq } = await import("../services/chat-service");
 				for (const { roomId, token } of intents) {
-					const current = () => connections.has(ws) && pending.get(roomId)?.has(token);
-					if (!current()) continue;
+					const current = () =>
+						identityCurrent() && !state.paused && pending.get(roomId)?.has(token);
 					try {
-						// Reauthorize even an existing join: a resumed window needs a fresh
-						// verdict, not the authority of its previous subscription.
-						try {
-							if (ws.data.userId) {
-								await assertCanRead(roomId, ws.data.userId);
-							} else {
-								const share = ws.data.publicShare;
-								if (!share || revalidatePublicShare(share).roomId !== roomId)
-									throw new ForbiddenError("Discussion unavailable");
-							}
-						} catch (error) {
-							// Operational failures must retain the window, not masquerade as
-							// permission loss (which tells the client to clear its old content).
-							if (!(error instanceof AppError) || ![403, 404].includes(error.statusCode))
-								throw error;
-							if (!current()) continue;
-							const denied = pending.get(roomId);
-							removeChatSubscription(ws, roomId);
-							// Evict every waiting owner with an explicit verdict, not a timeout
-							// that would leave one panel retaining content it can no longer read.
-							for (const attempt of denied ?? []) {
-								if (!attempt.requestId) continue;
-								safeSend(ws, {
-									type: "chat:subscription_denied",
-									roomId,
-									requestId: attempt.requestId,
-									status: 403,
+						while (current()) {
+							const epoch = state.accessEpoch;
+							try {
+								// A second owner rejoining during a refresh must not unpause the room
+								// before the existing subscriptions have been reconciled.
+								if (state.rooms.get(roomId)?.refreshing && state.refresh) await state.refresh;
+								if (!current()) break;
+								const { assertCanRead, readChatTailSeq } = await import("../services/chat-service");
+								if (!current()) break;
+								let narratorId: string | null;
+								if (ws.data.userId) {
+									const { room } = await assertCanRead(roomId, ws.data.userId);
+									narratorId = room.kind === "narrator" ? room.narratorId : null;
+								} else {
+									const share = ws.data.publicShare;
+									if (!share || revalidatePublicShare(share).roomId !== roomId)
+										throw new ForbiddenError("Discussion unavailable");
+									narratorId = share.narratorId;
+								}
+								if (!current()) break;
+								if (epoch !== state.accessEpoch) continue;
+								addChatSubscription(ws, roomId, {
+									narratorId,
+									requestId: msg.requestId ?? state.rooms.get(roomId)?.requestId,
 								});
+								if (msg.requestId) {
+									// Always read a fresh recovery ceiling after an authorized join.
+									const tailSeq = await readChatTailSeq(roomId);
+									if (!current()) break;
+									if (epoch !== state.accessEpoch) continue;
+									safeSend(ws, {
+										type: "chat:subscribed",
+										roomId,
+										requestId: msg.requestId,
+										tailSeq,
+									});
+								}
+							} catch (error) {
+								if (!current()) break;
+								if (epoch !== state.accessEpoch) continue;
+								failChatSubscription(ws, roomId, error);
 							}
-							continue;
-						}
-						if (!current()) continue;
-						if (
-							!ws.data.subscribedChatRooms.has(roomId) &&
-							ws.data.subscribedChatRooms.size >= MAX_CHAT_ROOM_SUBSCRIPTIONS_PER_CONNECTION
-						) {
-							safeSend(ws, {
-								type: "error",
-								message: "Too many chat room subscriptions on one connection",
-							});
-							continue;
-						}
-						addChatSubscription(ws, roomId);
-						if (msg.requestId) {
-							// Join first, THEN read the ceiling. Messages committed in between
-							// are covered by live delivery and/or this fixed recovery interval.
-							const tailSeq = await readChatTailSeq(roomId);
-							if (!current()) continue;
-							safeSend(ws, {
-								type: "chat:subscribed",
-								roomId,
-								requestId: msg.requestId,
-								tailSeq,
-							});
-						}
-					} catch (error) {
-						logger.warn("Chat subscribe failed", { roomId, error: String(error) });
-						if (current()) {
-							safeSend(ws, { type: "error", message: "Chat subscription temporarily unavailable" });
+							break;
 						}
 					} finally {
 						const tokens = pending.get(roomId);
@@ -2849,7 +3013,8 @@ export const handleNarratorWS = {
 					// connection is still subscribed and any structural change (delete /
 					// compact) already arrives via its own realtime broadcast. A truly
 					// unresolvable anchor still falls back to full_reload via the hitLimit
-					// path inside sendCatchUpForAnchor.
+					// path inside sendCatchUpForAnchor. getMessagesAfter also reports hitLimit
+					// for a compact marker inserted below the anchor while disconnected.
 					sendCatchUpForAnchor(ws, narratorId, catchUpAnchor, requestId).catch((err: unknown) =>
 						logger.warn("sync_check catch-up failed", { error: String(err) }),
 					);
@@ -2904,14 +3069,6 @@ export const handleNarratorWS = {
 	},
 
 	close(ws: NarratorWS) {
-		if (ws.data.subscribedStats) {
-			ws.data.subscribedStats = false;
-			removeStatsSubscriber();
-		}
-		removeAllPresence(ws);
-		removeAllChatSubscriptions(ws);
-		ws.data.catchingUpNarrators?.clear();
-		ws.data.catchUpBuffers?.clear();
 		removeConnection(ws);
 	},
 };

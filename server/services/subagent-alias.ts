@@ -188,76 +188,86 @@ export async function persistSubagentAlias(
 			...currentTraits.filter((trait) => !trait.startsWith(SUBAGENT_ALIAS_TRAIT_PREFIX)),
 			`${SUBAGENT_ALIAS_TRAIT_PREFIX}${alias}`,
 		];
-		db.transaction((tx) => {
-			const current = tx
-				.select({
-					parentNarratorId: narrators.parentNarratorId,
-					traits: narrators.traits,
-					title: narrators.title,
-				})
-				.from(narrators)
-				.where(eq(narrators.id, subagentId))
-				.get();
-			if (
-				!current ||
-				current.parentNarratorId !== row.parentNarratorId ||
-				JSON.stringify(current.traits) !== JSON.stringify(row.traits)
-			)
-				throw new RuntimeReadConflictError();
-			if (
-				aliasTakenInTransaction(tx, narrators, backgroundTasks, parentNarratorId, subagentId, alias)
-			)
-				throw new RuntimeReadConflictError();
-			if (expected) {
-				let currentAlias: string | undefined = getPersistedSubagentAliases(current.traits)[0];
-				if (!currentAlias) {
-					const task = tx
-						.select({
-							type: backgroundTasks.type,
-							parentNarratorId: backgroundTasks.parentNarratorId,
-							subagentNarratorId: backgroundTasks.subagentNarratorId,
-							alias: backgroundTasks.alias,
-						})
-						.from(backgroundTasks)
-						.where(eq(backgroundTasks.id, subagentId))
-						.limit(1)
-						.get();
-					if (
-						task?.type === "agent" &&
-						task.parentNarratorId === parentNarratorId &&
-						(task.subagentNarratorId ?? subagentId) === subagentId
-					)
-						currentAlias = task.alias || undefined;
-				}
-				if (currentAlias !== expected.alias) throw new RuntimeReadConflictError();
-			}
-			const updatedAt = new Date().toISOString();
-			tx.update(narrators)
-				.set({
-					traits: nextTraits,
-					aliasSelector: alias,
-					titleSlug: storedTitleSlug(current.title),
-					updatedAt,
-				})
-				.where(eq(narrators.id, subagentId))
-				.run();
-			// The name printed at restore is the narrator alias. TeamStatus get_task
-			// looks up the owned agent task by that same string, so the task row
-			// changes in this write.
-			tx.update(backgroundTasks)
-				.set({ alias, updatedAt })
-				.where(
-					and(
-						eq(backgroundTasks.parentNarratorId, parentNarratorId),
-						eq(backgroundTasks.type, "agent"),
-						or(
-							eq(backgroundTasks.subagentNarratorId, subagentId),
-							eq(backgroundTasks.id, subagentId),
-						),
-					),
+		db.transaction(
+			(tx) => {
+				const current = tx
+					.select({
+						parentNarratorId: narrators.parentNarratorId,
+						traits: narrators.traits,
+						title: narrators.title,
+					})
+					.from(narrators)
+					.where(eq(narrators.id, subagentId))
+					.get();
+				if (
+					!current ||
+					current.parentNarratorId !== row.parentNarratorId ||
+					JSON.stringify(current.traits) !== JSON.stringify(row.traits)
 				)
-				.run();
-		});
+					throw new RuntimeReadConflictError();
+				if (
+					aliasTakenInTransaction(
+						tx,
+						narrators,
+						backgroundTasks,
+						parentNarratorId,
+						subagentId,
+						alias,
+					)
+				)
+					throw new RuntimeReadConflictError();
+				if (expected) {
+					let currentAlias: string | undefined = getPersistedSubagentAliases(current.traits)[0];
+					if (!currentAlias) {
+						const task = tx
+							.select({
+								type: backgroundTasks.type,
+								parentNarratorId: backgroundTasks.parentNarratorId,
+								subagentNarratorId: backgroundTasks.subagentNarratorId,
+								alias: backgroundTasks.alias,
+							})
+							.from(backgroundTasks)
+							.where(eq(backgroundTasks.id, subagentId))
+							.limit(1)
+							.get();
+						if (
+							task?.type === "agent" &&
+							task.parentNarratorId === parentNarratorId &&
+							(task.subagentNarratorId ?? subagentId) === subagentId
+						)
+							currentAlias = task.alias || undefined;
+					}
+					if (currentAlias !== expected.alias) throw new RuntimeReadConflictError();
+				}
+				const updatedAt = new Date().toISOString();
+				tx.update(narrators)
+					.set({
+						traits: nextTraits,
+						aliasSelector: alias,
+						titleSlug: storedTitleSlug(current.title),
+						updatedAt,
+					})
+					.where(eq(narrators.id, subagentId))
+					.run();
+				// The name printed at restore is the narrator alias. TeamStatus get_task
+				// looks up the owned agent task by that same string, so the task row
+				// changes in this write.
+				tx.update(backgroundTasks)
+					.set({ alias, updatedAt })
+					.where(
+						and(
+							eq(backgroundTasks.parentNarratorId, parentNarratorId),
+							eq(backgroundTasks.type, "agent"),
+							or(
+								eq(backgroundTasks.subagentNarratorId, subagentId),
+								eq(backgroundTasks.id, subagentId),
+							),
+						),
+					)
+					.run();
+			},
+			{ behavior: "immediate" },
+		); // reads then writes: deferred fails on a worker's commit
 	});
 }
 
@@ -472,20 +482,16 @@ async function takenAmongCandidates(
 		executionPolicy: "worker-required" as const,
 		maxRows: Math.max(candidates.length, 1),
 	};
-	// Distinct values, not rows. Many addressable members can share one title slug;
-	// a row limit of `candidates.length` would hide another candidate those duplicates
-	// pushed past the limit.
+	// Distinct values, not rows. Many addressable members can share one title slug, so a
+	// row limit would let those duplicates hide another candidate. UNION deduplicates across
+	// the three selector columns, and every value it returns is one of the candidates.
 	const selectorValues = (
 		column: typeof narrators.id | typeof narrators.titleSlug | typeof narrators.aliasSelector,
 	) =>
-		readQuery(
-			db
-				.selectDistinct({ value: column })
-				.from(narrators)
-				.where(and(scope, inArray(column, [...candidates])))
-				.limit(candidates.length),
-			readOptions,
-		);
+		db
+			.select({ value: column })
+			.from(narrators)
+			.where(and(scope, inArray(column, [...candidates])));
 	const notThisOwner = and(
 		ne(backgroundTasks.id, excludeSubagentId),
 		or(
@@ -500,10 +506,47 @@ async function takenAmongCandidates(
 		type: backgroundTasks.type,
 		subagentNarratorId: backgroundTasks.subagentNarratorId,
 	};
-	const [ids, slugs, aliases, liveTasks, tasksById, latestTasks] = await Promise.all([
-		selectorValues(narrators.id),
-		selectorValues(narrators.titleSlug),
-		selectorValues(narrators.aliasSelector),
+	// The newest task for each candidate, each still a single-row `ORDER BY created_at DESC
+	// LIMIT 1` probe of `idx_bg_tasks_parent_alias` (never the alias's history), but sent as
+	// one UNION ALL statement instead of one read per candidate.
+	const latestFor = (candidate: string, index: number) => {
+		const newest = db
+			.select(taskColumns)
+			.from(backgroundTasks)
+			.where(
+				and(
+					eq(backgroundTasks.parentNarratorId, parentNarratorId),
+					eq(backgroundTasks.alias, candidate),
+					notThisOwner,
+				),
+			)
+			.orderBy(desc(backgroundTasks.createdAt))
+			.limit(1)
+			.as(`latest_alias_${index}`);
+		return db
+			.select({
+				id: newest.id,
+				alias: newest.alias,
+				status: newest.status,
+				type: newest.type,
+				subagentNarratorId: newest.subagentNarratorId,
+			})
+			.from(newest);
+	};
+	const [firstLatest, ...restLatest] = candidates.map(latestFor);
+	const latestQuery = restLatest.reduce<ReturnType<typeof latestFor>>(
+		(query, next) => query.unionAll(next) as unknown as ReturnType<typeof latestFor>,
+		firstLatest as ReturnType<typeof latestFor>,
+	);
+	// Four reads for a whole batch of candidates (plus one for owners); this used to be one
+	// read per candidate, 37 at once for a 32-candidate batch.
+	const [selectors, liveTasks, tasksById, latestTasks] = await Promise.all([
+		readQuery(
+			selectorValues(narrators.id).union(
+				selectorValues(narrators.titleSlug).union(selectorValues(narrators.aliasSelector)),
+			),
+			readOptions,
+		),
 		readQuery(
 			db
 				.selectDistinct({ alias: backgroundTasks.alias })
@@ -533,27 +576,9 @@ async function takenAmongCandidates(
 				.limit(candidates.length),
 			readOptions,
 		),
-		Promise.all(
-			candidates.map((candidate) =>
-				readQueryFirst(
-					db
-						.select(taskColumns)
-						.from(backgroundTasks)
-						.where(
-							and(
-								eq(backgroundTasks.parentNarratorId, parentNarratorId),
-								eq(backgroundTasks.alias, candidate),
-								notThisOwner,
-							),
-						)
-						.orderBy(desc(backgroundTasks.createdAt))
-						.limit(1),
-					{ ...readOptions, maxRows: 1 },
-				),
-			),
-		),
+		readQuery(latestQuery, readOptions),
 	]);
-	for (const row of [...ids, ...slugs, ...aliases]) {
+	for (const row of selectors) {
 		if (row.value && wanted.has(row.value)) taken.add(row.value);
 	}
 	for (const row of liveTasks) {

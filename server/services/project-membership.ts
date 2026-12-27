@@ -288,21 +288,14 @@ export async function setProjectVisibility(
 			outcome: "updated",
 			detail: { from: row.visibility, to: visibility },
 		});
-		// Narrowing to private can strip access from people currently working here, so the
-		// same stale-tab cleanup applies. Only non-members are affected, and the prune
-		// re-checks the gate per user, so members keep their tabs.
-		if (visibility === "private") {
-			await pruneProjectTabsFor(await usersWithTabsInProject(projectId), projectId);
-		}
-		// Project visibility is part of who passes a team coordinator's project-wide audiences
-		// (M1): the people with one of the project's team sessions in their recent tabs (most
-		// recent first, at most TEAM_VISIBILITY_NOTICE_LIMIT) are told, so their browsers
-		// re-read which team sessions they may only read.
-		await announceProjectAccessChange(
-			projectId,
-			"visibility_changed",
-			await getRecentTabUserIdsForTeamTrees({ projectId }, TEAM_VISIBILITY_NOTICE_LIMIT),
-		);
+		// Fence live subscriptions before any asynchronous tab lookup or cleanup.
+		await announceProjectAccessChange(projectId, "visibility_changed", async () => {
+			if (visibility === "private") {
+				await pruneProjectTabsFor(await usersWithTabsInProject(projectId), projectId);
+			}
+			// Team-session tab holders also need to re-read which sessions they may only read.
+			return getRecentTabUserIdsForTeamTrees({ projectId }, TEAM_VISIBILITY_NOTICE_LIMIT);
+		});
 	}
 	return await getProjectAccess(projectId, principal);
 }
@@ -505,8 +498,10 @@ export async function removeProjectMember(
 	//
 	// Recent tabs are the exception: they are persisted server-side, so without this the
 	// removed member keeps a row of tabs for this project that 404 on click.
-	await pruneProjectTabsFor([userId], projectId);
-	await announceProjectAccessChange(projectId, "members_changed", [userId]);
+	await announceProjectAccessChange(projectId, "members_changed", async () => {
+		await pruneProjectTabsFor([userId], projectId);
+		return [userId];
+	});
 }
 
 /**
@@ -704,13 +699,14 @@ const TAB_SCAN_ENTITY_LIMIT = 500;
 async function announceProjectAccessChange(
 	projectId: string,
 	reason: "visibility_changed" | "members_changed" | "owner_changed",
-	affectedUserIds: string[] = [],
+	affectedUserIds: string[] | (() => Promise<string[]>) = [],
 ): Promise<void> {
-	// Server-side caches of access decisions hear about every change, including a visibility
-	// change that names no affected users below.
+	// Live subscriptions must stop before we wait for any recipient list.
 	eventBus.emit({ type: "project:access_changed", projectId, reason });
-	const recipients = new Set(affectedUserIds);
+	const recipients = new Set<string>();
 	try {
+		const ids = typeof affectedUserIds === "function" ? await affectedUserIds() : affectedUserIds;
+		for (const id of ids) recipients.add(id);
 		for (const userId of recipients) {
 			broadcastToUser(userId, { type: "project_access_changed", projectId, reason });
 		}

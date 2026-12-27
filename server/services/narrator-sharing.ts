@@ -26,10 +26,7 @@ import { AppError, NotFoundError, ValidationError } from "../lib/errors";
 import { eventBus } from "../lib/event-bus";
 import { generateId } from "../lib/id";
 import { logger } from "../lib/logger";
-import {
-	broadcastToUser,
-	dropNarratorSubscriptionsForUnauthorizedUsers,
-} from "../websocket/narrator-ws";
+import { broadcastToUser } from "../websocket/narrator-ws";
 import { recordAclEvent } from "./acl/acl-audit";
 import {
 	canManageNarratorAcl,
@@ -617,8 +614,8 @@ async function announceAccessChange(
 		| "owner_changed",
 	affectedUserIds: string[] = [],
 ): Promise<void> {
-	// Server-side caches of access decisions hear about every change, including a visibility
-	// change that names no affected users below.
+	// The WS listener fences all live subscriptions (including delegated subagents and
+	// discussions) synchronously, before any team/tab work. No database sweep is needed.
 	eventBus.emit({ type: "narrator:access_changed", narratorId, reason });
 	try {
 		const recipients = new Set(affectedUserIds);
@@ -645,34 +642,6 @@ async function announceAccessChange(
 		if (coordinatedTeamId(narratorId)) {
 			const { pruneTeamTabs } = await import("./recent-tabs-service");
 			await pruneTeamTabs(narratorId);
-		}
-		await dropNarratorSubscriptionsForUnauthorizedUsers(narratorId);
-		// Subagents delegate their access to this narrator, so tightening it revokes
-		// theirs too — but their subscriptions are keyed by their own ids and would keep
-		// streaming to someone who just lost access. Bounded and id-only: a sharing
-		// change must not turn into an unbounded scan on a session with many subtasks.
-		const subagents = await readQuery(
-			db
-				.select({ id: narrators.id })
-				.from(narrators)
-				.where(eq(narrators.aclRootNarratorId, narratorId))
-				.limit(SUBAGENT_SUBSCRIPTION_SWEEP_LIMIT),
-			{
-				executionPolicy: "worker-required",
-				maxRows: SUBAGENT_SUBSCRIPTION_SWEEP_LIMIT,
-				timeoutMs: 30_000,
-			},
-		);
-		for (const subagent of subagents) {
-			await dropNarratorSubscriptionsForUnauthorizedUsers(subagent.id);
-		}
-		if (subagents.length === SUBAGENT_SUBSCRIPTION_SWEEP_LIMIT) {
-			// Past the cap a stale subscription may survive until its next authorization
-			// check, which still refuses. A delay, not a hole.
-			logger.warn("Subagent subscription sweep hit its cap; some may lag one check", {
-				narratorId,
-				limit: SUBAGENT_SUBSCRIPTION_SWEEP_LIMIT,
-			});
 		}
 	} catch (err) {
 		logger.warn("Failed to announce narrator access change", {
@@ -717,11 +686,3 @@ export async function announceTeamChange(
 		logger.warn("Failed to announce a team change", { narratorId, error: String(err) });
 	}
 }
-
-/**
- * Cap on how many subagents get their subscriptions swept on one ACL change.
- *
- * Not a hot path, but it must not become an unbounded scan. Beyond the cap the
- * enforcement still holds — every subsequent authorization check re-reads the root.
- */
-const SUBAGENT_SUBSCRIPTION_SWEEP_LIMIT = 500;

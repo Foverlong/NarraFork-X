@@ -10,6 +10,7 @@ import {
 } from "@shared/request-recording";
 import { DEFAULT_CODEX_TIER_ORDER } from "../codex-manager";
 import { DEFAULT_DISK_SAFETY } from "../disk-safety-config";
+import { DEFAULT_REMOTE_ACCESS } from "../remote-access-config";
 import type { FieldDoc, NarraForkSettings } from "./types";
 import { DEFAULT_UPDATE_SETTINGS } from "./update-source";
 
@@ -216,16 +217,7 @@ export const DEFAULTS: NarraForkSettings = {
 		maxOutputChars: 24_000,
 	},
 	update: { ...DEFAULT_UPDATE_SETTINGS },
-	remoteAccess: {
-		enabled: false,
-		signalUrl: "",
-		stunUrls: [],
-		iceIPAllowlist: [],
-		iceInterfaceAllowlist: [],
-		iceNetworkTypes: ["udp4", "udp6"],
-		allowLocalhost: false,
-		leaseSeconds: 300,
-	},
+	remoteAccess: structuredClone(DEFAULT_REMOTE_ACCESS),
 	vnet: {
 		enabled: true,
 		allowAnonymousRelay: false,
@@ -507,7 +499,10 @@ export const SETTING_DOCS: Record<string, FieldDoc> = {
 		desc: "仅用于显式本机测试的 loopback ICE 与 ws 信令选项。",
 		type: "boolean",
 	},
-	"remoteAccess.leaseSeconds": { desc: "信令发现租约秒数（60–3600）。", type: "number" },
+	"remoteAccess.leaseSeconds": {
+		desc: "信令发现租约秒数（60–3600，默认 75；旧值 300 运行时按 75 处理）。",
+		type: "number",
+	},
 	// ── vnet ────────────────────────────────────────────────────────────
 	"vnet.enabled": {
 		desc: "启用应用层虚拟网络 relay。用于 Bun 应用间通过虚拟地址通信。",

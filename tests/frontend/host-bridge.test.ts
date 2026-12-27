@@ -16,6 +16,7 @@ import {
 	isPinnableOrigin,
 	looksLikeSessionToken,
 } from "@frontend/lib/host-bridge";
+import { renderShellHtml } from "../../vscode-extension/src/shell";
 
 /** Syntactically plausible session tokens (never verified by the client). */
 const TOKEN_A = `nfs_${"a".repeat(43)}`;
@@ -174,6 +175,126 @@ describe("installHostBridge", () => {
 		bridge = installHostBridge(win as never);
 		expect(bridge).toBeNull();
 		expect(win.listenerCount()).toBe(0);
+	});
+
+	it("the rendered relay waits for the real bridge, recovers a lost reply and handshakes again on iframe reload", async () => {
+		const html = renderShellHtml({
+			baseOrigin: "https://nf.test",
+			baseUrl: "https://nf.test/",
+			nonce: "test",
+			handshakeNonce: "n1",
+			loadingLabel: "loading",
+		});
+		const script = /<script nonce="test">([\s\S]*?)<\/script>/.exec(html)?.[1];
+		if (!script) throw new Error("relay script missing");
+		let relay!: (event: { source: unknown; data: unknown; origin: string }) => void;
+		let load!: () => void;
+		let win = makeWindow("https://nf.test/?nfEmbed=n1");
+		const timers = new Map<number, () => void>();
+		const posted: Array<{ type: string; frameId?: string; shellNonce: string; token?: string }> =
+			[];
+		let nextId = 0;
+		const contentWindow = {
+			postMessage(data: unknown, targetOrigin: string) {
+				expect(targetOrigin).toBe("https://nf.test");
+				win.deliver({ data, origin: HOST_ORIGIN });
+			},
+		};
+		const frame = {
+			contentWindow,
+			addEventListener(_type: string, handler: () => void) {
+				load = handler;
+			},
+		};
+		new Function("window", "document", "acquireVsCodeApi", "setTimeout", "clearTimeout", script)(
+			{
+				addEventListener(_type: string, handler: typeof relay) {
+					relay = handler;
+				},
+			},
+			{ getElementById: (id: string) => (id === "frame" ? frame : {}) },
+			() => ({ postMessage: (message: (typeof posted)[number]) => posted.push(message) }),
+			(callback: () => void) => {
+				timers.set(++nextId, callback);
+				return nextId;
+			},
+			(id: number) => timers.delete(id),
+		);
+		const advance = () => {
+			const callback = timers.values().next().value;
+			if (!callback) throw new Error("no probe scheduled");
+			callback();
+		};
+		const relayUp = () => {
+			for (const { data, targetOrigin } of win.sent.splice(0)) {
+				expect(targetOrigin).toBe(HOST_ORIGIN);
+				relay({ source: contentWindow, data, origin: "https://nf.test" });
+			}
+		};
+		const reply = (frameId: string | undefined, token: string | null) => {
+			relay({
+				source: {},
+				origin: HOST_ORIGIN,
+				data: { type: "narrafork.bootstrap", shellNonce: "n1", frameId, token },
+			});
+		};
+		load();
+		advance();
+		expect(posted).toEqual([]);
+		bridge = installHostBridge(win as never);
+		advance();
+		relayUp();
+		const first = posted[0];
+		expect(first).toMatchObject({ type: "narrafork.shell-ready", shellNonce: "n1" });
+		expect(first.frameId).toBeTruthy();
+		// Simulate one lost host reply: another probe repeats the request without a token.
+		advance();
+		relayUp();
+		expect(posted[1]).toEqual(first);
+		reply(first.frameId, TOKEN_A);
+		await bridge?.ready;
+		expect(getToken()).toBe(TOKEN_A);
+		expect(bridge?.pinnedOrigin).toBe(HOST_ORIGIN);
+		relayUp();
+		expect(timers.size).toBe(0);
+		setToken(TOKEN_B);
+		relayUp();
+		expect(posted.at(-1)).toMatchObject({ type: "narrafork.token-changed", token: TOKEN_B });
+		reply(first.frameId, TOKEN_A);
+		expect(getToken()).toBe(TOKEN_B);
+		bridge?.dispose();
+		win = makeWindow("https://nf.test/?nfEmbed=n1");
+		bridge = installHostBridge(win as never);
+		load();
+		relayUp();
+		const second = posted.at(-1);
+		expect(second?.type).toBe("narrafork.shell-ready");
+		expect(second?.frameId).not.toBe(first.frameId);
+		reply(first.frameId, TOKEN_A);
+		expect(getToken()).toBe(TOKEN_B);
+		reply(second?.frameId, null);
+		await bridge?.ready;
+		relayUp();
+		expect(timers.size).toBe(0);
+		expect(getToken()).toBe(TOKEN_B);
+	});
+
+	it("announces the frame to an approved ancestor even if probe retries have ended", () => {
+		const win = makeWindow("https://nf.test/?nfEmbed=n1");
+		Object.assign(win.location, { ancestorOrigins: [HOST_ORIGIN] });
+		bridge = installHostBridge(win as never);
+		expect(win.sent).toHaveLength(1);
+		expect(win.sent[0]).toMatchObject({
+			targetOrigin: HOST_ORIGIN,
+			data: { type: "narrafork.bridge-ready", shellNonce: "n1" },
+		});
+		expect(bridge?.pinnedOrigin).toBeNull();
+		win.deliver({
+			origin: HOST_ORIGIN,
+			data: { type: "narrafork.bridge-probe", shellNonce: "stale" },
+		});
+		expect(bridge?.pinnedOrigin).toBeNull();
+		expect(win.sent).toHaveLength(1);
 	});
 
 	it("stores a bootstrapped token", () => {

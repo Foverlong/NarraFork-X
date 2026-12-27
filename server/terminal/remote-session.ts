@@ -409,12 +409,10 @@ export function spawnRemoteSession(
 	}
 
 	/**
-	 * A command's lost open reply is reconciled, never resent: an executor that
-	 * restarted meanwhile no longer knows the session, and opening it again would
-	 * run the command a second time. Present: adopted. Absent: the start stays
-	 * unknown (the caller keeps a stop intent).
+	 * Reconcile a timed-out open (or a command's lost acknowledgement) without replaying it.
+	 * An absent session may still be starting. The caller must keep a stop intent in that case.
 	 */
-	async function confirmExecOpen(cause: string) {
+	async function confirmOpen(cause: string) {
 		const deadline = Date.now() + openTimeoutMs;
 		let reason = cause;
 		for (;;) {
@@ -422,7 +420,15 @@ export function spawnRemoteSession(
 			if (remaining <= 0 || !(await waitOnlineWithin(remaining)))
 				throw new RemoteSessionOpenUnknownError(sessionId, reason);
 			try {
-				await sendRpc(deviceId, "session.info", { sessionId }, rpcOpts);
+				await sendRpc(
+					deviceId,
+					"session.info",
+					{ sessionId },
+					{
+						...rpcOpts,
+						timeoutMs: deadline - Date.now(),
+					},
+				);
 				return;
 			} catch (error) {
 				reason = error instanceof Error ? error.message : String(error);
@@ -438,7 +444,7 @@ export function spawnRemoteSession(
 	/**
 	 * A lost reply does not mean the shell did not start. Retry once the device is
 	 * back: "already exists" then proves the earlier open landed and is adopted.
-	 * (A command without a terminal is reconciled instead, see confirmExecOpen.)
+	 * Commands and dispatched RPC timeouts are reconciled instead (see confirmOpen).
 	 */
 	async function openSession(open: NonNullable<RemoteSessionOptions["open"]>) {
 		const deadline = Date.now() + openTimeoutMs;
@@ -457,8 +463,13 @@ export function spawnRemoteSession(
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
 				if (sent && message.includes("already exists")) return;
+				// An rpc_cancel cannot stop an executor-owned process. Only a timeout after
+				// dispatch has an uncertain outcome; do not infer this from business error text.
+				if (error instanceof Error && error.name === "DeviceRpcTimeoutError") {
+					return confirmOpen(message);
+				}
 				if (!isConnectionLoss(error)) throw error;
-				if (open.kind === "exec") return confirmExecOpen(message);
+				if (open.kind === "exec") return confirmOpen(message);
 				sent = true;
 				const remaining = deadline - Date.now();
 				if (remaining <= 0 || !(await waitOnlineWithin(remaining)))

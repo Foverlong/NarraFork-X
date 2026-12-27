@@ -117,9 +117,10 @@ const refs: string[] = [];
 afterAll(async () => {
 	for (const ref of refs) await service.discard(ref);
 	await resetDbWorkerPoolForTest();
-	sqlite.close();
-	historyDatabase.close();
-	await rm(directory, { recursive: true, force: true });
+	// Finalize retained statements before Windows removes the isolated fixtures.
+	sqlite.close(true);
+	historyDatabase.close(true);
+	await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 	mock.restore();
 });
 
@@ -551,6 +552,41 @@ describe("tool input websocket lane", () => {
 		await flushed;
 		expect(sent).toEqual(["already-accepted"]);
 		sender.close(socket);
+	});
+
+	test("retiring a narrator during a queued check keeps only the other narrator's frame", async () => {
+		const sent: string[] = [];
+		const checking = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<boolean>();
+		const drained = Promise.withResolvers<void>();
+		const sender = new ToolInputLaneSender(256 * 1024, async (_socket, identity) => {
+			if (identity.narratorId !== narratorId) return true;
+			checking.resolve();
+			return release.promise;
+		});
+		const socket = {
+			getBufferedAmount: () => 0,
+			close: () => {},
+			send(payload: string) {
+				sent.push(payload);
+				if (payload === "other") drained.resolve();
+				return sent.length === 1 ? -1 : 1;
+			},
+		} as unknown as Parameters<typeof sender.send>[0];
+		const identity = { narratorId, refId: "ref", epoch: "epoch" };
+		try {
+			sender.send(socket, "accepted", identity);
+			sender.send(socket, "pending", identity);
+			sender.send(socket, "other", { ...identity, narratorId: childId });
+			await checking.promise;
+			sender.clearNarrator(socket, narratorId);
+			release.resolve(true);
+			await drained.promise;
+			expect(sent).toEqual(["accepted", "other"]);
+		} finally {
+			release.resolve(false);
+			sender.close(socket);
+		}
 	});
 
 	test("escaped Unicode frames fit 64KiB, share text once, and preserve exact UTF16 offsets", async () => {

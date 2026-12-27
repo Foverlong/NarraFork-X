@@ -133,7 +133,27 @@ export function renderShellHtml(options: ShellOptions): string {
 	const backendOrigin = ${JSON.stringify(options.baseOrigin)};
 	const shellNonce = ${JSON.stringify(options.handshakeNonce)};
 
-	frame.addEventListener("load", function () { status.hidden = true; });
+	// Only the app can tell us its listener is installed: iframe load can be earlier
+	// than dynamic imports. Retry a token-free probe, never a cached credential.
+	let frameId = "";
+	let acknowledged = false;
+	let probeTimer;
+	function probe(attempt) {
+		clearTimeout(probeTimer);
+		if (frame.contentWindow) {
+			frame.contentWindow.postMessage({ type: "narrafork.bridge-probe", shellNonce }, backendOrigin);
+		}
+		if (attempt < 6) {
+			probeTimer = setTimeout(function () { probe(attempt + 1); }, Math.min(100 * (2 ** attempt), 1000));
+		} else if (!frameId) {
+			// Compatibility with an older SPA that has no readiness protocol.
+			vscodeApi.postMessage({ type: "narrafork.shell-ready", shellNonce });
+		}
+	}
+	frame.addEventListener("load", function () {
+		status.hidden = true;
+		probe(0);
+	});
 
 	// Extension host -> SPA.
 	//
@@ -150,6 +170,11 @@ export function renderShellHtml(options: ShellOptions): string {
 		// established in the panel. See the SPA-side comment in frontend/lib/host-bridge.ts.
 		if (data.type === "narrafork.bootstrap" || data.type === "narrafork.sign-out") {
 			if (data.shellNonce !== shellNonce || event.source === frame.contentWindow) return;
+			if (data.type === "narrafork.bootstrap" && (acknowledged || (data.frameId || "") !== frameId)) return;
+			if (data.type === "narrafork.sign-out") {
+				acknowledged = true;
+				clearTimeout(probeTimer);
+			}
 			if (frame.contentWindow) frame.contentWindow.postMessage(data, backendOrigin);
 			return;
 		}
@@ -157,13 +182,25 @@ export function renderShellHtml(options: ShellOptions): string {
 		// SPA -> extension host. Only same-origin senders are relayed: this is the real
 		// trust boundary for the token, so the check is on the EVENT's origin, not on
 		// anything the message claims about itself.
-		if (event.source === frame.contentWindow && event.origin === backendOrigin && data.type === "narrafork.token-changed") {
-			vscodeApi.postMessage({ type: "narrafork.token-changed", token: data.token, shellNonce });
+		if (event.source === frame.contentWindow && event.origin === backendOrigin) {
+			if (data.type === "narrafork.token-changed") {
+				vscodeApi.postMessage({ type: "narrafork.token-changed", token: data.token, shellNonce });
+				return;
+			}
+			if (data.shellNonce !== shellNonce || typeof data.frameId !== "string" || !data.frameId) return;
+			if (data.type === "narrafork.bridge-ready") {
+				if (data.frameId !== frameId) {
+					frameId = data.frameId;
+					acknowledged = false;
+				}
+				if (acknowledged) clearTimeout(probeTimer);
+				else vscodeApi.postMessage({ type: "narrafork.shell-ready", shellNonce, frameId });
+			} else if (data.type === "narrafork.bootstrap-ack" && data.frameId === frameId) {
+				acknowledged = true;
+				clearTimeout(probeTimer);
+			}
 		}
 	});
-
-	// Tell the host the relay is live, so a bootstrap is not sent into a void.
-	vscodeApi.postMessage({ type: "narrafork.shell-ready", shellNonce });
 })();
 </script>
 </body>

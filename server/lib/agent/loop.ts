@@ -5487,23 +5487,22 @@ async function* agentLoopInMetadataSnapshot(
 						...(requestMedia?.length ? { media: requestMedia } : {}),
 					};
 					const redactionConfig = settings.redaction;
-					const redactionEngine = redactionConfig?.enabled ? getSharedRedactionEngine() : null;
+					let responseView: import("../redaction/redact").RedactionRestorer | undefined;
 					let effectiveRequestParams = requestParams;
-					if (redactionEngine && redactionConfig) {
+					if (redactionConfig?.enabled) {
 						const { maskValueWithWorker } = await import("../redaction/worker-client");
 						const masked = await maskValueWithWorker(
-							redactionEngine,
+							getSharedRedactionEngine(),
 							{ content: requestParams.content, history: requestParams.history },
 							redactionConfig,
 							{ signal: attemptAbort.signal, protocol: true },
 						);
 						attemptAbort.signal.throwIfAborted();
 						effectiveRequestParams = { ...requestParams, ...masked.value };
+						responseView = masked.restorer;
 					}
 					const rawStream = provider.chat(effectiveRequestParams);
-					const stream = redactionEngine
-						? wrapRedactedStream(rawStream, redactionEngine)
-						: rawStream;
+					const stream = responseView ? wrapRedactedStream(rawStream, responseView) : rawStream;
 
 					streamExecutionOpen = true;
 					for await (const streamItem of interleaveWakeups(stream, toolSettledWake)) {
@@ -5726,7 +5725,7 @@ async function* agentLoopInMetadataSnapshot(
 						// the first tool card is shown (not just before eager execution).
 						if (parsed.toolUseChunk?.toolUseId) {
 							const chunk = parsed.toolUseChunk;
-							yield* outputContent.beforeExternal(chunk.toolUseId, chunk.outputIndex);
+							yield* outputContent.beforeExternalChunk(chunk.toolUseId, chunk.outputIndex);
 							chunk.outputIndex ??= outputContent.observeExternal(chunk.toolUseId);
 						}
 						for (const tool of parsed.toolUses ?? []) {

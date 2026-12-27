@@ -67,11 +67,12 @@ import {
 	MAX_SNAPSHOT_UNCOMPRESSED_BYTES,
 } from "@shared/storage-transfer";
 import archiver from "archiver";
-import { sqlite } from "../db";
+import { activeDatabaseBackend, sqlite } from "../db";
 import { getDbPath } from "../db/connection";
 import { buildSnapshotInSubprocess } from "../db/snapshot-build";
 import { SNAPSHOT_TABLES } from "../db/snapshot-protocol";
 import { eventBus } from "../lib/event-bus";
+import { hotSafe, hotTimer } from "../lib/hot-safe";
 import { runDataImport } from "./data-import-client";
 import {
 	type CommunicationImportResult,
@@ -80,6 +81,7 @@ import {
 	type ImportResult,
 	type TransferSelection,
 } from "./data-import-protocol";
+import { ImportStaging } from "./data-import-staging";
 
 export type {
 	CommunicationImportResult,
@@ -95,7 +97,16 @@ const PLAIN_EXPORT_VERSION = 1;
 const SEALED_KEYS_EXPORT_VERSION = 3;
 /** The newest version this importer reads. */
 const EXPORT_VERSION = SEALED_KEYS_EXPORT_VERSION;
-const PREVIEW_TTL_MS = 30 * 60 * 1000;
+
+function requireSqliteTransfer(): void {
+	if (activeDatabaseBackend !== "sqlite") {
+		throw new AppError(
+			"Database snapshot transfer is not supported on PostgreSQL. Provider-only exports are still available.",
+			501,
+			"DATA_TRANSFER_UNSUPPORTED",
+		);
+	}
+}
 
 /** 供应商配置里参与导出/导入的顶层字段。 */
 const PROVIDER_KEYS = [
@@ -147,18 +158,11 @@ interface ImportPreview {
 	sealedKeyCount?: number;
 }
 
-const previews = new Map<string, ImportPreview>();
-
-/** 清理过期预览（连同临时快照）。 */
-function prunePreviews() {
-	const now = Date.now();
-	for (const [token, preview] of previews) {
-		if (now - preview.createdAt > PREVIEW_TTL_MS) {
-			previews.delete(token);
-			void rm(preview.snapshotPath, { force: true }).catch(() => {});
-		}
-	}
-}
+const previews = hotSafe("narrafork.importPreviews.v1", () => new ImportStaging<ImportPreview>());
+void previews.sweep();
+hotTimer("narrafork.importPreviews.sweep", () =>
+	setInterval(() => void previews.sweep(), 60_000),
+).unref();
 
 // ── ZIP 读取（只读实现，避免引入额外依赖）─────────────────────────────────
 
@@ -274,6 +278,7 @@ async function extractEntryToFile(
 	zipPath: string,
 	entry: ZipEntryIndex,
 	destination: string,
+	reserve: (bytes: number) => void,
 ): Promise<void> {
 	const source = createReadStream(zipPath, {
 		start: entry.dataStart,
@@ -288,6 +293,12 @@ async function extractEntryToFile(
 			seen += bytes;
 			if (seen > MAX_SNAPSHOT_UNCOMPRESSED_BYTES) {
 				callback(catalogError("IMPORT_FILE_TOO_LARGE", { limit: MAX_SNAPSHOT_LABEL }));
+				return;
+			}
+			try {
+				reserve(bytes);
+			} catch (error) {
+				callback(error as Error);
 				return;
 			}
 			callback(null, chunk);
@@ -312,7 +323,9 @@ function countRowsIn(path: string | null, table: string): number {
 	}
 	const probe = new Database(path, { readonly: true });
 	try {
-		const row = probe.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number };
+		// Cached statements are finalized by close(); a live prepare() keeps the WAL and
+		// snapshot open until GC and prevents immediate staging cleanup on Windows.
+		const row = probe.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number };
 		return Number(row.n);
 	} finally {
 		probe.close();
@@ -372,6 +385,7 @@ export function createExportTicket(
 	now = Date.now(),
 	passphrase?: string,
 ): string {
+	if (selection.requests || selection.sessions) requireSqliteTransfer();
 	pruneExportTickets(now);
 	const token = randomBytes(18).toString("base64url");
 	exportTickets.set(token, {
@@ -418,6 +432,9 @@ export async function exportData(
 	selection: TransferSelection = ALL_DATA_KINDS,
 	options: { passphrase?: string } = {},
 ): Promise<{ zipPath: string; counts: ExportCounts }> {
+	// getDbPath() always names SQLite, even when PostgreSQL is active and an old file remains.
+	const needsSnapshot = selection.requests || selection.sessions;
+	if (needsSnapshot) requireSqliteTransfer();
 	const dir = await mkdtemp(join(tmpdir(), "narrafork-export-"));
 	const snapshotPath = join(dir, "snapshot.db");
 	const zipPath = join(dir, "narrafork-export.zip");
@@ -425,7 +442,6 @@ export async function exportData(
 	const archive = archiver("zip", { zlib: { level: 1 } });
 	// 只导出供应商时不建快照：供应商配置在 settings.json 里。快照会把
 	// 与选择无关的会话和请求历史一起带走。
-	const needsSnapshot = selection.requests || selection.sessions;
 	try {
 		if (needsSnapshot) {
 			// 只把导入需要的表复制进快照，且整段 O(数据量) 的工作放在子进程里，
@@ -551,6 +567,7 @@ function assertVersion(manifest: Record<string, unknown> | undefined) {
 async function writeUploadToFile(
 	stream: ReadableStream<Uint8Array>,
 	path: string,
+	reserve: (bytes: number) => void,
 	expectedBytes?: number,
 ): Promise<number> {
 	const handle = await open(path, "w");
@@ -561,6 +578,7 @@ async function writeUploadToFile(
 			if (total > MAX_IMPORT_BYTES) {
 				throw catalogError("IMPORT_FILE_TOO_LARGE", { limit: MAX_IMPORT_LABEL });
 			}
+			reserve(chunk.byteLength);
 			const view = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
 			let written = 0;
 			while (written < view.byteLength) {
@@ -587,22 +605,17 @@ export async function previewImportFromStream(
 	stream: ReadableStream<Uint8Array>,
 	expectedBytes?: number,
 ): Promise<ImportPreview> {
-	const dir = await mkdtemp(join(tmpdir(), "narrafork-import-"));
-	const zipPath = join(dir, "upload.zip");
-	try {
-		const bytes = await writeUploadToFile(stream, zipPath, expectedBytes);
+	requireSqliteTransfer();
+	return previews.stage(async (dir, reserve) => {
+		const zipPath = join(dir, "upload.zip");
+		const bytes = await writeUploadToFile(stream, zipPath, reserve, expectedBytes);
 		// 排障线索：真实落地字节数是判断"前端上传格式/传输中断"的第一手证据。
 		logger.info("Import upload received", {
 			bytes,
 			declared: expectedBytes ?? null,
 		});
-		return await buildImportPreview(zipPath, dir);
-	} catch (error) {
-		await rm(dir, { recursive: true, force: true }).catch(() => {});
-		throw error;
-	} finally {
-		void rm(zipPath, { force: true }).catch(() => {});
-	}
+		return buildImportPreview(zipPath, dir, reserve);
+	});
 }
 
 /** 内存字节路径（测试与 CLI 使用）；大包走 `previewImportFromStream`。 */
@@ -614,17 +627,13 @@ export async function previewImport(upload: ArrayBuffer, fileName: string): Prom
 	if (bytes.byteLength > MAX_IMPORT_BYTES) {
 		throw catalogError("IMPORT_FILE_TOO_LARGE", { limit: MAX_IMPORT_LABEL });
 	}
-	const dir = await mkdtemp(join(tmpdir(), "narrafork-import-"));
-	const zipPath = join(dir, "upload.zip");
-	try {
+	requireSqliteTransfer();
+	return previews.stage(async (dir, reserve) => {
+		const zipPath = join(dir, "upload.zip");
+		reserve(bytes.byteLength);
 		await writeFile(zipPath, bytes);
-		return await buildImportPreview(zipPath, dir);
-	} catch (error) {
-		await rm(dir, { recursive: true, force: true }).catch(() => {});
-		throw error;
-	} finally {
-		void rm(zipPath, { force: true }).catch(() => {});
-	}
+		return buildImportPreview(zipPath, dir, reserve);
+	});
 }
 
 /**
@@ -644,13 +653,17 @@ function createEmptySnapshot(snapshotPath: string): void {
 	}
 }
 
-async function buildImportPreview(zipPath: string, dir: string): Promise<ImportPreview> {
+async function buildImportPreview(
+	zipPath: string,
+	dir: string,
+	reserve: (bytes: number) => void,
+): Promise<ImportPreview> {
 	const index = await readZipIndex(zipPath);
 	const snapshotEntry = index.get("snapshot.db");
 	const providersEntry = index.get("providers.json");
 	const snapshotPath = join(dir, "snapshot.db");
 	if (snapshotEntry) {
-		await extractEntryToFile(zipPath, snapshotEntry, snapshotPath);
+		await extractEntryToFile(zipPath, snapshotEntry, snapshotPath, reserve);
 	} else if (providersEntry) {
 		// 只导出了供应商的包：包里本来就没有快照。用一个空库顶替，让后面的
 		// ATTACH/合并逻辑自然空跑，只应用 providers.json。
@@ -727,8 +740,6 @@ async function buildImportPreview(zipPath: string, dir: string): Promise<ImportP
 			version: manifest ? Number(manifest.version ?? PLAIN_EXPORT_VERSION) : undefined,
 			...(sealedKeys ? { sealedKeys, sealedKeyCount: sealedHeaderCount(sealedKeys) } : {}),
 		};
-		previews.set(token, preview);
-		prunePreviews();
 		return preview;
 	} finally {
 		try {
@@ -750,9 +761,7 @@ function sealedHeaderCount(text: string): number {
 }
 
 export function getPreview(token: string): ImportPreview {
-	const preview = previews.get(token);
-	if (!preview) throw catalogError("IMPORT_PREVIEW_EXPIRED");
-	return preview;
+	return previews.get(token);
 }
 
 // ── 导入执行 ─────────────────────────────────────────────────────────────
@@ -777,16 +786,24 @@ function emptyCommunicationImportResult(): CommunicationImportResult {
  *
  * 请求历史按主键 `INSERT OR IGNORE` 追加；会话按冲突决策「UPDATE 现有行」或「跳过」，
  * 新会话直接插入；消息、引用、工具调用和消息块都按主键合并，不删除本地行。
- * 跳过的会话连同它的消息、引用、工具调用、消息块，以及指向它的请求，一起不导入。
+ * 跳过的会话保留本地状态；新分叉仍需的共享消息由接纳的会话持有。
  * 整个数据合并在一个事务里完成。
  */
 export async function applyImport(token: string, options: ImportOptions): Promise<ImportResult> {
-	return settingsUpdateLock.acquire("settings", () => applyImportLocked(token, options));
+	requireSqliteTransfer();
+	return settingsUpdateLock.acquire("settings", () =>
+		previews.apply(token, (preview, onDispatched) =>
+			applyImportLocked(preview, options, onDispatched),
+		),
+	);
 }
 
-async function applyImportLocked(token: string, options: ImportOptions): Promise<ImportResult> {
+async function applyImportLocked(
+	preview: ImportPreview,
+	options: ImportOptions,
+	onDispatched: () => void,
+): Promise<ImportResult> {
 	options.signal?.throwIfAborted();
-	const preview = getPreview(token);
 	const result: ImportResult = {
 		requestsInserted: 0,
 		sessionsInserted: 0,
@@ -856,8 +873,6 @@ async function applyImportLocked(token: string, options: ImportOptions): Promise
 			"IMPORT_WORKER_REQUIRED",
 		);
 	let savedRevision: number | undefined;
-	let dispatched = false;
-	let keepSnapshot = false;
 	try {
 		Object.assign(
 			result,
@@ -876,10 +891,7 @@ async function applyImportLocked(token: string, options: ImportOptions): Promise
 					deadlineAt: Date.now() + 120_000,
 				},
 				{
-					onDispatched: () => {
-						dispatched = true;
-						previews.delete(token);
-					},
+					onDispatched,
 					beforeCommit: () => {
 						options.signal?.throwIfAborted();
 						if (getSettingsRevision() !== revision)
@@ -905,15 +917,15 @@ async function applyImportLocked(token: string, options: ImportOptions): Promise
 			eventBus.emit({ type: "narrator:imported" });
 	} catch (error) {
 		const unknown = error instanceof DataImportError && error.outcomeUnknown;
-		keepSnapshot = unknown;
 		if (!unknown && savedRevision !== undefined && getSettingsRevision() === savedRevision)
 			saveSettings(beforeSettings);
 		if (error instanceof DataImportError)
-			throw new AppError(error.message, error.statusCode, error.code);
+			throw new AppError(
+				error.message,
+				error.statusCode,
+				unknown ? "IMPORT_OUTCOME_UNKNOWN" : error.code,
+			);
 		throw error;
-	} finally {
-		if (dispatched && !keepSnapshot)
-			await rm(preview.snapshotPath, { force: true }).catch(() => {});
 	}
 	if (options.include?.sessions ?? true) {
 		invalidateGitIdentityCache();
@@ -949,8 +961,6 @@ async function applyImportLocked(token: string, options: ImportOptions): Promise
 		}
 	}
 
-	previews.delete(token);
-	void rm(preview.snapshotPath, { force: true }).catch(() => {});
 	return result;
 }
 

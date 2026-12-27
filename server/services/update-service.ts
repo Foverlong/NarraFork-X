@@ -77,6 +77,7 @@ import {
 	failScheduledUpdate,
 	getScheduledRecoveryEpochs,
 	getUpdateCoordinationStatus,
+	isUpdateScheduled,
 	markUpdateRestarting,
 	type PlannedUpdateRecoverySnapshot,
 	releasePreparedUpdateRecoveryHandoff,
@@ -243,6 +244,8 @@ export interface UpdateProgress {
 }
 
 const UPDATE_DIR = getNarraforkPath("updates");
+// A concurrent download can be verifying an old cached binary for reuse before publishing it.
+let activeUpdateDownloads = 0;
 const PLACED_UPDATE_INFO_PATH = join(UPDATE_DIR, "placed-update.json");
 /** Recovery manifest name, owned by update-coordinator; cleanup must never delete it. */
 const RECOVERY_SNAPSHOT_FILE_NAME = "planned-update-recovery.json";
@@ -736,6 +739,7 @@ export async function downloadUpdate(
 		downloadFallback = progress.fallback ?? downloadFallback;
 		onProgress?.({ ...progress, strategy: downloadStrategy, fallback: downloadFallback });
 	};
+	activeUpdateDownloads++;
 	try {
 		signal?.throwIfAborted();
 		const transport = createUpdateFetchContext();
@@ -937,6 +941,7 @@ export async function downloadUpdate(
 
 		return { success: false, error };
 	} finally {
+		activeUpdateDownloads--;
 		updateDeadline?.dispose();
 	}
 }
@@ -1078,7 +1083,7 @@ function preparedUpdateIdentity(info: PlacedUpdateInfo): PreparedUpdateIdentity 
 	};
 }
 
-function readPlacedUpdateRecord(): PlacedUpdateInfo | null {
+function readPlacedUpdateRecord({ includePreviousVersions = false } = {}): PlacedUpdateInfo | null {
 	try {
 		const stat = lstatSync(PLACED_UPDATE_INFO_PATH);
 		if (!stat.isFile() || stat.size <= 0 || stat.size > 64 * 1024) return null;
@@ -1093,7 +1098,9 @@ function readPlacedUpdateRecord(): PlacedUpdateInfo | null {
 			typeof info.fileName !== "string" ||
 			typeof info.placed !== "boolean" ||
 			typeof info.placedAt !== "string" ||
-			info.fromVersion !== APP_VERSION ||
+			typeof info.fromVersion !== "string" ||
+			!info.fromVersion ||
+			(!includePreviousVersions && info.fromVersion !== APP_VERSION) ||
 			typeof info.sha512 !== "string" ||
 			!/^[A-Za-z0-9+/]{86}==$/.test(info.sha512) ||
 			!Number.isSafeInteger(info.sizeBytes) ||
@@ -1208,27 +1215,39 @@ export function getUpdateInstructions(
  * leave a perfectly good verified binary on disk while `ready` flips to false, forcing the
  * user to download it all over again.
  */
-const CLEANUP_PROTECTED_FILE_NAMES = new Set([
-	RECOVERY_SNAPSHOT_FILE_NAME,
-	PLACED_UPDATE_INFO_FILE_NAME,
-]);
+const CLEANUP_PROTECTED_FILE_NAMES = [RECOVERY_SNAPSHOT_FILE_NAME, PLACED_UPDATE_INFO_FILE_NAME];
 
 /**
  * Clean up old update artifacts (stale temp files and superseded binaries).
  */
 export function cleanupOldUpdates(): void {
-	if (!existsSync(UPDATE_DIR)) return;
+	// The pending handoff owns its target even if the record is removed or replaced.
+	if (activeUpdateDownloads || isUpdateScheduled() || !existsSync(UPDATE_DIR)) return;
 
 	const files = readdirSync(UPDATE_DIR);
+	const protectedPaths = new Set(
+		[process.execPath, ...CLEANUP_PROTECTED_FILE_NAMES.map((name) => join(UPDATE_DIR, name))].map(
+			normalizePathForCompare,
+		),
+	);
+	if (files.some((file) => isSamePath(join(UPDATE_DIR, file), PLACED_UPDATE_INFO_PATH))) {
+		// A failed read is not proof of an orphan. Don't hash binaries or use readiness as
+		// the cleanup criterion: even a previous runtime's record may point at a live file.
+		const record = readPlacedUpdateRecord({ includePreviousVersions: true });
+		if (!record || (!record.newBinaryPath && !record.updatePath)) return;
+		for (const path of [record.newBinaryPath, record.updatePath]) {
+			if (path) protectedPaths.add(normalizePathForCompare(path));
+		}
+	}
 	const now = Date.now();
 	const maxAge = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 	for (const file of files) {
-		if (CLEANUP_PROTECTED_FILE_NAMES.has(file)) continue;
 		const filePath = join(UPDATE_DIR, file);
+		if (protectedPaths.has(normalizePathForCompare(filePath))) continue;
 		try {
-			const stat = statSync(filePath);
-			if (now - stat.mtimeMs > maxAge) {
+			const stat = lstatSync(filePath);
+			if (stat.isFile() && now - stat.mtimeMs > maxAge) {
 				unlinkSync(filePath);
 				logger.debug("Cleaned up old update file", { file });
 			}

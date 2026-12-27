@@ -2,9 +2,9 @@ import { NarratorPanel } from "@frontend/components/narrator/NarratorPanel";
 import { ProjectSessionList } from "@frontend/components/project/ProjectSessionList";
 import { ProjectSummaryCard } from "@frontend/components/project/ProjectSummaryCard";
 import { useProject, useProjects } from "@frontend/hooks/useProjects";
+import { useRuntimeProjectionSync } from "@frontend/hooks/useRuntimeProjectionSync";
 import { clearToken, endSession, getToken, onTokenChange } from "@frontend/lib/api/client";
 import { narratorWSManager } from "@frontend/lib/narrator-ws-manager";
-import { queryClient } from "@frontend/lib/query-client";
 import {
 	Alert,
 	Box,
@@ -17,6 +17,7 @@ import {
 	TextInput,
 	Title,
 } from "@mantine/core";
+import { useQueryClient } from "@tanstack/react-query";
 import {
 	createRootRoute,
 	createRoute,
@@ -25,7 +26,7 @@ import {
 	Outlet,
 	useParams,
 } from "@tanstack/react-router";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import { RemoteLoginPage } from "./LoginPage";
 import { clearRemoteRuntime, isRemoteSessionAuthenticated, remoteIdentity } from "./runtime";
@@ -42,13 +43,20 @@ function Shell() {
 	const token = useSession();
 	const [closed, setClosed] = useState(false);
 	const [connectionState, setConnectionState] = useState("paired");
+	const queryClient = useQueryClient();
+	const authenticatedToken = !closed && isRemoteSessionAuthenticated() ? token : null;
+	useRuntimeProjectionSync(!!authenticatedToken);
+	const closing = useRef(false);
+	const closeSession = useCallback(() => {
+		if (closing.current) return;
+		closing.current = true;
+		setClosed(true);
+		narratorWSManager.disconnect();
+		clearToken();
+		queryClient.clear();
+		clearRemoteRuntime();
+	}, [queryClient]);
 	useEffect(() => {
-		const ended = () => {
-			clearToken();
-			narratorWSManager.disconnect();
-			queryClient.clear();
-			setClosed(true);
-		};
 		const changed = (event: Event) => {
 			const state = (event as CustomEvent<string>).detail;
 			if (
@@ -56,18 +64,20 @@ function Shell() {
 			)
 				setConnectionState(state);
 		};
-		window.addEventListener("narrafork:remote-session-ended", ended);
+		window.addEventListener("narrafork:remote-session-ended", closeSession);
 		window.addEventListener("narrafork:remote-state", changed);
 		return () => {
-			window.removeEventListener("narrafork:remote-session-ended", ended);
+			window.removeEventListener("narrafork:remote-session-ended", closeSession);
 			window.removeEventListener("narrafork:remote-state", changed);
 		};
-	}, []);
+	}, [closeSession]);
 	useEffect(() => {
-		if (!token || !isRemoteSessionAuthenticated()) return;
+		if (!authenticatedToken) return;
 		narratorWSManager.connect();
-		return () => narratorWSManager.disconnect();
-	}, [token]);
+		return () => {
+			if (!closing.current) narratorWSManager.disconnect();
+		};
+	}, [authenticatedToken]);
 	if (closed)
 		return (
 			<Alert color="yellow">
@@ -103,11 +113,7 @@ function Shell() {
 								try {
 									await endSession();
 								} finally {
-									clearToken();
-									narratorWSManager.disconnect();
-									queryClient.clear();
-									clearRemoteRuntime();
-									setClosed(true);
+									closeSession();
 								}
 							}}
 						>

@@ -1,9 +1,10 @@
-import type { RedactionSettings } from "@shared/redaction";
+import { REDACTION_LIMITS, type RedactionHit, type RedactionSettings } from "@shared/redaction";
 import { compiledWorkerSpecifiers, connectCompiledWorker } from "../compiled-worker";
 import { hotSafe } from "../hot-safe";
 import { type PoolWorker, WorkerPool, type WorkerTaskContext } from "../worker-runtime/pool";
-import type { RedactionEngine } from "./redact";
+import { type RedactionEngine, RedactionRestorer } from "./redact";
 import {
+	mappingBudgetExceeded,
 	REDACTION_WORKER_BUDGET,
 	type RedactionWork,
 	RedactionWorkerError,
@@ -20,7 +21,8 @@ function createPool() {
 		create: createRedactionWorker,
 	});
 }
-const owner = hotSafe("narrafork.redaction.workers.v1", () => ({
+// v2 exchanges source-aware snapshots and returns current-request mappings only.
+const owner = hotSafe("narrafork.redaction.workers.v2", () => ({
 	pool: createPool(),
 	closed: false,
 }));
@@ -116,6 +118,9 @@ async function createRedactionWorker(
 									typeof entry.value === "string" &&
 									"kind" in entry &&
 									typeof entry.kind === "string" &&
+									(!("source" in entry) ||
+										entry.source === undefined ||
+										typeof entry.source === "string") &&
 									"placeholder" in entry &&
 									typeof entry.placeholder === "string",
 							)
@@ -168,12 +173,40 @@ function submit(work: RedactionWork, options: RedactionWorkOptions): Promise<Red
 	return owner.pool.run(work, { signal: options.signal, bytes, deadlineAt: Date.now() + timeout });
 }
 
+/** Pin only this request's values, independent of the shared LRU and the worker payload. */
+class RequestRestorer extends RedactionRestorer {
+	readonly #originals = new Map<string, string>();
+
+	constructor({ hits, mappings }: RedactionWorkResult) {
+		super();
+		if (mappings.length > REDACTION_LIMITS.maxKnownValues) throw mappingBudgetExceeded();
+		const required = new Set(hits.map((hit) => hit.placeholder));
+		let chars = 0;
+		for (const mapping of mappings) {
+			chars += mapping.value.length;
+			if (chars > REDACTION_LIMITS.maxMappingChars) throw mappingBudgetExceeded();
+			if (!required.delete(mapping.placeholder))
+				throw new RedactionWorkerError(
+					"REDACTION_INVALID_RESPONSE",
+					"Unexpected redaction mapping",
+				);
+			this.#originals.set(mapping.placeholder, mapping.value);
+		}
+		if (required.size)
+			throw new RedactionWorkerError("REDACTION_INVALID_RESPONSE", "Missing redaction mapping");
+	}
+
+	lookupOriginal(placeholder: string): string | undefined {
+		return this.#originals.get(placeholder);
+	}
+}
+
 export async function maskValueWithWorker<T>(
 	engine: RedactionEngine,
 	value: T,
 	config: RedactionSettings,
 	options: RedactionWorkOptions = {},
-): Promise<{ value: T; hits: import("@shared/redaction").RedactionHit[] }> {
+): Promise<{ value: T; hits: RedactionHit[]; restorer: RedactionRestorer }> {
 	options.signal?.throwIfAborted();
 	// Check the caller payload before allocating a snapshot or cloning it for IPC.
 	redactionPayloadBytes(value, REDACTION_WORKER_BUDGET.inputBytes);
@@ -188,13 +221,9 @@ export async function maskValueWithWorker<T>(
 		options,
 	);
 	options.signal?.throwIfAborted();
+	const restorer = new RequestRestorer(result);
 	engine.importMappings(result.mappings);
-	if (result.hits.some((hit) => engine.lookupOriginal(hit.placeholder) === undefined))
-		throw new RedactionWorkerError(
-			"REDACTION_BUDGET_EXCEEDED",
-			"Redaction restoration map exceeds its budget",
-		);
-	return { value: result.value as T, hits: result.hits };
+	return { value: result.value as T, hits: result.hits, restorer };
 }
 
 export async function validateRedactionWithWorker(

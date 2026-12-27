@@ -19,7 +19,7 @@ import { eq, inArray } from "drizzle-orm";
 import { Hono } from "hono";
 import { narrators, projects, remoteDevices, userGitIdentities, users } from "../db/schema";
 import type { ExecutionBackend } from "../lib/agent/execution/backend";
-import { windowsPathSemantics } from "../lib/agent/execution/path-semantics";
+import { posixPathSemantics, windowsPathSemantics } from "../lib/agent/execution/path-semantics";
 import { localBackend, setRemoteBackendResolver } from "../lib/agent/execution/registry";
 import { AppError } from "../lib/errors";
 import { generateId } from "../lib/id";
@@ -55,6 +55,7 @@ const { db } = await import("../db");
 let root: string, repo: string, owner: string, narratorId: string;
 const scanProjectIds: string[] = [];
 const now = () => new Date().toISOString();
+const hostPathFlavor = process.platform === "win32" ? "windows" : "posix";
 async function git(cwd: string, ...args: string[]) {
 	const r = await safeSpawn({
 		cmd: ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", ...args],
@@ -70,6 +71,7 @@ async function newRepo(name: string, commit = true) {
 	await mkdir(path);
 	await git(path, "init", "-b", "main");
 	if (commit) {
+		await writeFile(join(path, ".git", "info", "attributes"), "seed.txt text eol=lf\n");
 		await writeFile(join(path, "seed.txt"), "seed\n");
 		await git(path, "add", "seed.txt");
 		await git(path, "commit", "-m", "baseline");
@@ -418,7 +420,7 @@ describe("worktree destination authorization", () => {
 												source: "narrator",
 												path: mode === "narrow" ? current : destination,
 												pathKey: mode === "narrow" ? current : destination,
-												pathFlavor: "posix",
+												pathFlavor: hostPathFlavor,
 												accessLevel: mode === "narrow" ? "readWrite" : "readOnly",
 											},
 										]
@@ -433,7 +435,7 @@ describe("worktree destination authorization", () => {
 												source: "narrator",
 												path: mode === "blacklist" ? destination : join(destination, "secret"),
 												pathKey: destination,
-												pathFlavor: "posix",
+												pathFlavor: hostPathFlavor,
 												denyLevel: "denyWrite",
 											},
 										]
@@ -519,7 +521,11 @@ describe("worktree destination authorization", () => {
 
 	test("rejects canonical aliases rather than granting their symlink target", async () => {
 		const { destination } = await linkedSource();
-		await symlink(join(repo, ".worktrees"), join(repo, "alias"));
+		await symlink(
+			join(repo, ".worktrees"),
+			join(repo, "alias"),
+			process.platform === "win32" ? "junction" : "dir",
+		);
 		await expect(
 			authorizeGitDestinationForPrincipal(
 				{ userId: owner, isAdmin: false },
@@ -716,7 +722,7 @@ describe("Git workspace project scan pagination", () => {
 	test("a private symlink alias after row 256 still denies access", async () => {
 		const lastId = await fixtures("unrelated", true);
 		const alias = join(root, "private-alias");
-		await symlink(repo, alias);
+		await symlink(repo, alias, process.platform === "win32" ? "junction" : "dir");
 		await db
 			.update(projects)
 			.set({ gitPath: alias, ownerUserId: null, visibility: "private" })
@@ -884,7 +890,7 @@ describe("authenticated Git management", () => {
 	});
 	test("traversal, drive paths, metadata and directory symlinks are rejected", async () => {
 		const ws = await workspace();
-		await symlink(root, join(repo, "outside"));
+		await symlink(root, join(repo, "outside"), process.platform === "win32" ? "junction" : "dir");
 		for (const file of [
 			"../outside",
 			...(process.platform === "win32" ? ["C:escape"] : []),
@@ -897,12 +903,14 @@ describe("authenticated Git management", () => {
 			expect(
 				(await request("stage", { files: [file], workspaceKey: ws.workspaceKey })).status,
 			).toBe(400);
-		await writeFile(join(repo, ":(glob)*"), "literal\n");
-		await writeFile(join(repo, "other.txt"), "other\n");
+		// Windows disallows ':' and '*'. A bracket expression is also a Git glob.
+		const literal = process.platform === "win32" ? "[ab].txt" : ":(glob)*";
+		await writeFile(join(repo, literal), "literal\n");
+		await writeFile(join(repo, "a.txt"), "other\n");
 		expect(
-			(await request("stage", { files: [":(glob)*"], workspaceKey: ws.workspaceKey })).status,
+			(await request("stage", { files: [literal], workspaceKey: ws.workspaceKey })).status,
 		).toBe(200);
-		expect(await git(repo, "diff", "--cached", "--name-only")).toBe(":(glob)*");
+		expect(await git(repo, "diff", "--cached", "--name-only")).toBe(literal);
 		if (process.platform !== "win32") {
 			for (const file of ["a:b.txt", "C:escape"]) {
 				await writeFile(join(repo, file), "colon filename\n");
@@ -941,8 +949,8 @@ describe("authenticated Git management", () => {
 			...localBackend,
 			deviceId,
 			kind: "remote",
-			paths: localBackend.paths,
-			pathFlavor: localBackend.pathFlavor,
+			paths: posixPathSemantics,
+			pathFlavor: "posix",
 			runtimeGeneration: 1,
 			defaultCwd: "/remote/work",
 			supportsGitWorkspace: true,
@@ -994,6 +1002,64 @@ describe("authenticated Git management", () => {
 		expect((await summary())?.workspace.state).toBe("access_denied");
 		expect((await summary())?.branch).toBeNull();
 		expect(probes).toBe(2);
+	});
+	test.each([
+		null,
+		"/remote/device-default",
+	])("a remote device with default cwd %s probes its recorded directory", async (defaultCwd) => {
+		const deviceId = generateId();
+		await db.insert(remoteDevices).values({
+			id: deviceId,
+			name: "Remote",
+			slug: deviceId,
+			tokenHash: deviceId,
+			tokenPrefix: "fixture",
+			createdBy: owner,
+			scope: "global",
+			ownerScope: "private",
+			createdAt: now(),
+			updatedAt: now(),
+		});
+		await db
+			.update(narrators)
+			.set({
+				defaultDeviceId: deviceId,
+				workspaceDirectories: {
+					[deviceId]: { cwd: "/remote/session", pathFlavor: "posix" },
+				},
+			})
+			.where(eq(narrators.id, narratorId));
+		const probed: string[] = [];
+		const backend = {
+			...localBackend,
+			deviceId,
+			kind: "remote",
+			paths: posixPathSemantics,
+			pathFlavor: "posix",
+			runtimeGeneration: 1,
+			defaultCwd,
+			supportsGitWorkspace: true,
+			async gitWorkspace(input: { cwd: string; operation: string }) {
+				probed.push(input.cwd);
+				return {
+					state: "ready",
+					rootPath: "/remote/session",
+					repositoryPath: "/remote/session/.git",
+					branch: "remote-main",
+				};
+			},
+			resolvePathIdentity: async (path: string) => ({
+				lexicalPath: path,
+				canonicalPath: path,
+				exists: true,
+				runtimeGeneration: 1,
+			}),
+		} as unknown as ExecutionBackend;
+		setRemoteBackendResolver(() => backend);
+		const ws = await workspace();
+		expect(ws.state).toBe("ready");
+		expect(ws.cwd).toBe("/remote/session");
+		expect(probed).toEqual(["/remote/session"]);
 	});
 });
 
@@ -1194,8 +1260,8 @@ test("execution path policy rejects a remote cwd before any Git probe", async ()
 		...localBackend,
 		deviceId,
 		kind: "remote",
-		paths: localBackend.paths,
-		pathFlavor: localBackend.pathFlavor,
+		paths: posixPathSemantics,
+		pathFlavor: "posix",
 		runtimeGeneration: 1,
 		defaultCwd: "/remote/forbidden",
 		supportsGitWorkspace: true,
@@ -1363,7 +1429,7 @@ test("target is re-authorized inside the local write lock", async () => {
 
 test("project symlink registration cannot be bypassed through the physical path", async () => {
 	const alias = join(root, "project-alias");
-	await symlink(repo, alias);
+	await symlink(repo, alias, process.platform === "win32" ? "junction" : "dir");
 	await project(alias);
 	const stranger = generateId();
 	await db
@@ -1566,7 +1632,7 @@ test("a narrower path grant never authorizes the containing worktree", () => {
 			deviceId: "local",
 			backendKind: "local",
 			cwd: repo,
-			pathFlavor: localBackend.pathFlavor,
+			pathFlavor: hostPathFlavor,
 			runtimeGeneration: 0,
 			selectionSource: "session_default",
 		},
@@ -1578,7 +1644,7 @@ test("a narrower path grant never authorizes the containing worktree", () => {
 					ruleType: "directoryWhitelist",
 					enabled: true,
 					path: join(repo, "sub"),
-					pathFlavor: "posix",
+					pathFlavor: hostPathFlavor,
 					pathKey: join(repo, "sub"),
 					accessLevel: "readWrite",
 					selector: { kind: "host" },
@@ -1606,7 +1672,7 @@ test("repository root above cwd: ancestor grants do not narrow it, a cwd grant s
 			deviceId: "local",
 			backendKind: "local",
 			cwd,
-			pathFlavor: localBackend.pathFlavor,
+			pathFlavor: hostPathFlavor,
 			runtimeGeneration: 0,
 			selectionSource: "session_default",
 		},
@@ -1619,7 +1685,7 @@ test("repository root above cwd: ancestor grants do not narrow it, a cwd grant s
 						ruleType: "directoryWhitelist",
 						enabled: true,
 						path,
-						pathFlavor: "posix",
+						pathFlavor: hostPathFlavor,
 						pathKey: path,
 						accessLevel,
 						selector: { kind: "host" },
@@ -1651,7 +1717,7 @@ test("a readOnly grant on an ancestor or the root itself never downgrades the wo
 			deviceId: "local",
 			backendKind: "local",
 			cwd: repo,
-			pathFlavor: localBackend.pathFlavor,
+			pathFlavor: hostPathFlavor,
 			runtimeGeneration: 0,
 			selectionSource: "session_default",
 		},
@@ -1665,7 +1731,7 @@ test("a readOnly grant on an ancestor or the root itself never downgrades the wo
 						ruleType: "directoryWhitelist",
 						enabled: true,
 						path: grantPath,
-						pathFlavor: "posix",
+						pathFlavor: hostPathFlavor,
 						pathKey: grantPath,
 						accessLevel: "readOnly",
 						selector: { kind: "host" },

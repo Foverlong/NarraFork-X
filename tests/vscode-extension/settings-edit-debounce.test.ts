@@ -22,7 +22,8 @@
  * `panel-reload-policy.test.ts`).
  */
 
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, mock } from "bun:test";
+import type { BackendEndpoint, DiscoveryResult } from "../../vscode-extension/src/discovery";
 
 const EXTENSION_SOURCE = await Bun.file("vscode-extension/src/extension.ts").text();
 
@@ -82,6 +83,100 @@ describe("reacting to a settings edit", () => {
 });
 
 describe("out-of-order discovery results", () => {
+	it("a settings edit immediately invalidates activation and only the latest reconnect opens", async () => {
+		const commands = new Map<string, () => Promise<void>>();
+		const requests: Array<{ origin: string; succeed(): void }> = [];
+		const opened: string[] = [];
+		const connected: string[] = [];
+		let configured = "https://old.test";
+		let change!: (event: { affectsConfiguration(): boolean }) => void;
+		const subscriptions: { dispose(): void }[] = [];
+		const disposable = { dispose() {} };
+		mock.module("vscode", () => ({
+			workspace: {
+				getConfiguration: () => ({
+					get: (name: string, fallback: unknown) => (name === "serverUrl" ? configured : fallback),
+				}),
+				onDidChangeConfiguration(callback: typeof change) {
+					change = callback;
+					return disposable;
+				},
+			},
+			window: { createOutputChannel: () => ({ ...disposable, appendLine() {} }) },
+			commands: {
+				registerCommand(name: string, callback: () => Promise<void>) {
+					commands.set(name, callback);
+					return disposable;
+				},
+			},
+			Disposable: class {
+				constructor(readonly dispose: () => void) {}
+			},
+		}));
+		mock.module("../../vscode-extension/src/status-bar", () => ({
+			StatusBar: class {
+				render(state: { endpoint?: BackendEndpoint }) {
+					if (state.endpoint) connected.push(state.endpoint.origin);
+				}
+				dispose() {}
+			},
+		}));
+		mock.module("../../vscode-extension/src/discovery", () => ({
+			discoverBackend: ({ configuredUrl: origin }: { configuredUrl: string }) =>
+				new Promise<DiscoveryResult>((resolve) => {
+					requests.push({
+						origin,
+						succeed: () => resolve({ ok: true, endpoint: { origin, source: "configured" } }),
+					});
+				}),
+		}));
+		mock.module("../../vscode-extension/src/external-uri", () => ({
+			describeHostEnvironment: () => ({ isWeb: false }),
+			UnreachableWebviewUrlError: class extends Error {},
+		}));
+		mock.module("../../vscode-extension/src/panel", () => ({
+			NarraForkPanel: {
+				async createOrShow(endpoint: BackendEndpoint) {
+					opened.push(endpoint.origin);
+				},
+			},
+		}));
+		const command = (name: string) => {
+			const run = commands.get(`narrafork.${name}`);
+			if (!run) throw new Error("command not registered");
+			return run();
+		};
+		try {
+			const { activate } = await import("../../vscode-extension/src/extension");
+			const activation = activate({ subscriptions, secrets: {} } as never);
+			configured = "https://new.test";
+			change({ affectsConfiguration: () => true });
+			requests[0].succeed();
+			await activation;
+			expect(connected).toEqual([]);
+			const fresh = command("openPanel");
+			expect(requests[1].origin).toBe(configured);
+			requests[1].succeed();
+			await fresh;
+			expect(opened).toEqual([configured]);
+			const slow = command("reconnect");
+			configured = "https://latest.test";
+			change({ affectsConfiguration: () => true });
+			const latest = command("reconnect");
+			requests[3].succeed();
+			await latest;
+			requests[2].succeed();
+			await slow;
+			await command("openPanel");
+			expect(connected).toEqual(["https://new.test", configured]);
+			expect(opened).toEqual(["https://new.test", configured, configured]);
+			expect(requests).toHaveLength(4);
+		} finally {
+			for (const subscription of subscriptions) subscription.dispose();
+			mock.restore();
+		}
+	});
+
 	it("drops a superseded result rather than repainting with it", () => {
 		// Even debounced, two discoveries can overlap (a command while a settings probe is
 		// in flight). Without a generation check the slower one wins the status bar, which

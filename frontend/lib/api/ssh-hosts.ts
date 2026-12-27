@@ -108,6 +108,8 @@ export const sshHostsApi = {
 		request<SshTunnelSummary>(`/ssh-hosts/tunnels/${tunnelId}`, { method: "DELETE" }),
 
 	/** Remote directory listing for the path picker (throws on a non-directory path). */
-	listSshRemoteDirectory: (id: string, path: string) =>
-		request<SshRemoteListing>(`/ssh-hosts/${id}/remote-fs?${new URLSearchParams({ path })}`),
+	listSshRemoteDirectory: (id: string, path: string, signal?: AbortSignal) =>
+		request<SshRemoteListing>(`/ssh-hosts/${id}/remote-fs?${new URLSearchParams({ path })}`, {
+			signal,
+		}),
 };

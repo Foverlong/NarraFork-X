@@ -9,8 +9,15 @@ export const DEFAULT_REMOTE_ACCESS: RemoteAccessSettings = {
 	iceInterfaceAllowlist: [],
 	iceNetworkTypes: ["udp4", "udp6"],
 	allowLocalhost: false,
-	leaseSeconds: 300,
+	leaseSeconds: 75,
 };
+
+// Existing peers take the IPC lease / 3 as their ping interval. The old 300s default
+// would send the first ping 25s *after* the stock coordinator's 75s lease expires.
+// Translate that legacy value at runtime only; keep explicit custom deployments intact.
+export function peerLeaseSeconds(configured: number): number {
+	return configured === 300 ? DEFAULT_REMOTE_ACCESS.leaseSeconds : configured;
+}
 export const remoteAccessSettingsSchema = z
 	.object({
 		enabled: z.boolean(),

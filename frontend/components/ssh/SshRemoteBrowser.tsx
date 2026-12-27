@@ -29,13 +29,14 @@ import { api } from "../../lib/api";
 export function SshRemoteBrowser({ hostId }: { hostId: string }) {
 	const { t } = useTranslation("settings");
 	const [open, setOpen] = useState(false);
-	// Empty means "the login directory"; the backend resolves it and reports the absolute path.
+	// Empty means the login directory ("."); its children use relative paths.
 	const [path, setPath] = useState("");
 	const [draft, setDraft] = useState("");
 
 	const listing = useQuery({
-		queryKey: ["sshRemote", hostId, path],
-		queryFn: () => api.listSshRemoteDirectory(hostId, path),
+		// Detach from the live query when closed, cancelling only if no other picker uses it.
+		queryKey: ["sshRemote", hostId, open ? path : null],
+		queryFn: ({ signal }) => api.listSshRemoteDirectory(hostId, path, signal),
 		enabled: open,
 		retry: false,
 		// A directory that disappears mid-session should not be re-fetched in a loop.
@@ -43,7 +44,8 @@ export function SshRemoteBrowser({ hostId }: { hostId: string }) {
 	});
 
 	const data = listing.data;
-	const join = (name: string) => (data?.path && data.path !== "." ? `${data.path}/${name}` : name);
+	const join = (name: string) =>
+		data?.path && data.path !== "." ? `${data.path.replace(/\/+$/, "")}/${name}` : name;
 	const go = (next: string) => {
 		setPath(next);
 		setDraft(next);

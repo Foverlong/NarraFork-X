@@ -6,6 +6,7 @@ import { DEVICE_PROTOCOL_VERSION, type RpcMethod } from "../../lib/agent/executi
 import { generateId } from "../../lib/id";
 import { settings } from "../../lib/settings";
 import {
+	DeviceRpcTimeoutError,
 	getDeviceConnectionDiagnostics,
 	getDeviceConnectionGeneration,
 	handleDeviceWS,
@@ -206,6 +207,17 @@ describe("device RPC lifecycle", () => {
 			}
 		});
 	}
+
+	test("only a deadline after dispatch reports an unknown RPC outcome", async () => {
+		const unsent = rpc("session.open", { timeoutMs: 0 });
+		await expect(unsent).rejects.not.toBeInstanceOf(DeviceRpcTimeoutError);
+		expect(lastId()).toBeUndefined();
+		const pending = rpc("session.open", { timeoutMs: 10 });
+		const id = lastId();
+		expect(id).toBeDefined();
+		await expect(pending).rejects.toBeInstanceOf(DeviceRpcTimeoutError);
+		expect(sent.at(-1)).toEqual({ type: "rpc_cancel", id });
+	});
 
 	for (const mode of ["abort", "timeout"] as const) {
 		test(`ordinary remote writes propagate ${mode} into an RPC cancel frame`, async () => {

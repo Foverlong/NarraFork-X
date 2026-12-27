@@ -32,6 +32,9 @@ parentPort?.on("message", (message: DataImportCommand) => {
 			if (request.deadlineAt <= Date.now()) throw new Error("Import deadline exceeded");
 			connection = openDatabase(request.databasePath);
 			connection.run("PRAGMA busy_timeout = 50");
+			// Large archives may plan millions of history keys and sort windows. Let SQLite
+			// spill those temporary tables instead of pinning them all in worker memory.
+			connection.run("PRAGMA temp_store = FILE");
 			connection.run("PRAGMA foreign_keys = ON");
 			connection.run("BEGIN IMMEDIATE");
 			if (request.options.requireAdministrator) {

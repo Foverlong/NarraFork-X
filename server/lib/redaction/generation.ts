@@ -17,13 +17,14 @@ export async function runRedactedGeneration<T extends GenerateMetaResult>(
 ): Promise<T> {
 	if (!config?.enabled) return run(input, options);
 	const { maskValueWithWorker } = await import("./worker-client");
-	const engine = getSharedRedactionEngine();
-	const masked = await maskValueWithWorker(engine, input, config, { signal: options?.signal });
+	const { value, restorer } = await maskValueWithWorker(getSharedRedactionEngine(), input, config, {
+		signal: options?.signal,
+	});
 	options?.signal?.throwIfAborted();
 	const textRestorer = options?.responseFormat
-		? new StreamingJsonRestorer(engine)
-		: new StreamingTextRestorer(engine);
-	const reasoningRestorer = new StreamingTextRestorer(engine);
+		? new StreamingJsonRestorer(restorer)
+		: new StreamingTextRestorer(restorer);
+	const reasoningRestorer = new StreamingTextRestorer(restorer);
 	const wrapped: GenerateOptions = {
 		...options,
 		...(options?.onTextDelta
@@ -43,7 +44,7 @@ export async function runRedactedGeneration<T extends GenerateMetaResult>(
 				}
 			: {}),
 	};
-	const result = await run(masked.value, wrapped);
+	const result = await run(value, wrapped);
 	options?.signal?.throwIfAborted();
 	const trailingText = textRestorer.flush();
 	const trailingReasoning = reasoningRestorer.flush();
@@ -51,17 +52,17 @@ export async function runRedactedGeneration<T extends GenerateMetaResult>(
 	if (trailingReasoning) await options?.onReasoningDelta?.(trailingReasoning);
 	let text: string;
 	if (options?.responseFormat && !result.responseFormatDegraded) {
-		const json = new StreamingJsonRestorer(engine);
+		const json = new StreamingJsonRestorer(restorer);
 		text = json.push(result.text) + json.flush();
-	} else text = engine.restoreText(result.text).text;
+	} else text = restorer.restoreText(result.text).text;
 	return {
 		...result,
 		text,
 		...(result.structured === undefined
 			? {}
-			: { structured: engine.restoreValue(result.structured) }),
+			: { structured: restorer.restoreValue(result.structured) }),
 		...(result.reasoningSummary === undefined
 			? {}
-			: { reasoningSummary: engine.restoreText(result.reasoningSummary).text }),
+			: { reasoningSummary: restorer.restoreText(result.reasoningSummary).text }),
 	};
 }

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
@@ -32,6 +32,7 @@ import {
 } from "../update-mirror-client";
 import {
 	checkForUpdate,
+	cleanupOldUpdates,
 	downloadUpdate,
 	getCurrentUpdateSourceIdentity,
 	getUpdateDirectory,
@@ -350,6 +351,51 @@ describe("real mirror routes and ingest", () => {
 			]),
 		};
 	}
+	test.each([
+		"full-only",
+		"obsolete",
+		"oversized",
+		"unreachable",
+		"full-target",
+	])("skips stalled availability when the index cannot plan a patch: %s", async (reason) => {
+		const fixtures = Array.from({ length: 13 }, (_, n) => {
+			const fromVersion =
+				reason === "obsolete" ? "0.9.9" : reason === "unreachable" ? "1.0.1-alpha" : currentVersion;
+			const fixture = releaseFixture(`1.0.${n + 1}`, fromVersion, baseBinary, binary);
+			const file = fixture.release.files[0];
+			if (reason === "full-only" || (reason === "full-target" && n === 12)) file.patches = [];
+			if (reason === "oversized") file.patches[0].size = binary.length;
+			return fixture;
+		});
+		const target = fixtures[12];
+		const file = target.release.files[0];
+		const catalog: UpdateIndexV1 = {
+			...index(),
+			channels: { stable: target.release.version, beta: target.release.version },
+			releases: fixtures.map((fixture) => fixture.release),
+		};
+		const metadataUrl = `${baseUrl}/assets/${file.metadata.sha256}`;
+		transport.fetch = async (url) => {
+			calls.push(url);
+			if (url.endsWith("/index")) return Response.json(catalog);
+			if (url === metadataUrl) {
+				const metadata = target.bytes.get(file.metadata.name);
+				if (!metadata) throw new Error("Missing fixture metadata");
+				return new Response(new Uint8Array(metadata));
+			}
+			return new Promise(() => {});
+		};
+		const checked = await checkMirrorUpdate(
+			identity,
+			currentVersion,
+			transport,
+			AbortSignal.timeout(1000),
+		);
+		expect(checked.strategy).toBe("full");
+		expect(checked.releaseInfo?._mirror?.full.version).toBe(target.release.version);
+		expect(calls).toEqual([`${baseUrl}/index`, metadataUrl]);
+	});
+
 	test.each([
 		"count",
 		"bytes",
@@ -707,6 +753,48 @@ describe("canonical mirror actual file pipeline", () => {
 		).rejects.toThrow("size");
 		expect(calls).toEqual([`${baseUrl}/index`]);
 	});
+	test.each([
+		"availability",
+		"metadata",
+	])("optional %s deadline retains verified full", async (stage) => {
+		const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
+		const timeout = spyOn(AbortSignal, "timeout").mockImplementation((ms) =>
+			originalTimeout(ms === 8_000 ? 50 : ms),
+		);
+		const original = transport.fetch;
+		const stalled =
+			stage === "availability"
+				? `${baseUrl}/availability/${version}/${platform}`
+				: `${baseUrl}/assets/${hash(fixtureMetadata())}`;
+		let stalledSignal: AbortSignal | undefined;
+		transport.fetch = async (url, init) => {
+			if (url !== stalled) return original(url, init);
+			stalledSignal = init?.signal ?? undefined;
+			return new Promise(() => {});
+		};
+		try {
+			const result = await checkMirrorUpdate(identity, currentVersion, transport);
+			expect(stalledSignal?.aborted).toBe(true);
+			expect(result.strategy).toBe("full");
+			expect(result.releaseInfo?._mirror?.full.url).toBe(fullUrl);
+			expect(calls).not.toContain(fullUrl);
+		} finally {
+			timeout.mockRestore();
+		}
+	});
+	test("parent cancellation during optional discovery cannot become a full selection", async () => {
+		const controller = new AbortController();
+		const original = transport.fetch;
+		transport.fetch = async (url, init) => {
+			if (!url.includes("/availability/")) return original(url, init);
+			controller.abort(new Error("cancel discovery"));
+			return new Promise(() => {});
+		};
+		await expect(
+			checkMirrorUpdate(identity, currentVersion, transport, controller.signal),
+		).rejects.toThrow("cancel discovery");
+		expect(calls).not.toContain(fullUrl);
+	});
 	test("the check's actual overall deadline stops optional probes instead of returning full", async () => {
 		const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
 		const timeout = spyOn(AbortSignal, "timeout").mockImplementation((ms) =>
@@ -942,15 +1030,24 @@ describe("canonical mirror actual file pipeline", () => {
 		expect(downloaded.preparedIdentity?.recoveryManifestVersions).toEqual([1, 2, 3]);
 		if (!downloaded.updatePath) throw new Error("Missing verified output");
 		expect(await readFile(downloaded.updatePath)).toEqual(binary);
+		const staleName = "narrafork-stale";
+		const stalePath = join(getUpdateDirectory(), staleName);
+		await writeFile(stalePath, "fixture");
+		await utimes(stalePath, 1, 1);
 		const controller = new AbortController();
 		const cancelled = await downloadUpdate(
 			checked.releaseInfo,
 			(progress) => {
-				if (progress.phase === "downloading" && progress.bytesDownloaded > 0)
+				if (progress.phase === "downloading" && progress.bytesDownloaded > 0) {
+					cleanupOldUpdates();
 					controller.abort(new Error("cancel full fixture"));
+				}
 			},
 			{ signal: controller.signal },
 		);
+		expect(await readdir(getUpdateDirectory())).toContain(staleName);
+		cleanupOldUpdates();
+		expect(await readdir(getUpdateDirectory())).not.toContain(staleName);
 		expect(cancelled.success).toBe(false);
 		expect(cancelled.error).toContain("cancel full fixture");
 		expect((await getUpdateStatus()).preparedIdentity).toEqual(downloaded.preparedIdentity);

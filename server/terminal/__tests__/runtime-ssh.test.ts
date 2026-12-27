@@ -205,6 +205,7 @@ function sessionStub() {
 	};
 	const session = {
 		hostKeyFingerprint: "SHA256:test",
+		closed: new Promise<never>(() => {}),
 		exec: async () => ({ code: 0, stdout: "", stderr: "" }),
 		readdir: async () => [],
 		openShell: mock(async (nextHandlers: SshShellHandlers): Promise<SshShellStream> => {

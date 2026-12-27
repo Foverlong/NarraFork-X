@@ -1,5 +1,5 @@
 import type { ParsedStreamEvent, ProviderTextCitation } from "@shared/agent-protocol/types";
-import type { RedactionEngine } from "./redact";
+import type { RedactionRestorer } from "./redact";
 
 const PLACEHOLDER = /\{\{[A-Z][A-Z0-9_]{0,23}_[a-z0-9]{8,12}\}\}/g;
 const MAX_PLACEHOLDER_HOLD = 48;
@@ -28,7 +28,7 @@ export class StreamingTextRestorer {
 		endOut: number;
 	}> = [];
 
-	constructor(private readonly engine: RedactionEngine) {}
+	constructor(private readonly engine: RedactionRestorer) {}
 
 	push(chunk: string): string {
 		const { emit, held } = splitTrailingPlaceholderPrefix(this.held + chunk);
@@ -83,7 +83,7 @@ export class StreamingJsonRestorer {
 	private escape = "";
 	private readonly text: StreamingTextRestorer;
 
-	constructor(engine: RedactionEngine) {
+	constructor(engine: RedactionRestorer) {
 		this.text = new StreamingTextRestorer(engine);
 	}
 
@@ -136,7 +136,7 @@ type Lane = LaneHint & { kind: ContentKind; restorer: StreamingTextRestorer };
 
 export async function* wrapRedactedStream(
 	stream: AsyncGenerator<ParsedStreamEvent>,
-	engine: RedactionEngine,
+	engine: RedactionRestorer,
 ): AsyncGenerator<ParsedStreamEvent> {
 	const lanes = new Set<Lane>();
 	const byId = new Map<string, Lane>();

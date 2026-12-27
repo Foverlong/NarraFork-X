@@ -1,5 +1,6 @@
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
@@ -7,7 +8,7 @@ import { eq } from "drizzle-orm";
 const previousHome = process.env.NARRAFORK_HOME;
 const home = mkdtempSync(join(tmpdir(), "narrafork-communication-"));
 process.env.NARRAFORK_HOME = home;
-const { db, sqlite } = await import("../../db");
+const { db, sqlite, releaseDatabaseInstanceLockOnly } = await import("../../db");
 const { narrators, narratorCommunicationNodes: nodes } = await import("../../db/schema");
 const core = await import("../narrator-communication/index");
 const { initializeCommunicationNodes } = await import("../narrator-communication/initialize");
@@ -74,12 +75,17 @@ beforeEach(() => {
 			[id, id, "unused", role, now],
 		);
 });
-afterAll(() => {
-	shutdownDbWorkerPool();
-	sqlite.close();
-	if (previousHome === undefined) delete process.env.NARRAFORK_HOME;
-	else process.env.NARRAFORK_HOME = previousHome;
-	rmSync(home, { recursive: true, force: true });
+afterAll(async () => {
+	try {
+		await shutdownDbWorkerPool();
+		releaseDatabaseInstanceLockOnly();
+		// Finalize retained Drizzle statements before Windows removes the database.
+		sqlite.close(true);
+	} finally {
+		if (previousHome === undefined) delete process.env.NARRAFORK_HOME;
+		else process.env.NARRAFORK_HOME = previousHome;
+	}
+	await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 describe("communication forest and admission", () => {
@@ -437,5 +443,26 @@ describe("authorized real-schema topology projection", () => {
 		const targets = await core.listCommunicationTargets("root");
 		expect(targets.find((n) => n.id === "grand")?.aliases).toEqual(["grand-helper"]);
 		expect(JSON.stringify(targets)).not.toContain("private-extra");
+	});
+	test("target reads look narrators up by id instead of scanning them", async () => {
+		tree();
+		for (let i = 0; i < 40; i++) seed(`unrelated-${i}`);
+		const plans: string[] = [];
+		const { createCommunicationTargetReader } = await import("../narrator-communication/reader");
+		const read = createCommunicationTargetReader(async (text, params) => {
+			const bound = params as never[];
+			if (text.includes("targets(id)"))
+				for (const row of sqlite.query(`EXPLAIN QUERY PLAN ${text}`).all(...bound) as {
+					detail: string;
+				}[])
+					plans.push(row.detail);
+			return sqlite.query(text).all(...bound) as Record<string, unknown>[];
+		});
+		const targets = await read("grand", { selector: { name: "sibling", activeAliasIds: [] } });
+		expect(targets.map((target) => target.id)).toEqual(["sibling"]);
+		expect(plans.length).toBeGreaterThan(0);
+		// A join against the targets CTE made SQLite scan every narrator and build an
+		// automatic index on the CTE for each prompt build.
+		expect(plans.filter((detail) => /AUTOMATIC|^SCAN n\b/.test(detail))).toEqual([]);
 	});
 });

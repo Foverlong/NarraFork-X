@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { registerOperatorShutdownHandler } from "../../lib/server-restart";
 import { registerRecoverySource, withRecoveryAdvance } from "../recovery-handoff";
@@ -661,6 +661,29 @@ describe("update payload URL trust", () => {
 	});
 });
 
+function writePlacedUpdate(version: string, bytes: Buffer): void {
+	const updateDir = getUpdateDirectory();
+	const fileName = `narrafork-${version}`;
+	const filePath = join(updateDir, fileName);
+	writeFileSync(filePath, bytes);
+	const sha512 = new Bun.CryptoHasher("sha512").update(bytes).digest("base64");
+	writeFileSync(
+		join(updateDir, "placed-update.json"),
+		JSON.stringify({
+			version,
+			// The running process is not a compiled binary under test, so APP_VERSION is the
+			// fromVersion that readPlacedUpdateInfo accepts.
+			fromVersion: require("../../lib/version").APP_VERSION,
+			fileName,
+			updatePath: filePath,
+			placed: false,
+			placedAt: new Date().toISOString(),
+			sha512,
+			sizeBytes: bytes.length,
+		}),
+	);
+}
+
 describe("prepared update status hashing", () => {
 	const updateDir = getUpdateDirectory();
 
@@ -676,28 +699,6 @@ describe("prepared update status hashing", () => {
 		__resetVerifiedDigestCacheForTests();
 		rmSync(updateDir, { recursive: true, force: true });
 	});
-
-	function writePlacedUpdate(version: string, bytes: Buffer): void {
-		const fileName = `narrafork-${version}`;
-		const filePath = join(updateDir, fileName);
-		writeFileSync(filePath, bytes);
-		const sha512 = new Bun.CryptoHasher("sha512").update(bytes).digest("base64");
-		writeFileSync(
-			join(updateDir, "placed-update.json"),
-			JSON.stringify({
-				version,
-				// The running process is not a compiled binary under test, so APP_VERSION is the
-				// fromVersion that readPlacedUpdateInfo accepts.
-				fromVersion: require("../../lib/version").APP_VERSION,
-				fileName,
-				updatePath: filePath,
-				placed: false,
-				placedAt: new Date().toISOString(),
-				sha512,
-				sizeBytes: bytes.length,
-			}),
-		);
-	}
 
 	test("repeated status polls hash the prepared binary only once", async () => {
 		writePlacedUpdate("7.0.0", Buffer.alloc(64 * 1024, 7));
@@ -780,34 +781,91 @@ describe("update directory cleanup", () => {
 	const updateDir = getUpdateDirectory();
 
 	beforeEach(() => {
+		resetUpdateCoordinationForTests();
 		rmSync(updateDir, { recursive: true, force: true });
 		mkdirSync(updateDir, { recursive: true });
 	});
 
 	afterEach(() => {
+		resetUpdateCoordinationForTests();
 		rmSync(updateDir, { recursive: true, force: true });
 	});
 
-	test("keeps live metadata while removing stale artifacts", () => {
+	function ageFiles() {
 		const stale = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+		for (const name of readdirSync(updateDir)) utimesSync(join(updateDir, name), stale, stale);
+	}
+
+	test("keeps live metadata and the verified cache artifact while removing stale files", async () => {
+		writePlacedUpdate("7.6.0", Buffer.from("prepared update"));
 		for (const name of [
 			"planned-update-recovery.json",
-			"placed-update.json",
 			"narrafork-old-binary",
 			"narrafork.1234.tmp",
 		]) {
-			const filePath = join(updateDir, name);
-			writeFileSync(filePath, "x");
-			utimesSync(filePath, stale, stale);
+			writeFileSync(join(updateDir, name), "x");
 		}
-
+		ageFiles();
+		const before = await getUpdateStatus("7.6.0");
+		expect(before.ready).toBe(true);
 		cleanupOldUpdates();
-
-		// Deleting the recovery manifest would lose the only record of which narrators to resume;
-		// deleting placed-update.json would hide a perfectly good verified binary.
 		expect(readdirSync(updateDir).sort()).toEqual([
+			"narrafork-7.6.0",
 			"placed-update.json",
 			"planned-update-recovery.json",
 		]);
+		expect((await getUpdateStatus("7.6.0")).preparedIdentity).toEqual(before.preparedIdentity);
+	});
+
+	test("both update paths survive cleanup even across application versions", async () => {
+		writePlacedUpdate("7.6.1", Buffer.from("prepared update"));
+		const record = join(updateDir, "placed-update.json");
+		const newBinaryPath = join(updateDir, "another-path");
+		writeFileSync(newBinaryPath, "prepared update");
+		writeFileSync(
+			record,
+			JSON.stringify({
+				...JSON.parse(readFileSync(record, "utf8")),
+				fromVersion: "0.0.0-old",
+				newBinaryPath,
+			}),
+		);
+		writeFileSync(join(updateDir, "stale"), "fixture");
+		ageFiles();
+		cleanupOldUpdates();
+		expect(readdirSync(updateDir).sort()).toEqual([
+			"another-path",
+			"narrafork-7.6.1",
+			"placed-update.json",
+		]);
+		expect((await getUpdateStatus("7.6.1")).ready).toBe(false);
+	});
+
+	test("protects the process executable even without a prepared record", () => {
+		const original = process.execPath;
+		const executable = join(updateDir, "narrafork-running");
+		writeFileSync(executable, "fixture");
+		writeFileSync(join(updateDir, "stale"), "fixture");
+		ageFiles();
+		try {
+			process.execPath = executable;
+			cleanupOldUpdates();
+		} finally {
+			process.execPath = original;
+		}
+		expect(readdirSync(updateDir)).toEqual(["narrafork-running"]);
+	});
+
+	test("does not infer an orphan when the record is damaged or an update is scheduled", () => {
+		writeFileSync(join(updateDir, "narrafork-pending"), "fixture");
+		const record = join(updateDir, "placed-update.json");
+		writeFileSync(record, "{broken");
+		ageFiles();
+		cleanupOldUpdates();
+		expect(readdirSync(updateDir).sort()).toEqual(["narrafork-pending", "placed-update.json"]);
+		rmSync(record);
+		scheduleUpdate("7.6.1");
+		cleanupOldUpdates();
+		expect(readdirSync(updateDir)).toEqual(["narrafork-pending"]);
 	});
 });

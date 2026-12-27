@@ -114,6 +114,7 @@ beforeEach(async () => {
 	source = join(temporary, "repo");
 	await mkdir(source);
 	await git(["init", "-b", "main"]);
+	await writeFile(join(source, ".git", "info", "attributes"), "tracked.txt text eol=lf\n");
 	await writeFile(join(source, "tracked.txt"), "initial\n");
 	await git(["add", "tracked.txt"]);
 	await git([
@@ -220,6 +221,8 @@ describe("narrator worktree protection and storage cleanup", () => {
 			signal(),
 		);
 		expect(created.outcome).toBe("created");
+		// The receipt must report the registered spelling, never Git's path alias.
+		expect(created.worktree?.path).toBe(prepared.destinationPath);
 		await dirty(prepared.destinationPath);
 		expect(
 			db.select({ cwd: narrators.cwd }).from(narrators).where(eq(narrators.id, narratorId)).get()
@@ -452,7 +455,8 @@ describe("narrator worktree protection and storage cleanup", () => {
 		expect(await Bun.file(join(unknown, "tracked.txt")).exists()).toBe(true);
 		expect(await readFile(join(random, "marker.bin"))).toEqual(binary);
 		const worktrees = await git(["worktree", "list", "--porcelain"]);
-		for (const path of [clean, dirtyPath, unknown]) expect(worktrees).toContain(path);
+		for (const path of [clean, dirtyPath, unknown])
+			expect(worktrees.split("\n")).toContain(`worktree ${path.replaceAll("\\", "/")}`);
 		for (const branch of ["chapter/clean-Ab1234", "chapter/dirty-Cd1234", "ordinary-user-branch"])
 			expect(await git(["rev-parse", "--verify", `refs/heads/${branch}`])).toMatch(
 				/^[0-9a-f]{40}$/,

@@ -154,7 +154,8 @@ export function useCurrentUser() {
 	const qc = reactQuery.useQueryClient();
 	prepareSessionCache(qc);
 	const auth = useSyncExternalStore(subscribeAuth, getAuthSnapshot, getAuthSnapshot);
-	const query = reactQuery.useQuery({
+	// Infer the profile from the endpoint, not the lazy placeholder function.
+	const query = reactQuery.useQuery<Awaited<ReturnType<typeof api.me>>>({
 		queryKey: meFilter.queryKey,
 		queryFn: async ({ signal }) => {
 			const { generation } = getAuthSnapshot();

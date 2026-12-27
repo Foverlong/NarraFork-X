@@ -2,7 +2,12 @@ import { afterAll, beforeEach, expect, mock, test } from "bun:test";
 import type { BackendEndpoint } from "../../vscode-extension/src/discovery";
 import { TokenStore } from "../../vscode-extension/src/token-store";
 
-let receive: (message: { type: string; token?: string; shellNonce?: string }) => void;
+let receive: (message: {
+	type: string;
+	token?: string;
+	shellNonce?: string;
+	frameId?: string;
+}) => void;
 let disposePanel: () => void;
 const posted: Array<Record<string, unknown>> = [];
 const writes: string[] = [];
@@ -86,6 +91,52 @@ test("a token lookup started for A cannot bootstrap the later B shell", async ()
 	receive({ type: "narrafork.shell-ready", shellNonce: secondNonce });
 	await tick();
 	expect(posted).toEqual([{ type: "narrafork.bootstrap", token: tokenB, shellNonce: secondNonce }]);
+});
+
+test("iframe reloads request a fresh bootstrap and ignore a previous document's slow token read", async () => {
+	const first = Promise.withResolvers<string>();
+	let reads = 0;
+	const token = `nfs_${"b".repeat(43)}`;
+	const tokens = store(() => (++reads === 1 ? first.promise : Promise.resolve(token)));
+	await NarraForkPanel.createOrShow(endpoint("https://a.test"), tokens, output);
+	const shellNonce = nonce();
+	const ready = (frameId: string) =>
+		receive({ type: "narrafork.shell-ready", shellNonce, frameId });
+	ready("first");
+	ready("first");
+	expect(reads).toBe(1);
+	ready("second");
+	await tick();
+	first.resolve(`nfs_${"a".repeat(43)}`);
+	await tick();
+	expect(posted).toEqual([{ type: "narrafork.bootstrap", token, shellNonce, frameId: "second" }]);
+	ready("third");
+	await tick();
+	expect(posted.at(-1)).toMatchObject({
+		type: "narrafork.bootstrap",
+		token,
+		shellNonce,
+		frameId: "third",
+	});
+});
+
+test("a superseded webview URL lookup cannot commit an obsolete shell or change the current origin", async () => {
+	const tokens = store(async () => undefined);
+	await NarraForkPanel.createOrShow(endpoint("https://a.test"), tokens, output);
+	const firstHtml = webview.html;
+	const pending = Promise.withResolvers<string>();
+	resolveUri = () => pending.promise;
+	let current = true;
+	const opening = NarraForkPanel.createOrShow(endpoint("https://b.test"), tokens, output, {
+		isCurrent: () => current,
+	});
+	current = false;
+	pending.resolve("https://b.test/");
+	await opening;
+	expect(webview.html).toBe(firstHtml);
+	resolveUri = async (origin) => `${origin}/`;
+	await NarraForkPanel.createOrShow(endpoint("https://b.test"), tokens, output);
+	expect(webview.html).toContain("https://b.test/");
 });
 
 test("a slow load cannot replace the newer shell and disposed lookups cannot send", async () => {

@@ -10,7 +10,11 @@ import type { createServerRequestDispatcher } from "../http-dispatcher";
 import type { ServerRequestLifecycle } from "../http-request-lifecycle";
 import { AppError } from "../lib/errors";
 import { getNarraforkPath } from "../lib/narrafork-home";
-import { DEFAULT_REMOTE_ACCESS, remoteAccessSettingsSchema } from "../lib/remote-access-config";
+import {
+	DEFAULT_REMOTE_ACCESS,
+	peerLeaseSeconds,
+	remoteAccessSettingsSchema,
+} from "../lib/remote-access-config";
 import { ensureRemotePeerBinary, getInstalledRemotePeerBinary } from "../lib/remote-peer-binaries";
 import { settings, subscribeSettingsChanges } from "../lib/settings";
 import type { StartupReadinessGate } from "../lib/startup-readiness";
@@ -47,7 +51,8 @@ export class RemoteAccessRuntime {
 	private closing = false;
 	private installing?: Promise<RemoteAccessStatus>;
 	private config() {
-		return remoteAccessSettingsSchema.parse(settings.remoteAccess ?? DEFAULT_REMOTE_ACCESS);
+		const config = remoteAccessSettingsSchema.parse(settings.remoteAccess ?? DEFAULT_REMOTE_ACCESS);
+		return { ...config, leaseSeconds: peerLeaseSeconds(config.leaseSeconds) };
 	}
 	async status(): Promise<RemoteAccessStatus> {
 		// Disk-only check. Never install, reconcile, start or ask the child for an invitation.

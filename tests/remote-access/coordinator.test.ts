@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { generate } from "selfsigned";
 import {
 	type CoordinatorOptions,
@@ -6,6 +6,7 @@ import {
 	type Ticket,
 	ticketFields,
 } from "../../remote-coordinator";
+import { DEFAULT_REMOTE_ACCESS, peerLeaseSeconds } from "../../server/lib/remote-access-config";
 import {
 	generateIdentity,
 	instanceId,
@@ -612,6 +613,30 @@ describe("isolated coordinator control plane", () => {
 		});
 		expect((await b.client.next("error")).code).toBe("INVALID_TYPE");
 		expect(c.client.messages.filter((message) => message.type === "connected")).toHaveLength(0);
+	});
+
+	test("default and legacy peer heartbeat renew the stock coordinator across multiple leases", async () => {
+		const server = await coordinator();
+		let now = Date.now();
+		const clock = spyOn(Date, "now").mockImplementation(() => now);
+		try {
+			// Simulate the installed Go peer's ticker (lease / 3), not wall-clock sleeps.
+			for (const configured of [DEFAULT_REMOTE_ACCESS.leaseSeconds, 300]) {
+				const { client } = await register(server);
+				const heartbeatMs = (peerLeaseSeconds(configured) * 1000) / 3;
+				expect(heartbeatMs).toBe(25_000);
+				for (let tick = 0; tick < 7; tick++) {
+					now += heartbeatMs;
+					client.send({ type: "ping" });
+					await client.next("pong");
+				}
+				expect(server.stats().instances).toBe(1);
+				client.close();
+				await client.closed;
+			}
+		} finally {
+			clock.mockRestore();
+		}
 	});
 
 	test("lease loss and forced instance disconnect affect discovery, never established DC", async () => {

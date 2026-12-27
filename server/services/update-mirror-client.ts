@@ -213,14 +213,27 @@ export async function checkMirrorUpdate(
 			},
 		},
 	};
-	// Bound fan-out, metadata count and aggregate bytes independently of the index's own limits.
-	const candidates = index.releases
-		.filter(
-			(item) =>
-				compareReleaseVersions(item.version, currentVersion) > 0 &&
-				compareReleaseVersions(item.version, target.version) <= 0,
-		)
-		.slice(0, 32);
+	// The index is newest first and every edge points forward. Reject full-only releases,
+	// unreachable patch bases and patches no smaller than the full target before any probes.
+	const reachable = new Set([currentVersion]);
+	const candidates = [];
+	for (const { version, files } of [...index.releases].reverse()) {
+		if (compareReleaseVersions(version, target.version) > 0) break;
+		const binary = files.find((item) => item.platform === identity.platform);
+		if (!binary) continue;
+		const patches = binary.patches.filter(
+			(patch) => reachable.has(patch.fromVersion) && patch.size < file.size,
+		);
+		if (!patches.length) continue;
+		reachable.add(version);
+		candidates.push({ version, binary, patches });
+	}
+	// Probe the target first, sharing one optional budget across availability and metadata.
+	// Only the parent/overall deadline may invalidate the already verified full descriptor.
+	const probes = reachable.has(target.version) ? candidates.reverse().slice(0, 32) : [];
+	const probeSignal = probes.length
+		? AbortSignal.any([signal, AbortSignal.timeout(8_000)])
+		: signal;
 	const steps: MirrorPatchStep[] = [];
 	let next = 0;
 	let metadataCount = 0;
@@ -228,15 +241,14 @@ export async function checkMirrorUpdate(
 	const probe = async () => {
 		for (;;) {
 			signal.throwIfAborted();
-			if (budget.remaining <= 0) return;
-			const candidate = candidates[next++];
+			if (probeSignal.aborted || budget.remaining <= 0 || metadataCount >= 32) return;
+			const candidate = probes[next++];
 			if (!candidate) return;
-			const binary = candidate.files.find((item) => item.platform === identity.platform);
-			if (!binary) continue;
+			const { binary, patches } = candidate;
 			try {
 				const response = await fetchUpdateWithTimeout(
 					`${base}/availability/${candidate.version}/${identity.platform}`,
-					{ timeoutMs: 10_000, signal, transport },
+					{ timeoutMs: 10_000, signal: probeSignal, transport },
 				);
 				if (!response.ok) {
 					await response.body?.cancel().catch(() => {});
@@ -254,15 +266,9 @@ export async function checkMirrorUpdate(
 						(item) =>
 							item.name === asset.name && item.size === asset.size && item.sha256 === asset.sha256,
 					);
-				for (const patch of binary.patches) {
-					signal.throwIfAborted();
-					if (
-						compareReleaseVersions(patch.fromVersion, currentVersion) < 0 ||
-						patch.size >= file.size ||
-						!available(patch) ||
-						!available(patch.metadata)
-					)
-						continue;
+				for (const patch of patches) {
+					probeSignal.throwIfAborted();
+					if (!available(patch) || !available(patch.metadata)) continue;
 					if (
 						metadataCount >= 32 ||
 						metadataBytes + patch.metadata.size > 1024 * 1024 ||
@@ -276,7 +282,7 @@ export async function checkMirrorUpdate(
 						const bytes = await readMirrorAsset(
 							metadata.url,
 							metadata,
-							signal,
+							probeSignal,
 							transport,
 							64 * 1024,
 							budget,
@@ -311,7 +317,7 @@ export async function checkMirrorUpdate(
 			}
 		}
 	};
-	await Promise.all(Array.from({ length: Math.min(4, candidates.length) }, probe));
+	await Promise.all(Array.from({ length: Math.min(4, probes.length) }, probe));
 	signal.throwIfAborted();
 	const chain = planGithubReleasePatches({
 		currentVersion,

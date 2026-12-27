@@ -107,6 +107,60 @@ describe("RedactionEngine", () => {
 		expect(engine.restoreText(masked.text).text).toBe(input);
 	});
 
+	test("custom regexes select the full match only when no capture was declared", () => {
+		const engine = new RedactionEngine();
+		const config = cfg({
+			rules: [
+				{ kind: "AUDIT", regex: "audit_[0-9]{6}" },
+				{ kind: "LITERAL", regex: "(?:label|mark)\\([0-9]+\\)" },
+				{ kind: "GROUP", regex: "item:(?<id>[0-9]+)([a-z]+)" },
+				{ kind: "OPTIONAL", regex: "slot:(?:([0-9]+)|empty)" },
+				{ kind: "BLANK", regex: "blank:([A-Z]*)" },
+			],
+		});
+		const text = "audit_123456 label(17) item:42abc slot:81 slot:empty blank:";
+		const result = engine.maskText(text, config);
+		expect(result.hits.map((hit) => engine.lookupOriginal(hit.placeholder))).toEqual([
+			"audit_123456",
+			"label(17)",
+			"42",
+			"81",
+		]);
+		expect(result.text).toEndWith(
+			`item:${result.hits[2]?.placeholder}abc slot:${result.hits[3]?.placeholder} slot:empty blank:`,
+		);
+		expect(engine.restoreText(result.text).text).toBe(text);
+	});
+
+	test("remembered personal values follow individual and global switches without losing restoration", () => {
+		const engine = new RedactionEngine();
+		const email = "audit.owner@sample-company.org";
+		const phone = "13800138000";
+		const enabled = cfg({ personal: true });
+		const first = engine.maskValue([email, phone], enabled);
+		expect(first.hits.map((hit) => hit.kind)).toEqual(["EMAIL", "PHONE"]);
+		const emailOff = { ...enabled, personalKinds: { ...enabled.personalKinds, EMAIL: false } };
+		expect(engine.maskValue([email, phone], emailOff).value).toEqual([email, first.value[1]]);
+		expect(engine.maskValue([email, phone], cfg()).hits).toEqual([]);
+		expect(engine.restoreValue(first.value)).toEqual([email, phone]);
+	});
+
+	test("known custom captures require the original rule, not just its kind or an enabled builtin", () => {
+		const engine = new RedactionEngine();
+		const value = "audit_123456";
+		const rule = { kind: "SECRET", regex: "audit:(audit_[0-9]{6})" };
+		const enabled = cfg({ rules: [rule] });
+		const first = engine.maskText(`audit:${value}`, enabled);
+		expect(first.hits).toHaveLength(1);
+		expect(engine.maskText(value, enabled).text).toBe(first.hits[0].placeholder);
+		expect(engine.maskText(value, { ...enabled, allow: [value] }).hits).toEqual([]);
+		expect(engine.maskText(value, { ...enabled, secrets: false }).hits).toEqual([]);
+		expect(engine.maskText(value, cfg()).hits).toEqual([]);
+		const changed = cfg({ rules: [{ ...rule, regex: "other:(audit_[0-9]{6})" }] });
+		expect(engine.maskText(value, changed).hits).toEqual([]);
+		expect(engine.maskText(`other:${value}`, changed).hits).toHaveLength(1);
+	});
+
 	test("validates custom rule definitions and rejects empty-matching regexes in a worker", async () => {
 		expect(normalizeRedactionRuleKind("gateway.key-1")).toBe("GATEWAY_KEY_1");
 		await expect(

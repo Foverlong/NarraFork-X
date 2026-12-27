@@ -16,12 +16,14 @@ export const REDACTION_LIMITS = {
 	maxAllow: 200,
 	maxAllowLength: 256,
 	maxKnownValues: 10_000,
+	maxMappingChars: 4 * 1024 * 1024,
 	maxTestTextLength: 64_000,
 } as const;
 
 export interface RedactionRule {
 	kind: string;
 	prefix?: string;
+	/** Mask capture 1 when declared (skip absent/empty captures), otherwise the whole match. */
 	regex?: string;
 }
 

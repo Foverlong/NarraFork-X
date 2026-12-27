@@ -588,22 +588,14 @@ export async function showSettingsDialog(
 					setText(controls.status, t("settings.downloading", { percent: Math.round(percent) }));
 				});
 				if (closed) return;
-				if (!outcome.success || !outcome.preparedIdentity) {
-					setText(
-						controls.status,
-						t("settings.downloadFailed", { error: outcome.error ?? "download failed" }),
-					);
+				if (!outcome.success) {
+					setText(controls.status, t("settings.downloadFailed", { error: outcome.error }));
 					return;
 				}
 				setText(controls.status, t("settings.applying"));
 				applying = true;
 				input.onApplyStarting?.();
-				const applied = await applyUpdate(
-					baseUrl,
-					token,
-					outcome.version,
-					outcome.preparedIdentity,
-				);
+				const applied = await applyUpdate(baseUrl, token, outcome.version, outcome.preparedId);
 				if (!applied.success) {
 					applying = false;
 					input.onApplyFailed?.();

@@ -635,6 +635,32 @@ describe("remote terminals backed by executor sessions", () => {
 		}
 	});
 
+	test("an unconfirmed session.open timeout persists cleanup before forgetting a failed terminal", async () => {
+		sendRpc.mockImplementation((deviceId, method, params, options) => {
+			calls.push({ method, params, options });
+			if (method === "session.open") {
+				return Promise.reject(new deviceConnections.DeviceRpcTimeoutError(deviceId, method, 10));
+			}
+			if (method === "session.info") {
+				deviceOnline = false;
+				return Promise.reject(new Error("unconfirmed"));
+			}
+			return Promise.resolve({});
+		});
+		await expect(terminalService.create({ deviceId: "dev-1" })).rejects.toThrow(/may have started/);
+		expect(calls.map(({ method }) => method)).toEqual(["session.open", "session.info"]);
+		const sessionId = String(calls[0].params.sessionId);
+		expect(calls[1].params.sessionId).toBe(sessionId);
+		expect(row(sessionId.replace(/^nf-term-/, ""))).toBeUndefined();
+		expect(cleanups()).toMatchObject([{ deviceId: "dev-1", sessionId }]);
+		goOnline();
+		await until(() => cleanups().length === 0);
+		expect(calls.at(-1)).toMatchObject({
+			method: "session.kill",
+			params: { sessionId, release: true },
+		});
+	});
+
 	test("an open whose reply was lost is adopted when the device returns", async () => {
 		let opens = 0;
 		sendRpc.mockImplementation((_deviceId, method, params, options) => {

@@ -56,6 +56,9 @@ import { endSession, getToken, onTokenChange, setToken } from "@frontend/lib/api
 /** URL parameter through which the embedder declares itself. */
 const EMBED_MARKER_PARAM = "nfEmbed";
 
+const BRIDGE_PROBE = "narrafork.bridge-probe";
+const BRIDGE_READY = "narrafork.bridge-ready";
+const BOOTSTRAP_ACK = "narrafork.bootstrap-ack";
 const BOOTSTRAP_MESSAGE = "narrafork.bootstrap";
 const TOKEN_CHANGED_MESSAGE = "narrafork.token-changed";
 const SIGN_OUT_MESSAGE = "narrafork.sign-out";
@@ -63,6 +66,8 @@ const SIGN_OUT_MESSAGE = "narrafork.sign-out";
 interface HostMessage {
 	type?: unknown;
 	token?: unknown;
+	shellNonce?: unknown;
+	frameId?: unknown;
 }
 
 /**
@@ -95,6 +100,8 @@ export function isEmbeddedByHost(win: Window = window): boolean {
 
 export interface HostBridgeHandle {
 	dispose(): void;
+	/** Bounded startup barrier: an older or unavailable host must not block login forever. */
+	readonly ready: Promise<void>;
 	/** The parent origin pinned on first approved contact, for tests and diagnostics. */
 	readonly pinnedOrigin: string | null;
 }
@@ -153,8 +160,21 @@ export function installHostBridge(
 		selfOrigin = null;
 	}
 
+	const shellNonce = new URL(win.location.href).searchParams.get(EMBED_MARKER_PARAM);
+	// The same webview can load multiple documents without changing its shell nonce.
+	const frameId = [...crypto.getRandomValues(new Uint8Array(16))].join("-");
 	let pinnedOrigin: string | null = null;
 	let disposed = false;
+	let bootstrapped = false;
+	let resolveReady!: () => void;
+	const ready = new Promise<void>((resolve) => {
+		resolveReady = resolve;
+	});
+	const deadline = setTimeout(resolveReady, 4_000);
+	const finish = () => {
+		clearTimeout(deadline);
+		resolveReady();
+	};
 
 	const onMessage = (event: MessageEvent): void => {
 		if (disposed) return;
@@ -164,7 +184,15 @@ export function installHostBridge(
 
 		const data = event.data as HostMessage | null;
 		if (!data || typeof data !== "object") return;
-		if (data.type !== BOOTSTRAP_MESSAGE && data.type !== SIGN_OUT_MESSAGE) return;
+		if (
+			data.type !== BOOTSTRAP_MESSAGE &&
+			data.type !== SIGN_OUT_MESSAGE &&
+			data.type !== BRIDGE_PROBE
+		)
+			return;
+		if (data.type === BRIDGE_PROBE && data.shellNonce !== shellNonce) return;
+		if (data.shellNonce !== undefined && data.shellNonce !== shellNonce) return;
+		if (data.frameId !== undefined && data.frameId !== frameId) return;
 
 		// Pin the FIRST approved origin; refuse any later origin. Only an approved origin
 		// (vscode-webview scheme, same-origin, or a configured embed origin) may be pinned,
@@ -174,6 +202,11 @@ export function installHostBridge(
 			if (!isPinnableOrigin(event.origin, selfOrigin, allowedEmbedOrigins)) return;
 			pinnedOrigin = event.origin;
 		} else if (event.origin !== pinnedOrigin) {
+			return;
+		}
+
+		if (data.type === BRIDGE_PROBE) {
+			win.parent.postMessage({ type: BRIDGE_READY, shellNonce, frameId }, pinnedOrigin);
 			return;
 		}
 
@@ -191,6 +224,8 @@ export function installHostBridge(
 		 * silently destroys a live session.
 		 */
 		if (data.type === SIGN_OUT_MESSAGE) {
+			bootstrapped = true;
+			finish();
 			endSession();
 			// Reload so the SPA drops in-memory session state (React Query caches, open
 			// WebSockets) and lands on its login screen. Clearing storage alone leaves a
@@ -200,11 +235,16 @@ export function installHostBridge(
 			return;
 		}
 
-		if (data.token === null || data.token === undefined) return;
-		if (!looksLikeSessionToken(data.token)) return;
-		// Through `setToken`, not `localStorage` directly, so the value goes through the one
-		// storage path the app already uses (and so the change notification below fires).
-		if (data.token !== getToken()) setToken(data.token);
+		if (data.token !== null && !looksLikeSessionToken(data.token)) return;
+		// A missed acknowledgement can cause a replay. Never roll back a newer login.
+		if (!bootstrapped) {
+			if (data.token && data.token !== getToken()) setToken(data.token);
+			bootstrapped = true;
+			finish();
+		}
+		if (data.frameId === frameId) {
+			win.parent.postMessage({ type: BOOTSTRAP_ACK, shellNonce, frameId }, pinnedOrigin);
+		}
 	};
 
 	win.addEventListener("message", onMessage);
@@ -214,12 +254,24 @@ export function installHostBridge(
 	// `"*"` is never acceptable for a credential.
 	const unsubscribe = onTokenChange((token) => {
 		if (disposed || pinnedOrigin === null) return;
+		bootstrapped = true;
+		finish();
 		win.parent.postMessage({ type: TOKEN_CHANGED_MESSAGE, token }, pinnedOrigin);
 	});
 
+	// Chromium exposes the immediate parent's origin even after a slow dynamic import.
+	// Announce readiness after both listeners are installed, even if the relay's bounded
+	// probes have already finished. Pin only on receipt of an actual parent message.
+	const parentOrigin = win.location.ancestorOrigins?.[0];
+	if (parentOrigin && isPinnableOrigin(parentOrigin, selfOrigin, allowedEmbedOrigins)) {
+		win.parent.postMessage({ type: BRIDGE_READY, shellNonce, frameId }, parentOrigin);
+	}
+
 	return {
+		ready,
 		dispose() {
 			disposed = true;
+			finish();
 			unsubscribe();
 			win.removeEventListener("message", onMessage);
 		},
@@ -238,6 +290,9 @@ export function installHostBridge(
  * silently ignores every message, which looks exactly like "the panel just does not sync".
  */
 export const HOST_BRIDGE_MESSAGES = {
+	probe: BRIDGE_PROBE,
+	ready: BRIDGE_READY,
+	ack: BOOTSTRAP_ACK,
 	bootstrap: BOOTSTRAP_MESSAGE,
 	tokenChanged: TOKEN_CHANGED_MESSAGE,
 	signOut: SIGN_OUT_MESSAGE,

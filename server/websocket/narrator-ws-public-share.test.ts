@@ -445,10 +445,27 @@ describe("public-share WebSocket scoping", () => {
 
 	it("closes the open socket when the share is revoked", async () => {
 		const f = await shareFixture();
-		const { ws } = openShareWs(f);
-		// revokePublicShare(narratorId, shareId, principal) fires the post-commit
-		// listener synchronously.
+		const { ws, sent } = openShareWs(f);
+		await handleNarratorWS.message(ws, { type: "subscribe", narratorIds: [f.narratorId] });
+		await handleNarratorWS.message(ws, { type: "chat_subscribe", roomIds: [f.roomId] });
+		eventBus.emit({
+			type: "narrator:access_changed",
+			narratorId: f.narratorId,
+			reason: "unshared",
+		});
+		expect(ws.data.subscribedNarrators.has(f.narratorId)).toBe(true);
+		expect(ws.data.subscribedChatRooms.has(f.roomId)).toBe(true);
+		// The fake socket doesn't emit close. Both indexes must already be retired.
 		await revokePublicShare(f.narratorId, f.shareId, { userId: f.owner, isAdmin: true });
 		expect(ws.closedWith?.[0]).toBe(4001);
+		expect(ws.data.subscribedNarrators.size + ws.data.subscribedChatRooms.size).toBe(0);
+		sent.length = 0;
+		broadcastToChatRoom(f.roomId, {
+			type: "chat:message_deleted",
+			roomId: f.roomId,
+			messageId: "gone",
+		});
+		broadcastToNarrator(f.narratorId, { type: "full_reload", narratorId: f.narratorId });
+		expect(sent).toEqual([]);
 	});
 });

@@ -144,6 +144,20 @@ function Overview({
 	);
 }
 
+function SearchError({ retrying, onRetry }: { retrying: boolean; onRetry: () => void }) {
+	const { t } = useTranslation("common");
+	return (
+		<Alert color="red" role="alert">
+			<Group justify="space-between" wrap="wrap">
+				<Text size="sm">{t("operationFailed")}</Text>
+				<Button size="compact-sm" variant="light" loading={retrying} onClick={onRetry}>
+					{t("retry")}
+				</Button>
+			</Group>
+		</Alert>
+	);
+}
+
 /** One section, a page at a time, with page numbers below. */
 function SectionList({
 	section,
@@ -159,9 +173,11 @@ function SectionList({
 	const { t } = useTranslation("search");
 	const top = useRef<HTMLDivElement>(null);
 	const query = useSearchSection(request, section, page, true);
+	if (query.isError)
+		return <SearchError retrying={query.isRefetching} onRetry={() => void query.refetch()} />;
+	if (query.isLoading) return <Loader size="sm" mx="auto" mt="lg" />;
 	const data = query.data;
 	const items = (data?.items ?? []) as Array<SessionSearchResult | EntitySearchResult>;
-	if (query.isLoading) return <Loader size="sm" mx="auto" mt="lg" />;
 	if (items.length === 0 && page === 1)
 		return (
 			<Text c="dimmed" size="sm" ta="center" mt="xl">
@@ -203,7 +219,6 @@ function SearchPage() {
 	const params = Route.useSearch();
 	const navigate = Route.useNavigate();
 	const { t } = useTranslation("search");
-	const { t: tc } = useTranslation("common");
 	const tab: SearchTab = normalizeSearchTab(params.tab);
 	const filters: SearchFilterState = useMemo(
 		() => ({
@@ -318,19 +333,10 @@ function SearchPage() {
 					)}
 					{tab === "all" ? (
 						overview.isError ? (
-							<Alert color="red" role="alert">
-								<Group justify="space-between" wrap="wrap">
-									<Text size="sm">{tc("operationFailed")}</Text>
-									<Button
-										size="compact-sm"
-										variant="light"
-										loading={overview.isRefetching}
-										onClick={() => void overview.refetch()}
-									>
-										{tc("retry")}
-									</Button>
-								</Group>
-							</Alert>
+							<SearchError
+								retrying={overview.isRefetching}
+								onRetry={() => void overview.refetch()}
+							/>
 						) : overview.isLoading ? (
 							<Loader size="sm" mx="auto" mt="lg" />
 						) : (

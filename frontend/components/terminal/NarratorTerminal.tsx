@@ -1,7 +1,7 @@
-import { ActionIcon, Box, Group, Text, Tooltip } from "@mantine/core";
+import { ActionIcon, Box, Button, Group, Text, Tooltip } from "@mantine/core";
 import { useDocumentVisibility } from "@mantine/hooks";
 import { IconPlus } from "@tabler/icons-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { useTerminalCapability } from "../../hooks/usePlatform";
 import {
@@ -76,21 +76,24 @@ export function NarratorTerminal({ visible = true, ...props }: NarratorTerminalP
 
 function NarratorTerminalContent({ narratorId, onSendToChat, onExit }: NarratorTerminalProps) {
 	const ctx = useMemo(() => ({ narratorId }), [narratorId]);
-	const { data: terminals } = useNarratorTerminals(narratorId);
+	const list = useNarratorTerminals(narratorId);
+	const { data: terminals } = list;
 	const createTerminal = useCreateNarratorTerminal(narratorId);
 	const deleteTerminal = useDeleteNarratorTerminal(narratorId);
 	const renameTerminal = useRenameTerminal(ctx);
 	const viewState = useTerminalViewState(ctx);
 	const { t } = useTranslation("terminal");
+	const { t: tc } = useTranslation("common");
 	const canOpen = useCanOpenTerminals(narratorId);
 	const terminalCapability = useTerminalCapability();
 	const terminalSupported = terminalCapability.supported;
 	const terminalUnsupportedReason = terminalCapability.reason ?? t("terminalUnsupported");
 
-	// biome-ignore lint/suspicious/noExplicitAny: dynamic JSON structure
-	const runningTerminals = (terminals ?? []).filter((t: any) => t.status === "running");
+	const runningTerminals = useMemo(
+		() => (terminals ?? []).filter((term) => term.status === "running"),
+		[terminals],
+	);
 	const layout = (viewState.data?.layout ?? "single") as TerminalLayout;
-	const [activeId, setActiveId] = useState<string | null>(viewState.data?.activeTabId ?? null);
 
 	// Derive tabs from running terminals, sorted by saved order
 	const savedOrder = getSavedOrder(viewState.data?.panelAssignments);
@@ -106,47 +109,25 @@ function NarratorTerminalContent({ narratorId, onSendToChat, onExit }: NarratorT
 		[runningTerminals, savedOrder],
 	);
 
-	// Sync active tab from view state on load
-	// biome-ignore lint/correctness/useExhaustiveDependencies: only sync once when view state loads
-	useEffect(() => {
-		if (viewState.data?.activeTabId && !activeId) {
-			setActiveId(viewState.data.activeTabId);
-		}
-	}, [viewState.data?.activeTabId]);
-
-	// Auto-select first tab if current is gone or none selected
-	// biome-ignore lint/correctness/useExhaustiveDependencies: viewState.update is stable
-	useEffect(() => {
-		if (tabs.length === 0) {
-			if (activeId) {
-				setActiveId(null);
-				viewState.update({ activeTabId: null });
-			}
-			return;
-		}
-		if (!activeId || !tabs.some((t) => t.id === activeId)) {
-			const first = tabs[0].id;
-			setActiveId(first);
-			viewState.update({ activeTabId: first });
-		}
-	}, [activeId, tabs]);
-
+	// The optimistic view cache is the single source of truth for selection. Never
+	// infer a deletion from a missing, failed, or still-refreshing snapshot.
 	const terminalIds = useMemo(() => tabs.map((t) => t.id), [tabs]);
+	const savedId = viewState.data?.activeTabId ?? null;
+	const activeId = savedId && terminalIds.includes(savedId) ? savedId : (terminalIds[0] ?? null);
+	const loaded = Array.isArray(terminals) && viewState.data != null;
+	const failed = list.isError || viewState.isError;
+	const refreshing = list.isFetching || viewState.isFetching;
+	const { update } = viewState;
+	useEffect(() => {
+		if (loaded && !failed && !refreshing && activeId !== savedId) update({ activeTabId: activeId });
+	}, [loaded, failed, refreshing, savedId, activeId, update]);
 
+	const handleTabSelect = useCallback((tabId: string) => update({ activeTabId: tabId }), [update]);
 	const handleCreate = useCallback(() => {
 		if (!terminalSupported) return;
 		const name = `Terminal ${runningTerminals.length + 1}`;
-		createTerminal.mutate(
-			{ name },
-			{
-				// biome-ignore lint/suspicious/noExplicitAny: dynamic JSON structure
-				onSuccess: (newTerm: any) => {
-					setActiveId(newTerm.id);
-					viewState.update({ activeTabId: newTerm.id });
-				},
-			},
-		);
-	}, [terminalSupported, runningTerminals.length, createTerminal, viewState]);
+		createTerminal.mutate({ name }, { onSuccess: (term) => handleTabSelect(term.id) });
+	}, [terminalSupported, runningTerminals.length, createTerminal, handleTabSelect]);
 
 	/** Open a saved host through the server's SSH transport; authentication uses this terminal. */
 	const handleCreateSsh = useCallback(
@@ -155,16 +136,10 @@ function NarratorTerminalContent({ narratorId, onSendToChat, onExit }: NarratorT
 			const user = host.username ? `${host.username}@` : "";
 			createTerminal.mutate(
 				{ name: `SSH: ${user}${host.host}`, sshHostId: host.id },
-				{
-					// biome-ignore lint/suspicious/noExplicitAny: dynamic JSON structure
-					onSuccess: (newTerm: any) => {
-						setActiveId(newTerm.id);
-						viewState.update({ activeTabId: newTerm.id });
-					},
-				},
+				{ onSuccess: (term) => handleTabSelect(term.id) },
 			);
 		},
-		[terminalSupported, createTerminal, viewState],
+		[terminalSupported, createTerminal, handleTabSelect],
 	);
 	const handleClose = useCallback(
 		(terminalId: string) => {
@@ -178,8 +153,7 @@ function NarratorTerminalContent({ narratorId, onSendToChat, onExit }: NarratorT
 			// Only dissolve the whole terminal dock panel when the LAST running
 			// terminal exits. Closing one tab among several (X button → delete →
 			// process exit) must not tear down the panel while others remain.
-			// biome-ignore lint/suspicious/noExplicitAny: dynamic JSON structure
-			const remaining = runningTerminals.filter((t: any) => t.id !== terminalId);
+			const remaining = runningTerminals.filter((term) => term.id !== terminalId);
 			if (remaining.length === 0) onExit?.(code);
 		},
 		[onExit, runningTerminals],
@@ -187,31 +161,19 @@ function NarratorTerminalContent({ narratorId, onSendToChat, onExit }: NarratorT
 
 	const handleLayoutChange = useCallback(
 		(newLayout: TerminalLayout) => {
-			viewState.update({ layout: newLayout });
+			update({ layout: newLayout });
 			if (!terminalSupported) return;
 			const needed = LAYOUT_PANEL_COUNT[newLayout] - runningTerminals.length;
 			for (let i = 0; i < needed; i++) {
 				createTerminal.mutate({ name: `Terminal ${runningTerminals.length + i + 1}` });
 			}
 		},
-		[viewState, terminalSupported, runningTerminals.length, createTerminal],
-	);
-
-	const handleTabSelect = useCallback(
-		(tabId: string) => {
-			setActiveId(tabId);
-			viewState.update({ activeTabId: tabId });
-		},
-		[viewState],
+		[update, terminalSupported, runningTerminals.length, createTerminal],
 	);
 
 	const handleReorder = useCallback(
-		(ids: string[]) => {
-			viewState.update({
-				panelAssignments: { tabOrder: ids },
-			});
-		},
-		[viewState],
+		(ids: string[]) => update({ panelAssignments: { tabOrder: ids } }),
+		[update],
 	);
 
 	// A read-only viewer cannot open or create terminals: say so instead of an empty panel.
@@ -221,6 +183,34 @@ function NarratorTerminalContent({ narratorId, onSendToChat, onExit }: NarratorT
 				<Text size="sm" c="dimmed" ta="center">
 					{t("readOnlyNotice")}
 				</Text>
+			</Group>
+		);
+	}
+
+	if (!loaded) {
+		return (
+			<Group justify="center" align="center" h="100%" gap="xs">
+				{failed ? (
+					<>
+						<Text role="alert" size="sm">
+							{tc("operationFailed")}
+						</Text>
+						<Button
+							size="compact-sm"
+							variant="light"
+							onClick={() => {
+								if (list.isError) void list.refetch();
+								if (viewState.isError) void viewState.refetch();
+							}}
+						>
+							{tc("retry")}
+						</Button>
+					</>
+				) : (
+					<Text size="sm" c="dimmed">
+						{tc("loading")}
+					</Text>
+				)}
 			</Group>
 		);
 	}

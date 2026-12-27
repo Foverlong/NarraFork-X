@@ -17,6 +17,7 @@
  */
 
 import { beforeAll, describe, expect, it } from "bun:test";
+import { fileURLToPath } from "node:url";
 import type { PretextDocumentPageResult, TreeMessage } from "@frontend/lib/api/types";
 import { rowWithElements } from "@shared/narrator-blocks/message-blocks";
 import { resolveOlderHistoryAutoLoad } from "../history/older-history-auto-load";
@@ -47,7 +48,7 @@ async function loadedTopHarness(itemCount = 40, narratorId = "loaded-top") {
 	const { createVListVisibleViewport } = await import("./vlist-visible-viewport");
 	const { buildExactListLayout } = await import("./vlist-exact-layout");
 	const source = await Bun.file(
-		new URL("./PretextExactMessageList.tsx", import.meta.url).pathname,
+		fileURLToPath(new URL("./PretextExactMessageList.tsx", import.meta.url)),
 	).text();
 	const index = buildPretextLayoutIndex({
 		layoutRevision: "loaded-top",
@@ -228,6 +229,38 @@ async function loadedTopHarness(itemCount = 40, narratorId = "loaded-top") {
 		readState: () => ({ stateTop, window, following }),
 	};
 }
+
+describe("read from the start during streaming", () => {
+	it("lands before the next scroll frame and ignores late tail corrections until re-pinned", async () => {
+		const harness = await loadedTopHarness();
+		const { source, bindings, node } = harness;
+		const readFromStart = shellScrollCallback<(scroller: typeof node, top: number) => boolean>(
+			source,
+			"readFromStart",
+			{
+				...bindings,
+				detachFromBottom: shellScrollCallback<() => void>(source, "detachFromBottom", bindings),
+				olderHistoryIntentAtRef: harness.olderHistoryIntentAtRef,
+			},
+		);
+		// An inner scroller owns its own navigation, not the list's pin.
+		expect(readFromStart({ ...node }, 872)).toBe(false);
+		expect(harness.events).toEqual([]);
+		expect(readFromStart(node, 872)).toBe(true);
+		expect(harness.readState()).toMatchObject({ stateTop: 872, following: false });
+		expect(harness.readCurrentView()).toMatchObject({ scrollTop: 872, pinnedToBottom: false });
+		node.scrollHeight += 80;
+		const bottom = node.scrollHeight - node.clientHeight;
+		harness.correction(bottom, "bottom", true);
+		harness.correction(bottom, "bottom");
+		expect(node.scrollTop).toBe(872);
+		expect(harness.readState().following).toBe(false);
+
+		bindings.suppressScrollStateRef.current = false;
+		harness.readerScrollTo(bottom);
+		expect(harness.readCurrentView().pinnedToBottom).toBe(true);
+	});
+});
 
 describe("loaded-history scroll-to-top action", () => {
 	it("keeps a suspended queued scroll frame and older-history admission inert", async () => {
@@ -774,6 +807,7 @@ describe("loaded-history scroll-to-top action", () => {
 			reflectionTakeOverCacheRef: { current: new Map() },
 			permissionHeightReportersRef: { current: new Map() },
 			heightOverrideWidthsRef: { current: new Map() },
+			mermaidViewMemoryRef: { current: null },
 			resizeDirtyKeysRef: { current: new Set() },
 			useEffect: (callback: () => void) => callback(),
 		};
@@ -1002,7 +1036,7 @@ describe("upward scroll intent loads older history without a wheel event", () =>
 
 	it("records scroll-frame intent before evaluating the auto-load gate", async () => {
 		const source = await Bun.file(
-			new URL("./PretextExactMessageList.tsx", import.meta.url).pathname,
+			fileURLToPath(new URL("./PretextExactMessageList.tsx", import.meta.url)),
 		).text();
 		const frame = source.slice(
 			source.indexOf("const processScrollFrame = useCallback("),
@@ -1016,7 +1050,7 @@ describe("upward scroll intent loads older history without a wheel event", () =>
 
 	it("records list-local message reveals as programmatic scrolls too", async () => {
 		const source = await Bun.file(
-			new URL("./PretextExactMessageList.tsx", import.meta.url).pathname,
+			fileURLToPath(new URL("./PretextExactMessageList.tsx", import.meta.url)),
 		).text();
 		const reveal = source.slice(
 			source.indexOf("const revealMounted = () =>"),
@@ -1105,7 +1139,7 @@ describe("keyboard viewport resize preserves the existing bottom pin", () => {
 
 	it("checks live height before unpinning or inferring older-history intent", async () => {
 		const source = await Bun.file(
-			new URL("./PretextExactMessageList.tsx", import.meta.url).pathname,
+			fileURLToPath(new URL("./PretextExactMessageList.tsx", import.meta.url)),
 		).text();
 		const frame = source.slice(
 			source.indexOf("const processScrollFrame = useCallback("),
@@ -1137,7 +1171,7 @@ describe("processScrollFrame answers content growth in the same frame", () => {
 	 */
 	it("re-glues to the bottom and resolves the window from the settled position", async () => {
 		const source = await Bun.file(
-			new URL("./PretextExactMessageList.tsx", import.meta.url).pathname,
+			fileURLToPath(new URL("./PretextExactMessageList.tsx", import.meta.url)),
 		).text();
 		const frame = source.slice(
 			source.indexOf("const processScrollFrame = useCallback("),
@@ -1164,7 +1198,7 @@ describe("processScrollFrame answers content growth in the same frame", () => {
 	 */
 	it("reports the effective pin to the panel, not the raw geometry reading", async () => {
 		const source = await Bun.file(
-			new URL("./PretextExactMessageList.tsx", import.meta.url).pathname,
+			fileURLToPath(new URL("./PretextExactMessageList.tsx", import.meta.url)),
 		).text();
 		const frame = source.slice(
 			source.indexOf("const processScrollFrame = useCallback("),
@@ -1182,7 +1216,7 @@ describe("the scroll container disables the browser's own anchoring", () => {
 		// the browser adjusting scrollTop for the same size changes would fight it —
 		// most visibly while the streaming row grows each frame.
 		const source = await Bun.file(
-			new URL("./PretextExactMessageList.tsx", import.meta.url).pathname,
+			fileURLToPath(new URL("./PretextExactMessageList.tsx", import.meta.url)),
 		).text();
 		expect(source).toContain('overflowAnchor: "none"');
 	});
@@ -1217,7 +1251,9 @@ describe("queued bottom snap", () => {
 
 describe("smooth bottom-follow wiring (vlist-smooth-follow)", () => {
 	async function shell() {
-		return Bun.file(new URL("./PretextExactMessageList.tsx", import.meta.url).pathname).text();
+		return Bun.file(
+			fileURLToPath(new URL("./PretextExactMessageList.tsx", import.meta.url)),
+		).text();
 	}
 
 	/**

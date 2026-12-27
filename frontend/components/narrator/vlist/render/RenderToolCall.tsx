@@ -158,6 +158,7 @@ import { categoryIcon } from "./category-icons";
 import { DiffStatsText, type DiffStatsValue } from "./diff-stats-text";
 import { activateOnKey, swallowSelectionClick } from "./key-activate";
 import { FragmentGap, LineFragments } from "./line-fragments";
+import { MermaidBodyPart, toolSectionMermaidPart } from "./MermaidBodyPart";
 import { PlanTreeBody, type PlanTreeLabels } from "./PlanTreeBody";
 import { RenderMarkdown } from "./RenderMarkdown";
 import { type InlinePermissionLabels, RenderInlinePermission } from "./RenderPermission";
@@ -2061,6 +2062,7 @@ function DetailRegion({
 	specTasksLive,
 	onToggleRaw,
 	onPlanTree,
+	toolUseId,
 }: {
 	detail: MeasuredToolDetail;
 	availableWidth: number;
@@ -2076,6 +2078,8 @@ function DetailRegion({
 	onToggleRaw?: () => void;
 	/** An outline plan's tree: open or fold a node, a text, or everything. */
 	onPlanTree?: (action: PlanTreeAction) => void;
+	/** Names this card's markdown sections apart from a sibling card's in a tool group. */
+	toolUseId?: string | null;
 }) {
 	return (
 		<div style={{ position: "relative", width: availableWidth, height: detail.height }}>
@@ -2108,22 +2112,24 @@ function DetailRegion({
 								height: section.bodyHeight,
 							}}
 						>
-							<RenderToolBody
-								measured={section.measuredBody}
-								labels={labels}
-								narratorId={narratorId}
-								openSession={openSession}
-								viewTarget={
-									section.measuredBody.model.kind === "capped"
-										? findViewTarget(viewTargets, section.measuredBody.model.source)
-										: undefined
-								}
-								viewControls={viewControls}
-								specTasksLive={specTasksLive}
-								resolveTargetOpener={resolveTargetOpener}
-								onToggleRaw={onToggleRaw}
-								onPlanTree={onPlanTree}
-							/>
+							<MermaidBodyPart part={toolSectionMermaidPart(toolUseId, section.key)}>
+								<RenderToolBody
+									measured={section.measuredBody}
+									labels={labels}
+									narratorId={narratorId}
+									openSession={openSession}
+									viewTarget={
+										section.measuredBody.model.kind === "capped"
+											? findViewTarget(viewTargets, section.measuredBody.model.source)
+											: undefined
+									}
+									viewControls={viewControls}
+									specTasksLive={specTasksLive}
+									resolveTargetOpener={resolveTargetOpener}
+									onToggleRaw={onToggleRaw}
+									onPlanTree={onPlanTree}
+								/>
+							</MermaidBodyPart>
 						</div>
 					</Fragment>
 				);
@@ -2760,6 +2766,7 @@ export function RenderToolCall({
 							resolveTargetOpener={resolveTargetOpener}
 							onToggleRaw={onTogglePrompt}
 							onPlanTree={onPlanTree}
+							toolUseId={measured.toolUseId}
 						/>
 					</div>
 				</Box>

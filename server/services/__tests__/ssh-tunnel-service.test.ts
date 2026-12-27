@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { Duplex } from "node:stream";
+import { createIsolatedSshHome } from "../../../tests/ssh-test-home";
 import { setSecretEncryption } from "../../lib/secret-store";
 import { getSshHostStore, resetSshHostStoreForTests } from "../../lib/ssh-hosts-store";
 import { knownHostsFilePath } from "../../lib/ssh-known-hosts";
-import type { SshSession } from "../../lib/ssh-transport";
+import { SshFailure, type SshSession } from "../../lib/ssh-transport";
 import { createSshHostSchema } from "../../lib/validators/ssh-hosts";
 import { createSshHost } from "../ssh-host-service";
 import {
@@ -53,6 +54,7 @@ function fakeSession(overrides: Partial<SshSession> & { channel?: FakeChannel } 
 	const channels: FakeChannel[] = [];
 	const session: SshSession = {
 		hostKeyFingerprint: "SHA256:fixture",
+		closed: new Promise<never>(() => {}),
 		exec: async () => ({ code: 0, stdout: "", stderr: "" }),
 		readdir: async () => [],
 		openShell: async () => {
@@ -123,7 +125,9 @@ async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void
 	throw new Error("condition not reached in time");
 }
 
+let sshHome: ReturnType<typeof createIsolatedSshHome>;
 beforeEach(() => {
+	sshHome = createIsolatedSshHome("tunnels");
 	setSecretEncryption(true);
 	rmSync(getSshHostStore().filePath, { force: true });
 	rmSync(knownHostsFilePath(), { force: true });
@@ -136,6 +140,172 @@ afterEach(() => {
 	rmSync(getSshHostStore().filePath, { force: true });
 	rmSync(knownHostsFilePath(), { force: true });
 	resetSshHostStoreForTests();
+	sshHome.restore();
+});
+
+function memoryTunnel(
+	connect: NonNullable<Parameters<typeof setSshTunnelTransportForTests>[0]>["connect"],
+) {
+	type Transport = NonNullable<Parameters<typeof setSshTunnelTransportForTests>[0]>;
+	let handlers!: Parameters<NonNullable<Transport["listen"]>>[0]["socket"];
+	let stops = 0;
+	setSshTunnelTransportForTests({
+		connect,
+		listen: ({ socket }) => {
+			handlers = socket;
+			return {
+				port: 45678,
+				stop() {
+					stops++;
+				},
+			};
+		},
+	});
+	const starting = startSshTunnel(createProfile().id, { remoteHost: "db", remotePort: 5432 });
+	return { starting, handlers, stops: () => stops };
+}
+
+async function slowReceiver(capacities: number[]) {
+	const channel = new FakeChannel({ host: "db", port: 5432 });
+	const fixture = memoryTunnel(async () =>
+		fakeSession({ forwardOut: async () => channel as never }),
+	);
+	const tunnel = await fixture.starting;
+	const accepted: Buffer[] = [];
+	let ends = 0;
+	const socket = {
+		write(data: Uint8Array) {
+			const size = Math.min(capacities.shift() ?? data.byteLength, data.byteLength);
+			if (size > 0) accepted.push(Buffer.from(data.subarray(0, size)));
+			return size;
+		},
+		pause() {},
+		resume() {},
+		end() {
+			ends++;
+		},
+	};
+	fixture.handlers.open(socket);
+	await waitFor(() => channel.listenerCount("data") === 1);
+	return {
+		tunnel,
+		channel,
+		socket,
+		handlers: fixture.handlers,
+		drain: () => fixture.handlers.drain(socket),
+		received: () => Buffer.concat(accepted),
+		ends: () => ends,
+	};
+}
+
+describe("in-memory tunnel lifecycle and backpressure", () => {
+	test("stop during handshake cancels it, closes a late session and never returns to running", async () => {
+		const opening = Promise.withResolvers<SshSession>();
+		let aborted = false;
+		let closes = 0;
+		const fixture = memoryTunnel((_id, signal) => {
+			signal.addEventListener("abort", () => {
+				aborted = true;
+			});
+			return opening.promise;
+		});
+		const [pending] = listSshTunnels();
+		expect(pending.status).toBe("starting");
+		const stopped = stopSshTunnel(pending.id);
+		expect(aborted).toBe(true);
+		opening.resolve(
+			fakeSession({
+				close() {
+					closes++;
+				},
+			}),
+		);
+		expect(await fixture.starting).toEqual(stopped);
+		expect(stopped.status).toBe("stopped");
+		expect(activeSshTunnelCount()).toBe(0);
+		expect(fixture.stops()).toBe(1);
+		expect(closes).toBe(1);
+	});
+
+	test("shutdown during handshake keeps stopped even if cancellation rejects", async () => {
+		const opening = Promise.withResolvers<SshSession>();
+		const fixture = memoryTunnel(() => opening.promise);
+		stopAllSshTunnels();
+		opening.reject(new Error("cancelled"));
+		expect(await fixture.starting).toMatchObject({ status: "stopped", error: null });
+		expect(fixture.stops()).toBe(1);
+	});
+
+	test("loss of the SSH session fails the tunnel and closes its listener and open channels once", async () => {
+		const lost = Promise.withResolvers<SshFailure>();
+		const channel = new FakeChannel({ host: "db", port: 5432 });
+		const fixture = memoryTunnel(async () =>
+			fakeSession({ closed: lost.promise, forwardOut: async () => channel as never }),
+		);
+		const tunnel = await fixture.starting;
+		fixture.handlers.open({ write: () => 0, end() {}, pause() {}, resume() {} });
+		await waitFor(() => channel.listenerCount("data") === 1);
+		lost.resolve(new SshFailure("unreachable", "SSH connection lost"));
+		await lost.promise;
+		expect(getSshTunnel(tunnel.id)).toMatchObject({
+			status: "failed",
+			error: "SSH connection lost",
+		});
+		expect(channel.destroyed).toBe(true);
+		expect(activeSshTunnelCount()).toBe(0);
+		stopSshTunnel(tunnel.id);
+		expect(fixture.stops()).toBe(1);
+	});
+
+	test("short and zero writes pause SSH and drain binary suffixes exactly once in order", async () => {
+		const f = await slowReceiver([3, 0, 1, 2, 1]);
+		const first = Buffer.from([0, 255, 17, 7, 0, 4]);
+		const second = Buffer.from([128, 13, 10]);
+		f.channel.emit("data", first);
+		expect(f.channel.isPaused()).toBe(true);
+		f.channel.emit("data", second);
+		expect(f.received()).toEqual(first.subarray(0, 3));
+		f.drain();
+		expect(f.received()).toEqual(first.subarray(0, 3));
+		f.drain();
+		f.drain();
+		expect(f.channel.isPaused()).toBe(true);
+		f.drain();
+		f.drain();
+		expect(f.channel.isPaused()).toBe(false);
+		expect(f.received()).toEqual(Buffer.concat([first, second]));
+		expect(f.ends()).toBe(0);
+	});
+
+	test("remote close waits for local drain; local close stops retrying", async () => {
+		const f = await slowReceiver([0, 1]);
+		f.channel.emit("data", Buffer.from("abcd"));
+		f.channel.emit("close");
+		f.drain();
+		expect(f.ends()).toBe(0);
+		f.drain();
+		f.drain();
+		expect(f.received().toString()).toBe("abcd");
+		expect(f.ends()).toBe(1);
+		const g = await slowReceiver([1]);
+		g.channel.emit("data", Buffer.from("abcd"));
+		g.handlers.close(g.socket);
+		g.drain();
+		expect(g.received().toString()).toBe("a");
+		expect(g.channel.destroyed).toBe(true);
+	});
+
+	test("a non-cooperating source over budget fails just its socket instead of silently truncating", async () => {
+		const f = await slowReceiver([0]);
+		f.channel.emit("data", Buffer.alloc(256 * 1024));
+		expect(f.ends()).toBe(0);
+		f.channel.emit("data", Buffer.from("x"));
+		f.drain();
+		expect(f.ends()).toBe(1);
+		expect(f.channel.destroyed).toBe(true);
+		expect(getSshTunnel(f.tunnel.id).detail).toContain("256 KiB");
+		expect(getSshTunnel(f.tunnel.id).status).toBe("running");
+	});
 });
 
 describe("starting a tunnel", () => {

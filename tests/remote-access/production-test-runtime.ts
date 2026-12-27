@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { type CoordinatorOptions, startCoordinator } from "../../remote-coordinator";
 import { buildPeer } from "../../scripts/webrtc-prototype";
+import { DEFAULT_REMOTE_ACCESS } from "../../server/lib/remote-access-config";
 import { createProductionRemoteBackendHarness } from "../../server/services/__tests__/remote-access-harness";
 import { RemotePeerProcess } from "../../server/services/remote-access-ipc";
 import type { RemoteBackendIdentity } from "../../shared/remote-access/application";
@@ -118,7 +119,7 @@ export async function startProductionRemoteTestRuntime(
 				statePath: join(directory, "state", "peer.json"),
 				stunUrls: [],
 				allowLocalhost: true,
-				leaseSeconds: 300,
+				leaseSeconds: DEFAULT_REMOTE_ACCESS.leaseSeconds,
 				backendIdentity: backend.identity,
 				requestPolicy: REMOTE_REQUEST_POLICY,
 			},

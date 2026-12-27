@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { getNarraforkPath } from "../../lib/narrafork-home";
 import { DEFAULT_REMOTE_ACCESS } from "../../lib/remote-access-config";
 import * as distribution from "../../lib/remote-peer-binaries";
-import { saveSettings, settings } from "../../lib/settings";
+import { getDefaults, saveSettings, settings } from "../../lib/settings";
 import { RemoteAccessRuntime } from "../remote-access-runtime";
 import { createProductionRemoteBackendHarness } from "./remote-access-harness";
 
@@ -23,6 +23,28 @@ async function until(check: () => boolean | Promise<boolean>) {
 		await new Promise((resolve) => setTimeout(resolve, 10));
 	}
 }
+
+test("new and persisted legacy leases give existing peers a 25s heartbeat without changing saved settings", async () => {
+	const installed = spyOn(distribution, "getInstalledRemotePeerBinary").mockResolvedValue(null);
+	const previous = settings.remoteAccess;
+	try {
+		const runtime = new RemoteAccessRuntime();
+		expect(getDefaults().remoteAccess?.leaseSeconds).toBe(75);
+		for (const [saved, effective] of [
+			[75, 75],
+			[300, 75],
+			[60, 60],
+			[301, 301],
+		]) {
+			settings.remoteAccess = { ...DEFAULT_REMOTE_ACCESS, leaseSeconds: saved };
+			expect((await runtime.status()).config.leaseSeconds).toBe(effective);
+			expect(settings.remoteAccess.leaseSeconds).toBe(saved);
+		}
+	} finally {
+		settings.remoteAccess = previous;
+		installed.mockRestore();
+	}
+});
 
 test("default-off startup and enabled-but-uninstalled startup never download or launch", async () => {
 	backend = createProductionRemoteBackendHarness();
@@ -62,7 +84,7 @@ test("default-off startup and enabled-but-uninstalled startup never download or 
 	}
 });
 
-test("persisted config changes wait for the old child lock to disappear before new epoch", async () => {
+test("remote peer retry and persisted config changes launch with hidden windows and piped IPC", async () => {
 	backend = createProductionRemoteBackendHarness();
 	await mkdir(getNarraforkPath("remote-access"), { mode: 0o700 });
 	const installed = spyOn(distribution, "getInstalledRemotePeerBinary").mockResolvedValue({
@@ -82,6 +104,11 @@ test("persisted config changes wait for the old child lock to disappear before n
 	) => {
 		if (command[0] !== "runtime-ipc-fixture") throw new Error("Unexpected child");
 		launches++;
+		if (launches === 1)
+			return realSpawn(
+				[process.execPath, "-e", "await Bun.stdin.stream().getReader().read(); process.exit(1);"],
+				options,
+			);
 		return realSpawn(
 			[process.execPath, join(import.meta.dir, "remote-peer-ipc-child.fixture.ts")],
 			options,
@@ -99,13 +126,15 @@ test("persisted config changes wait for the old child lock to disappear before n
 			lifecycle: backend.lifecycle,
 			readiness: backend.readiness,
 		});
+		await until(async () => (await runtime.status()).state === "backoff");
 		await until(async () => (await runtime.status()).state === "ready");
-		expect(launches).toBe(1);
+		expect(launches).toBe(2);
+		expect(await runtime.command("pair.create")).toEqual({ ok: true });
 		saveSettings({
 			...structuredClone(settings),
 			remoteAccess: { ...settings.remoteAccess, leaseSeconds: 301 },
 		});
-		await until(async () => launches === 2 && (await runtime.status()).state === "ready");
+		await until(async () => launches === 3 && (await runtime.status()).state === "ready");
 		expect((await runtime.status()).lastError).toBeNull();
 		saveSettings({
 			...structuredClone(settings),
@@ -113,8 +142,16 @@ test("persisted config changes wait for the old child lock to disappear before n
 		});
 		await stop();
 		stop = undefined;
-		expect(launches).toBe(2);
+		expect(launches).toBe(3);
 		expect((await runtime.status()).state).toBe("disabled");
+		for (const [, options] of spawn.mock.calls) {
+			expect(options).toMatchObject({
+				stdin: "pipe",
+				stdout: "pipe",
+				stderr: "pipe",
+				windowsHide: true,
+			});
+		}
 	} finally {
 		installed.mockRestore();
 		spawn.mockRestore();

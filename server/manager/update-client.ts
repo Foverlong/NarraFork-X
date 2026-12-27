@@ -14,13 +14,9 @@ export interface UpdateCheckSummary {
 	releaseInfo?: unknown;
 }
 
-export interface DownloadOutcome {
-	success: boolean;
-	version?: string;
-	/** 应用阶段需要回传的已准备更新标识。 */
-	preparedIdentity?: string;
-	error?: string;
-}
+export type DownloadOutcome =
+	| { success: true; version: string; preparedId: string }
+	| { success: false; error: string };
 
 export interface ApplyOutcome {
 	success: boolean;
@@ -122,12 +118,21 @@ export async function downloadUpdate(
 						onProgress(Math.max(0, Math.min(100, data.percent)));
 					}
 				} else if (event === "complete") {
-					outcome = {
-						success: data.success === true,
-						version: typeof data.version === "string" ? data.version : undefined,
-						preparedIdentity:
-							typeof data.preparedIdentity === "string" ? data.preparedIdentity : undefined,
-					};
+					// /apply 只接受准备包身份对象中的 SHA-256 选择器，不回传整个对象。
+					const identity = data.preparedIdentity;
+					outcome =
+						data.success === true &&
+						typeof data.version === "string" &&
+						data.version.length > 0 &&
+						identity !== null &&
+						typeof identity === "object" &&
+						"version" in identity &&
+						identity.version === data.version &&
+						"id" in identity &&
+						typeof identity.id === "string" &&
+						/^[a-f0-9]{64}$/.test(identity.id)
+							? { success: true, version: data.version, preparedId: identity.id }
+							: { success: false, error: "Invalid prepared update identity" };
 				} else if (event === "error") {
 					streamError = typeof data.error === "string" ? data.error : "download failed";
 				}
@@ -146,13 +151,13 @@ export async function applyUpdate(
 	baseUrl: string,
 	token: string,
 	version: string | undefined,
-	preparedIdentity: string,
+	preparedId: string,
 ): Promise<ApplyOutcome> {
 	try {
 		const response = await managerFetch(`${baseUrl}/api/update/apply`, {
 			method: "POST",
 			headers: authHeaders(token, { "content-type": "application/json" }),
-			body: JSON.stringify({ version, preparedId: preparedIdentity }),
+			body: JSON.stringify({ version, preparedId }),
 			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
 		});
 		const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;

@@ -12,6 +12,7 @@ interface ShellMessage {
 	type?: unknown;
 	token?: unknown;
 	shellNonce?: unknown;
+	frameId?: unknown;
 }
 
 export class NarraForkPanel {
@@ -34,14 +35,14 @@ export class NarraForkPanel {
 		endpoint: BackendEndpoint,
 		tokens: TokenStore,
 		output: vscode.OutputChannel,
-		options: { forceReload?: boolean } = {},
+		options: { forceReload?: boolean; isCurrent?: () => boolean } = {},
 	): Promise<NarraForkPanel> {
 		if (NarraForkPanel.current) {
 			const existing = NarraForkPanel.current;
 			existing.panel.reveal(vscode.ViewColumn.Active);
 			const endpointChanged = existing.origin !== endpoint.origin;
 			if (options.forceReload || endpointChanged) {
-				await existing.load(endpoint);
+				await existing.load(endpoint, options.isCurrent);
 			}
 			return existing;
 		}
@@ -65,7 +66,7 @@ export class NarraForkPanel {
 
 		const instance = new NarraForkPanel(panel, tokens, output);
 		NarraForkPanel.current = instance;
-		await instance.load(endpoint);
+		await instance.load(endpoint, options.isCurrent);
 		return instance;
 	}
 
@@ -75,8 +76,8 @@ export class NarraForkPanel {
 
 	private readonly disposables: vscode.Disposable[] = [];
 	private origin: string | null = null;
-	private shellReady = false;
-	private pendingBootstrap = false;
+	private bootstrapGeneration = 0;
+	private readingFrame: string | undefined;
 	private loadGeneration = 0;
 	private shellNonce = "";
 	private disposed = false;
@@ -95,20 +96,17 @@ export class NarraForkPanel {
 	}
 
 	/** (Re)point the panel at `endpoint` and render a fresh shell. */
-	async load(endpoint: BackendEndpoint): Promise<void> {
+	async load(endpoint: BackendEndpoint, isCurrent?: () => boolean): Promise<void> {
 		const generation = ++this.loadGeneration;
-		this.origin = endpoint.origin;
-		this.shellNonce = generateNonce();
-		this.shellReady = false;
-		this.pendingBootstrap = false;
 		const baseUrl = await resolveWebviewBaseUrl(endpoint.origin);
-		if (this.disposed || generation !== this.loadGeneration) return;
+		if (this.disposed || generation !== this.loadGeneration || isCurrent?.() === false) return;
 		// The BACKEND origin keys the token, not the webview-reachable one: the latter is
 		// a code-server proxy URL that varies with how the editor is reached, while the
 		// session belongs to the backend.
 		this.origin = endpoint.origin;
-		this.shellReady = false;
-		this.pendingBootstrap = true;
+		this.shellNonce = generateNonce();
+		this.readingFrame = undefined;
+		this.bootstrapGeneration++;
 
 		const baseOrigin = originOf(baseUrl);
 		this.panel.webview.html = renderShellHtml({
@@ -137,22 +135,26 @@ export class NarraForkPanel {
 	 */
 	async signOut(): Promise<void> {
 		const origin = this.origin;
-		const generation = this.loadGeneration;
+		const shellNonce = this.shellNonce;
+		this.bootstrapGeneration++;
+		this.readingFrame = undefined;
 		if (origin) await this.tokens.clear(origin);
-		if (this.disposed || generation !== this.loadGeneration) return;
+		if (this.disposed || shellNonce !== this.shellNonce) return;
 		this.panel.webview.postMessage({ type: "narrafork.sign-out", shellNonce: this.shellNonce });
 	}
 
 	private async onShellMessage(message: ShellMessage): Promise<void> {
 		if (this.disposed || !this.shellNonce || message?.shellNonce !== this.shellNonce) return;
 		if (message?.type === "narrafork.shell-ready") {
-			this.shellReady = true;
-			if (this.pendingBootstrap) await this.sendBootstrap();
+			const frameId = typeof message.frameId === "string" ? message.frameId : "";
+			if (this.readingFrame !== frameId) await this.sendBootstrap(frameId);
 			return;
 		}
 
 		if (message?.type === "narrafork.token-changed") {
 			if (!this.origin) return;
+			this.bootstrapGeneration++;
+			this.readingFrame = undefined;
 			if (message.token === null) {
 				await this.tokens.clear(this.origin);
 				this.output.appendLine("[panel] session token cleared by the app");
@@ -169,26 +171,25 @@ export class NarraForkPanel {
 		}
 	}
 
-	private async sendBootstrap(): Promise<void> {
-		if (!this.shellReady || !this.origin) return;
-		this.pendingBootstrap = false;
-		const origin = this.origin;
-		const generation = this.loadGeneration;
+	private async sendBootstrap(frameId: string): Promise<void> {
+		if (!this.origin) return;
+		this.readingFrame = frameId;
+		const generation = ++this.bootstrapGeneration;
 		const shellNonce = this.shellNonce;
-		const token = await this.tokens.read(origin);
-		if (
-			this.disposed ||
-			generation !== this.loadGeneration ||
-			origin !== this.origin ||
-			shellNonce !== this.shellNonce
-		)
+		const token = await this.tokens.read(this.origin).catch(() => {
+			this.output.appendLine("[panel] stored session unavailable");
+			return undefined;
+		});
+		if (this.disposed || generation !== this.bootstrapGeneration || shellNonce !== this.shellNonce)
 			return;
+		this.readingFrame = undefined;
 		// Sent even when absent, so the SPA can stop waiting and render its login form
 		// rather than sitting on a spinner for a handshake that will never arrive.
 		this.panel.webview.postMessage({
 			type: "narrafork.bootstrap",
 			token: token ?? null,
 			shellNonce,
+			...(frameId ? { frameId } : {}),
 		});
 	}
 

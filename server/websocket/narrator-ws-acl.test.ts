@@ -18,13 +18,16 @@
  *    approve it, because the id was all the handler asked for.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
+import { eq } from "drizzle-orm";
 import { cleanDb } from "../../tests/setup";
 import {
 	aclGrants,
+	chatRoomMembers,
 	chatRooms,
 	narratorMessages,
 	narrators,
 	narratorToolCalls,
+	projects,
 	users,
 } from "../db/schema";
 import {
@@ -38,8 +41,11 @@ await ready;
 const realDbModule = { ...(await import("../db")) };
 mock.module("../db", () => ({ db, sqlite }));
 
+const { eventBus } = await import("../lib/event-bus");
 const {
+	broadcastToChatRoom,
 	broadcastToNarrator,
+	getChatRoomSubscriberUserIds,
 	getNarratorConnections,
 	handleNarratorWS,
 	pauseNarratorSubscriptions,
@@ -75,7 +81,9 @@ function openWs(options: { userId?: string; userRole?: string } = {}) {
 			userRole: options.userRole,
 		},
 		send(payload: string) {
-			sent.push(JSON.parse(payload) as SentMessage);
+			// Access events independently schedule this data-free, server-wide timer.
+			const frame = JSON.parse(payload) as SentMessage;
+			if (frame.type !== "execution_devices_changed") sent.push(frame);
 		},
 	} as unknown as FakeNarratorWS;
 	handleNarratorWS.open(ws);
@@ -352,6 +360,7 @@ describe("narrator subscription async boundaries", () => {
 afterEach(async () => {
 	for (const ws of openedConnections.splice(0)) handleNarratorWS.close(ws);
 	getNarratorConnections().clear();
+	await drainNarratorWsReadTasks({ deadlineAt: Date.now() + 5000 });
 	await drainRuntimeTestWork();
 	cleanDb(sqlite);
 });
@@ -573,6 +582,384 @@ describe("chat subscribe acknowledgment", () => {
 			expect(sent.some((frame) => frame.type === "error")).toBe(true);
 		} finally {
 			gate.mockRestore();
+		}
+	});
+});
+
+describe("live access changes", () => {
+	const narratorId = "shared-session";
+	const roomId = "shared-room";
+	const projectId = "shared-project";
+	const notice = { type: "chat:message_deleted", roomId, messageId: "removed" } as const;
+	const frame = { type: "sync_ok", narratorId, version: 17 } as const;
+	const drain = () => drainNarratorWsReadTasks({ deadlineAt: Date.now() + 5000 });
+	const changed = () =>
+		eventBus.emit({ type: "narrator:access_changed", narratorId, reason: "unshared" });
+	const broadcast = () => {
+		broadcastToNarrator(narratorId, frame);
+		broadcastToChatRoom(roomId, notice);
+	};
+
+	beforeEach(() => {
+		seedNarrator(narratorId, "private");
+		grantRead(narratorId, VIEWER);
+		db.insert(chatRooms).values({ id: roomId, kind: "narrator", narratorId, createdAt: NOW }).run();
+	});
+
+	async function join(userId: string, chatOnly = false) {
+		const socket = openWs({ userId });
+		if (!chatOnly)
+			await handleNarratorWS.message(socket.ws, { type: "subscribe", narratorIds: [narratorId] });
+		await handleNarratorWS.message(socket.ws, {
+			type: "chat_subscribe",
+			roomIds: [roomId],
+			requestId: "original",
+		});
+		expect(socket.ws.data.subscribedChatRooms.has(roomId)).toBe(true);
+		socket.sent.length = 0;
+		return socket;
+	}
+
+	it("fences both streams synchronously, including chat-only subscribers, then restores allowed readers", async () => {
+		const viewer = await join(VIEWER);
+		const owner = await join(OWNER);
+		const discussion = await join(VIEWER, true);
+		viewer.ws.data.catchingUpNarrators.set(narratorId, 1);
+		viewer.ws.data.catchUpBuffers.set(narratorId, createCatchUpBuffer());
+		db.delete(aclGrants).run();
+		changed();
+		broadcast();
+		expect(viewer.ws.data.catchUpBuffers.size).toBe(0);
+		expect(viewer.ws.data.catchingUpNarrators.size).toBe(0);
+		expect(getChatRoomSubscriberUserIds(roomId).size).toBe(0);
+		for (const { sent } of [owner, viewer, discussion]) {
+			expect(sent).not.toContainEqual(frame);
+			expect(sent).not.toContainEqual(notice);
+		}
+		await drain();
+		expect(viewer.sent).toContainEqual({ type: "subscribe_denied", narratorId });
+		expect(owner.sent).toContainEqual({ type: "full_reload", narratorId });
+		expect(owner.sent).toContainEqual(
+			expect.objectContaining({ type: "narrator_access_changed", narratorId }),
+		);
+		expect([...getChatRoomSubscriberUserIds(roomId)]).toEqual([OWNER]);
+		broadcast();
+		expect(owner.sent).toContainEqual(frame);
+		expect(owner.sent).toContainEqual(notice);
+		for (const { ws, sent } of [viewer, discussion]) {
+			expect(ws.data.subscribedNarrators.size).toBe(0);
+			expect(ws.data.subscribedChatRooms.size).toBe(0);
+			expect(sent).toContainEqual({
+				type: "chat:subscription_denied",
+				roomId,
+				requestId: "original",
+				status: 403,
+			});
+			expect(sent).not.toContainEqual(frame);
+			expect(sent).not.toContainEqual(notice);
+		}
+	});
+
+	for (const reason of ["members_changed", "visibility_changed"] as const) {
+		it(`rechecks both subscriptions on project ${reason} even without user-targeted hints`, async () => {
+			db.insert(projects)
+				.values({
+					id: projectId,
+					name: "Project",
+					ownerUserId: OWNER,
+					visibility: reason === "members_changed" ? "private" : "public",
+					createdAt: NOW,
+					updatedAt: NOW,
+				})
+				.run();
+			db.update(narrators)
+				.set({ contextProjectId: projectId })
+				.where(eq(narrators.id, narratorId))
+				.run();
+			if (reason === "members_changed") {
+				db.insert(aclGrants)
+					.values({
+						id: "membership",
+						scopeType: "project",
+						scopeId: projectId,
+						principalType: "user",
+						principalId: VIEWER,
+						capability: "read",
+						createdAt: NOW,
+					})
+					.run();
+			}
+			const viewer = await join(VIEWER);
+			const owner = await join(OWNER);
+			db.insert(chatRooms).values({ id: "dm", kind: "dm", dmKey: "dm", createdAt: NOW }).run();
+			db.insert(chatRoomMembers)
+				.values({ id: "member", roomId: "dm", userId: VIEWER, joinedAt: NOW })
+				.run();
+			await handleNarratorWS.message(viewer.ws, { type: "chat_subscribe", roomIds: ["dm"] });
+			if (reason === "members_changed")
+				db.delete(aclGrants).where(eq(aclGrants.id, "membership")).run();
+			else
+				db.update(projects).set({ visibility: "private" }).where(eq(projects.id, projectId)).run();
+			eventBus.emit({ type: "project:access_changed", projectId, reason });
+			broadcast();
+			const dm = { ...notice, roomId: "dm" };
+			broadcastToChatRoom("dm", dm);
+			expect(viewer.sent).toContainEqual(dm);
+			await drain();
+			broadcast();
+			expect(viewer.ws.data.subscribedNarrators.size).toBe(0);
+			expect([...viewer.ws.data.subscribedChatRooms]).toEqual(["dm"]);
+			expect(viewer.sent).not.toContainEqual(frame);
+			expect(viewer.sent).not.toContainEqual(notice);
+			expect(owner.sent.filter((item) => item.type === frame.type)).toEqual([frame]);
+			expect(owner.sent.filter((item) => item.type === notice.type)).toEqual([notice]);
+		});
+	}
+
+	it("a root change reaches a delegated session without disturbing an unrelated stream", async () => {
+		seedNarrator("child", "private");
+		seedNarrator("other", "public");
+		db.update(narrators)
+			.set({ type: "subagent", aclRootNarratorId: narratorId })
+			.where(eq(narrators.id, "child"))
+			.run();
+		const { ws, sent } = openWs({ userId: VIEWER });
+		await handleNarratorWS.message(ws, { type: "subscribe", narratorIds: ["child", "other"] });
+		expect(ws.data.subscribedNarrators.has("child")).toBe(true);
+		db.delete(aclGrants).run();
+		changed();
+		for (const id of ["child", "other"]) broadcastToNarrator(id, { ...frame, narratorId: id });
+		await drain();
+		expect([...ws.data.subscribedNarrators]).toEqual(["other"]);
+		expect(sent).toContainEqual({ ...frame, narratorId: "other" });
+		expect(sent).not.toContainEqual({ ...frame, narratorId: "child" });
+	});
+
+	it("a superseding access event retires a delayed verdict without lifting a session pause", async () => {
+		const { ws, sent } = await join(VIEWER);
+		pauseNarratorSubscriptions(ws, true);
+		const entered = gate<void>();
+		const verdict = gate<boolean>();
+		const access = spyOn(narratorAcl, "canReadNarrator").mockImplementationOnce(async () => {
+			entered.resolve();
+			return verdict.promise;
+		});
+		const pending = revalidateNarratorSubscriptions(ws, () => true);
+		try {
+			await entered.promise;
+			db.delete(aclGrants).run();
+			changed();
+			await drain();
+			broadcast();
+			verdict.resolve(true);
+			await pending;
+			broadcast();
+			expect(sent).not.toContainEqual(frame);
+			expect(sent).not.toContainEqual(notice);
+			expect(sent).not.toContainEqual({ type: "full_reload", narratorId });
+			expect(ws.data.subscribedNarrators.size + ws.data.subscribedChatRooms.size).toBe(0);
+		} finally {
+			verdict.resolve(false);
+			await pending;
+			access.mockRestore();
+		}
+	});
+
+	for (const action of ["close", "replace", "change-again"] as const) {
+		it(`ignores retired live verdicts after ${action}`, async () => {
+			const { ws, sent } = await join(VIEWER);
+			const entered = gate<void>();
+			const verdict = gate<boolean>();
+			const access = spyOn(narratorAcl, "canReadNarrator").mockImplementationOnce(async () => {
+				entered.resolve();
+				return verdict.promise;
+			});
+			try {
+				changed();
+				await entered.promise;
+				broadcast();
+				expect(sent).toEqual([]);
+				if (action === "close") handleNarratorWS.close(ws);
+				if (action === "replace") {
+					await handleNarratorWS.message(ws, { type: "unsubscribe", narratorIds: [narratorId] });
+					await handleNarratorWS.message(ws, { type: "chat_unsubscribe", roomIds: [roomId] });
+					await handleNarratorWS.message(ws, { type: "subscribe", narratorIds: [narratorId] });
+					await handleNarratorWS.message(ws, {
+						type: "chat_subscribe",
+						roomIds: [roomId],
+						requestId: "replacement",
+					});
+				}
+				if (action === "change-again") {
+					db.delete(aclGrants).run();
+					changed();
+					broadcast();
+					expect(sent).toEqual([]);
+				}
+				sent.length = 0;
+				verdict.resolve(action === "change-again");
+				await drain();
+				if (action !== "change-again") expect(sent).toEqual([]);
+				broadcast();
+				const live = action === "replace";
+				expect(ws.data.subscribedNarrators.has(narratorId)).toBe(live);
+				expect(getChatRoomSubscriberUserIds(roomId).has(VIEWER)).toBe(live);
+				expect(sent.some((item) => item.type === frame.type)).toBe(live);
+				expect(sent.some((item) => item.type === notice.type)).toBe(live);
+			} finally {
+				verdict.resolve(false);
+				await drain();
+				access.mockRestore();
+			}
+		});
+	}
+
+	it("rechecks an in-flight first subscribe and chat join rather than committing an old grant", async () => {
+		const { ws, sent } = openWs({ userId: VIEWER });
+		const entered = gate<void>();
+		const verdict = gate<boolean>();
+		const chat = await import("../services/chat-service");
+		const room = await chat.assertCanRead(roomId, VIEWER);
+		const chatEntered = gate<void>();
+		const chatVerdict = gate<typeof room>();
+		const access = spyOn(narratorAcl, "canReadNarrator").mockImplementationOnce(async () => {
+			entered.resolve();
+			return verdict.promise;
+		});
+		const read = spyOn(chat, "assertCanRead").mockImplementationOnce(async () => {
+			chatEntered.resolve();
+			return chatVerdict.promise;
+		});
+		const pending = Promise.all([
+			handleNarratorWS.message(ws, {
+				type: "subscribe",
+				narratorIds: [narratorId],
+				requestId: "start",
+			}),
+			handleNarratorWS.message(ws, {
+				type: "chat_subscribe",
+				roomIds: [roomId],
+				requestId: "start",
+			}),
+		]);
+		try {
+			await Promise.all([entered.promise, chatEntered.promise]);
+			db.delete(aclGrants).run();
+			changed();
+			verdict.resolve(true);
+			chatVerdict.resolve(room);
+			await pending;
+			expect(sent).toContainEqual({ type: "subscribe_denied", narratorId, requestId: "start" });
+			expect(sent).toContainEqual({
+				type: "chat:subscription_denied",
+				roomId,
+				requestId: "start",
+				status: 403,
+			});
+			expect(ws.data.subscribedNarrators.size + ws.data.subscribedChatRooms.size).toBe(0);
+		} finally {
+			verdict.resolve(false);
+			chatVerdict.resolve(room);
+			await pending;
+			access.mockRestore();
+			read.mockRestore();
+		}
+	});
+
+	it("does not ACK a retired tail read after a discussion-only revocation", async () => {
+		const { ws, sent } = openWs({ userId: VIEWER });
+		const chat = await import("../services/chat-service");
+		const entered = gate<void>();
+		const tail = gate<number>();
+		const read = spyOn(chat, "readChatTailSeq").mockImplementationOnce(async () => {
+			entered.resolve();
+			return tail.promise;
+		});
+		const pending = handleNarratorWS.message(ws, {
+			type: "chat_subscribe",
+			roomIds: [roomId],
+			requestId: "tail",
+		});
+		try {
+			await entered.promise;
+			db.delete(aclGrants).run();
+			changed();
+			broadcast();
+			await drain();
+			tail.resolve(42);
+			await pending;
+			expect(sent).toEqual([
+				{ type: "chat:subscription_denied", roomId, requestId: "tail", status: 403 },
+			]);
+			expect(getChatRoomSubscriberUserIds(roomId).size).toBe(0);
+		} finally {
+			tail.resolve(42);
+			await pending;
+			read.mockRestore();
+		}
+	});
+
+	it("reserves pending chat slots and releases them on unsubscribe", async () => {
+		const { ws, sent } = openWs({ userId: OWNER });
+		for (let i = 0; i < 49; i++) ws.data.subscribedChatRooms.add(`occupied-${i}`);
+		const chat = await import("../services/chat-service");
+		const room = await chat.assertCanRead(roomId, OWNER);
+		const entered = gate<void>();
+		const verdict = gate<typeof room>();
+		const read = spyOn(chat, "assertCanRead").mockImplementationOnce(async () => {
+			entered.resolve();
+			return verdict.promise;
+		});
+		const pending = handleNarratorWS.message(ws, { type: "chat_subscribe", roomIds: ["pending"] });
+		try {
+			await entered.promise;
+			await handleNarratorWS.message(ws, { type: "chat_subscribe", roomIds: [roomId] });
+			expect(sent).toContainEqual({
+				type: "error",
+				message: "Too many chat room subscriptions on one connection",
+			});
+			await handleNarratorWS.message(ws, { type: "chat_unsubscribe", roomIds: ["pending"] });
+			await handleNarratorWS.message(ws, { type: "chat_subscribe", roomIds: [roomId] });
+			verdict.resolve(room);
+			await pending;
+			expect(ws.data.subscribedChatRooms.size).toBe(50);
+			expect([...getChatRoomSubscriberUserIds(roomId)]).toEqual([OWNER]);
+			expect(getChatRoomSubscriberUserIds("pending").size).toBe(0);
+		} finally {
+			verdict.resolve(room);
+			await pending;
+			read.mockRestore();
+		}
+	});
+
+	it("clears subscriptions on a failed recovery send without waiting for close", async () => {
+		const { ws } = await join(OWNER);
+		ws.send = () => {
+			throw new Error("closed");
+		};
+		changed();
+		await drain();
+		expect(getNarratorConnections().has(ws)).toBe(false);
+		expect(getChatRoomSubscriberUserIds(roomId).size).toBe(0);
+		expect(ws.data.subscribedNarrators.size + ws.data.subscribedChatRooms.size).toBe(0);
+	});
+
+	it("fails closed on unreadable ACL storage and releases both slots", async () => {
+		const { ws, sent } = await join(VIEWER);
+		const access = spyOn(narratorAcl, "canReadNarrator").mockRejectedValue(
+			new Error("unavailable"),
+		);
+		try {
+			changed();
+			await drain();
+			broadcast();
+			expect(ws.data.subscribedNarrators.size + ws.data.subscribedChatRooms.size).toBe(0);
+			expect(getChatRoomSubscriberUserIds(roomId).size).toBe(0);
+			expect(sent).not.toContainEqual(frame);
+			expect(sent).not.toContainEqual(notice);
+			expect(sent.some((item) => item.type === "error")).toBe(true);
+		} finally {
+			access.mockRestore();
 		}
 	});
 });

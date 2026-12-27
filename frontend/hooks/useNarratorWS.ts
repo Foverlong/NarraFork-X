@@ -2111,8 +2111,10 @@ export function useNarratorWS(
 		});
 	}, []);
 
+	// Bound to the panels' reconnect buttons: the user asked, so try even when the
+	// browser claims to be offline.
 	const reconnect = useCallback(() => {
-		narratorWSManager.reconnect();
+		narratorWSManager.reconnect({ manual: true });
 	}, []);
 
 	return useMemo(
@@ -2322,8 +2324,10 @@ export function useNarratorsListWS(
 		};
 	}, []);
 
+	// Bound to the panels' reconnect buttons: the user asked, so try even when the
+	// browser claims to be offline.
 	const reconnect = useCallback(() => {
-		narratorWSManager.reconnect();
+		narratorWSManager.reconnect({ manual: true });
 	}, []);
 
 	return useMemo(

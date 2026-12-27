@@ -37,6 +37,13 @@ export class RedactionWorkerError extends Error {
 	}
 }
 
+export function mappingBudgetExceeded(): RedactionWorkerError {
+	return new RedactionWorkerError(
+		"REDACTION_BUDGET_EXCEEDED",
+		"Redaction restoration map exceeds its budget",
+	);
+}
+
 /** Count without stringify/clone; reject over-budget and non-data payloads before IPC. */
 export function redactionPayloadBytes(value: unknown, maximum: number): number {
 	let bytes = 0;

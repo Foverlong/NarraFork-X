@@ -53,6 +53,10 @@ let discoveryGeneration = 0;
  * it and must say why nothing happened.
  */
 async function findBackend(notifyOnFailure: boolean): Promise<BackendEndpoint | undefined> {
+	// A command issued during debounce already probes the current setting. Do not let
+	// the pending passive probe supersede that explicit command a moment later.
+	if (configChangeTimer) clearTimeout(configChangeTimer);
+	configChangeTimer = undefined;
 	const generation = ++discoveryGeneration;
 	/** True once a newer discovery has started; this one must then stay silent. */
 	const superseded = () => generation !== discoveryGeneration;
@@ -61,7 +65,7 @@ async function findBackend(notifyOnFailure: boolean): Promise<BackendEndpoint | 
 	const result = await discoverBackend({ configuredUrl: configuredServerUrl() });
 
 	if (result.ok) {
-		if (superseded()) return result.endpoint;
+		if (superseded()) return undefined;
 		lastEndpoint = result.endpoint;
 		statusBar?.render({ kind: "connected", endpoint: result.endpoint });
 		output?.appendLine(
@@ -106,13 +110,16 @@ async function openPanel(
 	tokens: TokenStore,
 	options: { forceReload?: boolean } = {},
 ): Promise<void> {
-	const endpoint = lastEndpoint ?? (await findBackend(true));
-	if (!endpoint) return;
+	const pending = options.forceReload || !lastEndpoint ? findBackend(true) : undefined;
+	const generation = discoveryGeneration;
+	const endpoint = pending ? await pending : lastEndpoint;
+	const isCurrent = () => generation === discoveryGeneration && endpoint === lastEndpoint;
+	if (!endpoint || !isCurrent()) return;
 	try {
 		// biome-ignore lint/style/noNonNullAssertion: output is created in activate()
-		await NarraForkPanel.createOrShow(endpoint, tokens, output!, options);
+		await NarraForkPanel.createOrShow(endpoint, tokens, output!, { ...options, isCurrent });
 	} catch (err) {
-		await reportPanelFailure(err, endpoint);
+		if (isCurrent()) await reportPanelFailure(err, endpoint);
 	}
 }
 
@@ -164,9 +171,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		vscode.commands.registerCommand("narrafork.reconnect", async () => {
 			// Re-discover rather than reusing the cached endpoint: "reconnect" exists for the
 			// case where the backend moved or was restarted.
-			const endpoint = await findBackend(true);
-			if (!endpoint) return;
-			lastEndpoint = endpoint;
 			// `forceReload` is deliberate here and only here: reconnecting means discarding the
 			// current view (streaming output, unsent input) to re-establish the connection,
 			// which is what the user asked for. Plain "Open Panel" must not do that.
@@ -181,8 +185,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			);
 		}),
 		vscode.commands.registerCommand("narrafork.openInBrowser", async () => {
-			const endpoint = lastEndpoint ?? (await findBackend(true));
-			if (!endpoint) return;
+			const pending = lastEndpoint ? undefined : findBackend(true);
+			const generation = discoveryGeneration;
+			const endpoint = pending ? await pending : lastEndpoint;
+			if (!endpoint || endpoint !== lastEndpoint || generation !== discoveryGeneration) return;
 			// `openExternal` performs the same `asExternalUri` resolution internally, so the
 			// browser gets a URL that works from wherever the editor is being used.
 			await vscode.env.openExternal(vscode.Uri.parse(endpoint.origin));
@@ -197,6 +203,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		// command re-discovers.
 		vscode.workspace.onDidChangeConfiguration((event) => {
 			if (!event.affectsConfiguration("narrafork.serverUrl")) return;
+			discoveryGeneration++;
 			lastEndpoint = undefined;
 			if (configChangeTimer) clearTimeout(configChangeTimer);
 			configChangeTimer = setTimeout(() => {
@@ -207,14 +214,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		// Cancel a pending probe on deactivation, so it cannot fire into a disposed
 		// status bar after the extension host has torn this extension down.
 		new vscode.Disposable(() => {
+			discoveryGeneration++;
+			lastEndpoint = undefined;
 			if (configChangeTimer) clearTimeout(configChangeTimer);
 			configChangeTimer = undefined;
 		}),
 	);
 
-	await findBackend(false);
+	const activation = findBackend(false);
+	const generation = discoveryGeneration;
+	await activation;
 
-	if (vscode.workspace.getConfiguration("narrafork").get<boolean>("openOnStartup", false)) {
+	if (
+		generation === discoveryGeneration &&
+		vscode.workspace.getConfiguration("narrafork").get<boolean>("openOnStartup", false)
+	) {
 		await openPanel(tokens);
 	}
 }

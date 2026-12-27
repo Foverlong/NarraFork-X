@@ -2,8 +2,8 @@
  * Configuration management for the update server.
  * Reads/writes config.json, auto-generates on first run.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import * as fs from "node:fs";
+import { dirname, resolve } from "node:path";
 import type { ServerConfig, TokenRecord } from "../types";
 import { nanoid } from "./id";
 import { logger } from "./logger";
@@ -35,11 +35,34 @@ let currentConfig: ServerConfig = { ...DEFAULT_CONFIG };
  */
 let tokenHashMap = new Map<string, TokenRecord>();
 
-function rebuildTokenHashMap(): void {
-	tokenHashMap = new Map();
-	for (const record of currentConfig.tokens) {
-		tokenHashMap.set(record.tokenHash, record);
+function writeConfigAtomically(path: string, config: ServerConfig): void {
+	const temporary = `${path}.${crypto.randomUUID()}.tmp`;
+	const fd = fs.openSync(temporary, "wx", 0o600);
+	try {
+		try {
+			fs.writeFileSync(fd, JSON.stringify(config, null, "\t"), "utf8");
+			fs.fsyncSync(fd);
+		} finally {
+			fs.closeSync(fd);
+		}
+		fs.renameSync(temporary, path);
+	} catch (error) {
+		try {
+			fs.unlinkSync(temporary);
+		} catch {
+			// Preserve the original persistence error.
+		}
+		throw error;
 	}
+}
+
+/** Prepare both snapshots before replacing the file; publish neither if persistence fails. */
+function installConfig(path: string, config: ServerConfig, persist: boolean): void {
+	const tokens = new Map(config.tokens.map((record) => [record.tokenHash, record] as const));
+	if (persist) writeConfigAtomically(path, config);
+	configPath = path;
+	currentConfig = config;
+	tokenHashMap = tokens;
 }
 
 /**
@@ -71,18 +94,17 @@ function generateTokenString(): string {
  * Initialize configuration. Creates config.json with admin token on first run.
  */
 export async function initConfig(path: string): Promise<{ adminToken?: string }> {
-	configPath = resolve(path);
-	const dir = resolve(path, "..");
-	if (!existsSync(dir)) {
-		mkdirSync(dir, { recursive: true });
+	const resolved = resolve(path);
+	let raw: string | undefined;
+	try {
+		raw = fs.readFileSync(resolved, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 	}
-
-	if (existsSync(configPath)) {
-		const raw = readFileSync(configPath, "utf-8");
+	if (raw !== undefined) {
 		const parsed = JSON.parse(raw) as Partial<ServerConfig>;
-		currentConfig = { ...DEFAULT_CONFIG, ...parsed };
-		rebuildTokenHashMap();
-		logger.info("Config loaded", { path: configPath });
+		installConfig(resolved, { ...DEFAULT_CONFIG, ...parsed }, false);
+		logger.info("Config loaded", { path: resolved });
 		return {};
 	}
 
@@ -98,9 +120,8 @@ export async function initConfig(path: string): Promise<{ adminToken?: string }>
 		createdAt: new Date().toISOString(),
 	};
 
-	currentConfig = { ...DEFAULT_CONFIG, tokens: [adminRecord] };
-	rebuildTokenHashMap();
-	saveConfig();
+	fs.mkdirSync(dirname(resolved), { recursive: true });
+	installConfig(resolved, { ...DEFAULT_CONFIG, tokens: [adminRecord] }, true);
 
 	logger.info("Config created with admin token", { path: configPath });
 	return { adminToken: adminTokenPlain };
@@ -110,7 +131,7 @@ export async function initConfig(path: string): Promise<{ adminToken?: string }>
  * Save current config to disk.
  */
 export function saveConfig(): void {
-	writeFileSync(configPath, JSON.stringify(currentConfig, null, "\t"), "utf-8");
+	writeConfigAtomically(configPath, currentConfig);
 }
 
 /**
@@ -136,9 +157,7 @@ export async function addToken(
 		role,
 		createdAt: new Date().toISOString(),
 	};
-	currentConfig.tokens.push(record);
-	rebuildTokenHashMap();
-	saveConfig();
+	installConfig(configPath, { ...currentConfig, tokens: [...currentConfig.tokens, record] }, true);
 	return { id: record.id, token: plain };
 }
 
@@ -146,14 +165,10 @@ export async function addToken(
  * Remove a token by ID.
  */
 export function removeToken(id: string): boolean {
-	const before = currentConfig.tokens.length;
-	currentConfig.tokens = currentConfig.tokens.filter((t) => t.id !== id);
-	if (currentConfig.tokens.length < before) {
-		rebuildTokenHashMap();
-		saveConfig();
-		return true;
-	}
-	return false;
+	const tokens = currentConfig.tokens.filter((t) => t.id !== id);
+	if (tokens.length === currentConfig.tokens.length) return false;
+	installConfig(configPath, { ...currentConfig, tokens }, true);
+	return true;
 }
 
 /**

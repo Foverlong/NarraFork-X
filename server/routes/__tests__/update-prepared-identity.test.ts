@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, mock, test } from "bun:test";
 import { Hono, type MiddlewareHandler } from "hono";
 import type { PreparedUpdateIdentity } from "../../../shared/update-identity";
+import { applyUpdate, downloadUpdate } from "../../manager/update-client";
 
 const preparedId = "a".repeat(64);
 const preparedIdentity: PreparedUpdateIdentity = {
@@ -189,6 +190,28 @@ describe("prepared identity route boundary", () => {
 		expect(response.status).toBe(200);
 		expect(statusVersions).toEqual([preparedIdentity.version]);
 		expect((await response.json()).preparedIdentity).toEqual(preparedIdentity);
+	});
+
+	test("native manager passes the download SSE selector to the real apply route", async () => {
+		const original = globalThis.fetch;
+		const base = "http://127.0.0.1:7779";
+		globalThis.fetch = (async (url: string, init?: RequestInit) =>
+			app.request(url.slice(`${base}/api`.length), init)) as unknown as typeof fetch;
+		try {
+			const result = await downloadUpdate(
+				base,
+				"fixture",
+				{ version: preparedIdentity.version },
+				() => {},
+			);
+			if (!result.success) throw new Error(result.error);
+			expect(await applyUpdate(base, "fixture", result.version, result.preparedId)).toEqual({
+				success: true,
+			});
+			expect(applies).toEqual([{ targetVersion: preparedIdentity.version, preparedId }]);
+		} finally {
+			globalThis.fetch = original;
+		}
 	});
 
 	test("download completion exposes the same verified selector used by apply", async () => {

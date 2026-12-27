@@ -1,6 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import { api } from "../lib/api";
+import { getAuthSnapshot } from "../lib/api/client";
+import { useNarratorUiScope } from "./useNarratorUiSummary";
 
 const TERMINAL_VIEW_STATE_QUERY_GC_TIME_MS = 60_000;
 
@@ -10,49 +12,106 @@ interface ViewState {
 	panelAssignments: Record<string, string | string[]> | null;
 }
 
-export function useTerminalViewState(opts: { narratorId?: string }) {
-	const qc = useQueryClient();
-	const debounceRef = useRef<ReturnType<typeof setTimeout>>(undefined);
+type ViewKey = readonly ["terminalViewState", { narratorId?: string }, number];
+interface ViewSave {
+	key: ViewKey;
+	patch: Partial<ViewState>;
+}
 
-	const query = useQuery({
-		queryKey: ["terminalViewState", opts],
-		queryFn: () => api.getTerminalViewState(opts),
-		enabled: !!opts.narratorId,
+function requireGeneration(generation: number) {
+	if (getAuthSnapshot().generation !== generation)
+		throw new DOMException("Session changed", "AbortError");
+}
+
+export function useTerminalViewState({ narratorId }: { narratorId?: string }) {
+	const qc = useQueryClient();
+	const { generation, hasToken } = useNarratorUiScope();
+	const queryKey = useMemo<ViewKey>(
+		() => ["terminalViewState", { narratorId }, generation],
+		[narratorId, generation],
+	);
+	const batch = useRef<{
+		key: ViewKey;
+		patch?: Partial<ViewState>;
+		timer?: ReturnType<typeof setTimeout>;
+	} | null>(null);
+
+	const query = useQuery<ViewState>({
+		queryKey,
+		queryFn: () => {
+			requireGeneration(generation);
+			return api.getTerminalViewState({ narratorId });
+		},
+		enabled: hasToken && !!narratorId,
 		gcTime: TERMINAL_VIEW_STATE_QUERY_GC_TIME_MS,
 	});
 
-	const mutation = useMutation({
-		mutationFn: (data: Partial<ViewState>) => api.updateTerminalViewState({ ...opts, ...data }),
-		onSuccess: () => qc.invalidateQueries({ queryKey: ["terminalViewState", opts] }),
+	const { mutate } = useMutation({
+		mutationKey: queryKey,
+		// Serialize consecutive batches; the last edit must win even on a slow connection.
+		scope: { id: JSON.stringify(queryKey) },
+		mutationFn: ({ key, patch }: ViewSave) => {
+			requireGeneration(key[2]);
+			return api.updateTerminalViewState({ ...key[1], ...patch });
+		},
+		onSuccess: (_result, { key }) => {
+			// Don't read an earlier save over a newer optimistic edit.
+			if (
+				getAuthSnapshot().generation !== key[2] ||
+				(batch.current?.key === key && batch.current.patch) ||
+				qc.isMutating({ mutationKey: key, exact: true }) > 1
+			)
+				return;
+			return qc.invalidateQueries({ queryKey: key, exact: true });
+		},
 	});
 
-	const mutateRef = useRef(mutation.mutate);
-	mutateRef.current = mutation.mutate;
+	const flush = useCallback(() => {
+		const draft = batch.current;
+		if (!draft?.patch) return;
+		clearTimeout(draft.timer);
+		const { key, patch } = draft;
+		draft.patch = undefined;
+		if (getAuthSnapshot().generation === key[2]) mutate({ key, patch });
+	}, [mutate]);
+
+	useEffect(() => {
+		batch.current = { key: queryKey };
+		return () => {
+			// Save the departing narrator's edits, never replay them under a new login.
+			flush();
+			batch.current = null;
+		};
+	}, [queryKey, flush]);
 
 	const update = useCallback(
 		(data: Partial<ViewState>) => {
-			// Optimistic update in cache
-			qc.setQueryData(["terminalViewState", opts], (old: ViewState | undefined) => ({
+			const draft = batch.current;
+			if (
+				draft?.key !== queryKey ||
+				!hasToken ||
+				!narratorId ||
+				getAuthSnapshot().generation !== generation
+			)
+				return;
+			void qc.cancelQueries({ queryKey, exact: true });
+			qc.setQueryData<ViewState>(queryKey, (old) => ({
 				...(old ?? { layout: "single", activeTabId: null, panelAssignments: null }),
 				...data,
 			}));
-			// Debounced persist
-			clearTimeout(debounceRef.current);
-			debounceRef.current = setTimeout(() => {
-				mutateRef.current(data);
-			}, 500);
+			draft.patch = { ...draft.patch, ...data };
+			clearTimeout(draft.timer);
+			draft.timer = setTimeout(flush, 500);
 		},
-		[opts, qc],
+		[queryKey, hasToken, narratorId, generation, qc, flush],
 	);
 
-	// Cleanup debounce on unmount
-	useEffect(() => {
-		return () => clearTimeout(debounceRef.current);
-	}, []);
-
 	return {
-		data: query.data as ViewState | undefined,
+		data: query.data,
 		isLoading: query.isLoading,
+		isFetching: query.isFetching,
+		isError: query.isError,
+		refetch: query.refetch,
 		update,
 	};
 }

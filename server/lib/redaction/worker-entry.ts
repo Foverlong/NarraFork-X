@@ -41,7 +41,8 @@ parentPort?.on(
 				const engine = new RedactionEngine(Buffer.from(snapshot.key));
 				engine.importMappings(snapshot.mappings);
 				const masked = engine.maskValue(value, config, protocol);
-				result = { ...masked, mappings: engine.exportMappings() };
+				// Only return mappings used by this request; never replay the whole stale snapshot.
+				result = { ...masked, mappings: engine.exportMappings(masked.hits) };
 			}
 			redactionPayloadBytes(result, REDACTION_WORKER_BUDGET.outputBytes);
 			parentPort?.postMessage({

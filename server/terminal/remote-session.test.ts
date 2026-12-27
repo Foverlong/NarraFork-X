@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { eventBus } from "../lib/event-bus";
-import { DeviceOfflineError, type SendRpcOptions } from "../services/device-connection-service";
+import {
+	DeviceOfflineError,
+	DeviceRpcTimeoutError,
+	type SendRpcOptions,
+} from "../services/device-connection-service";
 import {
 	LOST_REASON,
 	RemoteSessionOpenUnknownError,
@@ -345,6 +349,76 @@ describe("spawnRemoteSession", () => {
 		exec.emit("adopted");
 		await until(() => out.text() === "adopted");
 		runtime.detach();
+	});
+
+	test("a dispatched open timeout adopts the original shell via info without opening twice", async () => {
+		const exec = fakeExecutor();
+		const runtime = spawnRemoteSession(
+			DEVICE,
+			"s1",
+			{ open: openOpts, since: 0 },
+			{
+				...exec,
+				sendRpc: async (id, method, params, options) => {
+					const result = await exec.sendRpc(id, method, params, options);
+					if (method === "session.open") throw new DeviceRpcTimeoutError(id, method, 10);
+					return result;
+				},
+			},
+		);
+		await runtime.ready;
+		expect(exec.state.calls.slice(0, 2).map((call) => call.method)).toEqual([
+			"session.open",
+			"session.info",
+		]);
+		expect(exec.state.calls.filter((call) => call.method === "session.open")).toHaveLength(1);
+		runtime.detach();
+	});
+
+	for (const kind of ["pty", "exec"] as const) {
+		test(`${kind} dispatched timeout with an unconfirmed start requests durable cleanup, never replay`, async () => {
+			const calls: string[] = [];
+			const open = kind === "exec" ? { kind, command: "build", cwd: "/w" } : openOpts;
+			const runtime = spawnRemoteSession(
+				DEVICE,
+				"s1",
+				{ open, since: 0 },
+				{
+					isDeviceOnline: () => true,
+					sendRpc: async (id, method) => {
+						calls.push(method);
+						if (method === "session.open") throw new DeviceRpcTimeoutError(id, method, 10);
+						throw new Error("session not found");
+					},
+				},
+			);
+			await expect(runtime.ready).rejects.toBeInstanceOf(RemoteSessionOpenUnknownError);
+			expect(calls).toEqual(["session.open", "session.info"]);
+			expect(await runtime.exited).toBeNull();
+		});
+	}
+
+	test("a spent deadline or explicit rejection does not trigger reconciliation", async () => {
+		for (const failure of [
+			new Error("timed out after 0ms (deadline already spent)"),
+			new Error("too many sessions"),
+		]) {
+			const calls: string[] = [];
+			const runtime = spawnRemoteSession(
+				DEVICE,
+				"s1",
+				{ open: openOpts, since: 0 },
+				{
+					isDeviceOnline: () => true,
+					sendRpc: async (_id, method) => {
+						calls.push(method);
+						throw failure;
+					},
+				},
+			);
+			await expect(runtime.ready).rejects.toBe(failure);
+			expect(calls).toEqual(["session.open"]);
+		}
 	});
 
 	test("an open that stays unconfirmed is reported as possibly started", async () => {

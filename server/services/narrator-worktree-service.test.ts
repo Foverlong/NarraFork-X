@@ -4,7 +4,9 @@ import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
+import type { ExecutionBackend } from "../lib/agent/execution/backend";
 import { LocalBackend } from "../lib/agent/execution/local-backend";
+import { windowsPathSemantics } from "../lib/agent/execution/path-semantics";
 import { resolveToolJsonSchema } from "../lib/agent/tool-registry";
 import {
 	createAgentWorktreeTools,
@@ -49,6 +51,7 @@ let lock: boolean;
 let writes: number;
 let authorizations: string[];
 const signal = () => new AbortController().signal;
+const directoryLink = process.platform === "win32" ? "junction" : "dir";
 async function git(args: string[], cwd = source) {
 	const result = await safeSpawn({
 		cmd: ["git", "-C", cwd, ...args],
@@ -77,6 +80,8 @@ beforeEach(async () => {
 	source = join(temporary, "repo");
 	await mkdir(source);
 	await git(["init", "-b", "main"]);
+	// Keep checkout bytes deterministic even when the host Git defaults to CRLF.
+	await writeFile(join(source, ".git", "info", "attributes"), "tracked.txt text eol=lf\n");
 	await writeFile(join(source, "tracked.txt"), "committed\n");
 	await git(["add", "tracked.txt"]);
 	await git([
@@ -180,7 +185,11 @@ describe("legacy Git worktree compatibility", () => {
 	});
 
 	test("Git 2.34 lists raw Unicode, spaces, quotes and backslashes with no write permission", async () => {
-		const path = join(source, ".worktrees", '中文 space "quote" \\literal');
+		const path = join(
+			source,
+			".worktrees",
+			process.platform === "win32" ? "中文 space ’quote’" : '中文 space "quote" \\literal',
+		);
 		await git(["worktree", "add", "-b", "feature/中文", path]);
 		target.workspace.capabilities.write = false;
 		const calls = emulateLegacyGit();
@@ -386,7 +395,8 @@ describe("legacy Git worktree compatibility", () => {
 			if (!run) throw new Error("Missing fixture runner");
 			const result = await run(workspace, args, abort, writing);
 			if (args[0] !== "worktree" || args[1] !== "list" || args.includes("-z")) return result;
-			return { ...result, stdout: result.stdout.replace(source, join(source, "unregistered")) };
+			const printed = source.replaceAll("\\", "/");
+			return { ...result, stdout: result.stdout.replace(printed, `${printed}/unregistered`) };
 		};
 		expect(
 			await service.list("actor", "narrator", { workspaceKey: "workspace" }, signal()),
@@ -503,7 +513,8 @@ describe("legacy Git worktree compatibility", () => {
 				if (mode === "stdout") return { ...result, stdoutTruncated: true };
 				if (mode === "stderr") return { ...result, stderrTruncated: true };
 				if (mode === "partial") return { ...result, stdout: result.stdout.slice(0, -1) };
-				return { ...result, stdout: result.stdout.replace(source, `${source}\nambiguous`) };
+				const printed = source.replaceAll("\\", "/");
+				return { ...result, stdout: result.stdout.replace(printed, `${printed}\nambiguous`) };
 			};
 			expect(
 				(await service.list("actor", "narrator", { workspaceKey: "workspace" }, signal()))
@@ -566,7 +577,7 @@ describe("bounded worktree snapshot pagination", () => {
 			const name = `branch-${String(index).padStart(4, "0")}`;
 			return {
 				name,
-				path: `${source}/${padding}${name}`,
+				path: join(source, `${padding}${name}`),
 				head: (index + 1).toString(16).padStart(40, "0"),
 				time: 1700000000 + index,
 			};
@@ -726,7 +737,7 @@ describe("bounded worktree snapshot pagination", () => {
 
 	test("unknown times stay last in either direction and equal times tie by name then path", async () => {
 		const head = "a".repeat(40);
-		const paths = ["/repo/z", "/repo/b", "/repo/a", "/repo/unknown"];
+		const paths = ["z", "b", "a", "unknown"].map((leaf) => join(source, leaf));
 		ports.runGit = async (_target, args) => ({
 			exitCode: 0,
 			stderr: "",
@@ -753,10 +764,10 @@ describe("bounded worktree snapshot pagination", () => {
 					signal(),
 				);
 				expect(page.entries.map((row) => row.path)).toEqual([
-					"/repo/a",
-					"/repo/b",
-					"/repo/z",
-					"/repo/unknown",
+					join(source, "a"),
+					join(source, "b"),
+					join(source, "z"),
+					join(source, "unknown"),
 				]);
 			}
 		}
@@ -1374,8 +1385,8 @@ describe("local worktree list/create fixtures", () => {
 	test("rejects symlink parents and dangling/existing symlink destinations", async () => {
 		const outside = join(temporary, "outside");
 		await mkdir(outside);
-		await symlink(outside, join(source, "alias"));
-		await symlink(join(outside, "missing"), join(source, ".worktrees", "dangling"));
+		await symlink(outside, join(source, "alias"), directoryLink);
+		await symlink(join(outside, "missing"), join(source, ".worktrees", "dangling"), directoryLink);
 		const destinations = [join(source, "alias", "child"), join(source, ".worktrees", "dangling")];
 		for (const [index, destinationPath] of destinations.entries()) {
 			expect(
@@ -1691,22 +1702,29 @@ describe("local worktree list/create fixtures", () => {
 			mode: 0o755,
 		});
 		const run = ports.runGit;
+		let termination: string | undefined;
 		ports.runGit = async (workspace, args, abort, writing) => {
 			if (!writing) {
 				if (!run) throw new Error("Missing fixture runner");
 				return run(workspace, args, abort, writing);
 			}
 			writes++;
-			return safeSpawn({
+			const result = await safeSpawn({
 				cmd: ["git", "-C", workspace.workspace.rootPath ?? "", ...args],
-				timeout: 100,
+				// Windows can spend over 100ms starting Git. Interrupt the two-second
+				// post-checkout hook, not the checkout itself.
+				timeout: process.platform === "win32" ? 1000 : 100,
+				stdoutStream: { maxBytes: WORKTREE_MAX_OUTPUT_BYTES, onChunk: () => undefined },
 				maxOutputBytes: WORKTREE_MAX_OUTPUT_BYTES,
 				killProcessTree: true,
 				signal: abort,
 			});
+			termination = result.terminationReason;
+			return result;
 		};
 		const request = proposal();
 		const result = await service.create("actor", "narrator", request, signal());
+		expect(termination).toBe("timeout");
 		expect(result.outcome).toBe("created");
 		expect((await service.create("actor", "narrator", request, signal())).outcome).toBe("created");
 		expect(writes).toBe(1);
@@ -2321,7 +2339,7 @@ describe("local worktree list/create fixtures", () => {
 	test("prepare never probes an unused symlink default parent when a custom target is supplied", async () => {
 		await rm(join(source, ".worktrees"), { recursive: true, force: true });
 		await mkdir(join(temporary, "outside"));
-		await symlink(join(temporary, "outside"), join(source, ".worktrees"));
+		await symlink(join(temporary, "outside"), join(source, ".worktrees"), directoryLink);
 		const result = await service.prepare(
 			"actor",
 			"narrator",
@@ -2505,7 +2523,7 @@ describe("local worktree list/create fixtures", () => {
 		).rejects.toMatchObject({ code: "TARGET_DENIED" });
 		ports.authorizeDestination = async () => {};
 		const alias = join(source, ".worktrees", "alias");
-		await symlink(linked, alias);
+		await symlink(linked, alias, directoryLink);
 		expect(
 			(
 				await service.create(
@@ -2659,6 +2677,105 @@ describe("local worktree list/create fixtures", () => {
 		expect(tool.executionRouting?.resolve({ action: "list" }, {} as never)).toMatchObject({
 			operation: "read",
 		});
+	});
+});
+
+describe("local Windows worktree paths", () => {
+	const root = "D:\\Code\\demo";
+	const repository = "D:\\Code\\demo\\.git";
+	const destination = "D:\\Code\\demo\\nf-worktree-team-example";
+	const head = "a".repeat(40);
+	function windowsTarget(): WorktreeTarget {
+		return {
+			workspace: {
+				deviceId: "local",
+				cwd: root,
+				rootPath: root,
+				workspaceKey: "workspace",
+				repositoryKey: "repository",
+				state: "ready",
+				capabilities: { read: true, write: true },
+			},
+			backend: {
+				kind: "local",
+				deviceId: "local",
+				paths: windowsPathSemantics,
+				pathFlavor: "windows",
+				runtimeGeneration: 1,
+				resolvePathIdentity: async (path: string) => ({
+					lexicalPath: path,
+					canonicalPath: path,
+					exists: true,
+					runtimeGeneration: 1,
+				}),
+			} as unknown as ExecutionBackend,
+			repositoryPath: repository,
+		};
+	}
+	const porcelain = (paths: string[]) =>
+		paths
+			.map((path, index) =>
+				index === 0
+					? `worktree ${path}\0HEAD ${head}\0branch refs/heads/main\0\0`
+					: `worktree ${path}\0HEAD ${head}\0branch refs/heads/feature/win\0\0`,
+			)
+			.join("");
+	function fakeGit() {
+		target = windowsTarget();
+		ports.runGit = async (_workspace, args) => ({
+			exitCode: 0,
+			stderr: "",
+			stdout:
+				args[0] === "show"
+					? `${head} 1700000000\n`
+					: porcelain([root.replaceAll("\\", "/"), destination.replaceAll("\\", "/")]),
+		});
+		ports.statDirectory = async () => ({ birthtimeMs: 0, isDirectory: () => false });
+	}
+
+	test("lists local Windows entries using native separators with original case", async () => {
+		fakeGit();
+		const result = await service.list("actor", "narrator", { workspaceKey: "workspace" }, signal());
+		expect(result.truncated).toBe(false);
+		expect(result.entries.map((entry) => entry.path).sort()).toEqual([destination, root].sort());
+	});
+
+	test("path search accepts either separator on local Windows without changing branch search", async () => {
+		fakeGit();
+		for (const search of ["demo/nf-worktree", "demo\\nf-worktree", "FEATURE/WIN"]) {
+			const result = await service.list(
+				"actor",
+				"narrator",
+				{ workspaceKey: "workspace", search },
+				signal(),
+			);
+			expect(result.entries.map((entry) => entry.path)).toEqual([destination]);
+		}
+	});
+
+	test("legacy verification normalizes local Windows paths after certifying registrations", async () => {
+		target = windowsTarget();
+		const legacyPath = root.replaceAll("\\", "/");
+		ports.runGit = async (_workspace, args) => {
+			if (args.includes("-z"))
+				return {
+					exitCode: 129,
+					stderr: "error: unknown switch `z'\nusage: git worktree list [<options>]\n",
+					stdout: "",
+				};
+			return {
+				exitCode: 0,
+				stderr: "",
+				stdout:
+					args[0] === "show"
+						? ""
+						: `worktree ${legacyPath}\nHEAD ${head}\nbranch refs/heads/main\n\n`,
+			};
+		};
+		ports.statDirectory = async () => ({ birthtimeMs: 0, isDirectory: () => false });
+		const result = await service.list("actor", "narrator", { workspaceKey: "workspace" }, signal());
+		expect(result.truncated).toBe(false);
+		expect(result.entries.map((entry) => entry.path)).toEqual([root]);
 	});
 });
 
@@ -2953,6 +3070,12 @@ describe("read-only worktree operation lookup", () => {
 	});
 
 	test("a 256-character multi-component branch survives query and same-id replay", async () => {
+		// Allow the fixture's ref filename to exceed MAX_PATH in Git for Windows.
+		const run = ports.runGit;
+		if (process.platform === "win32" && run) {
+			ports.runGit = (workspace, args, ...rest) =>
+				run(workspace, ["-c", "core.longpaths=true", ...args], ...rest);
+		}
 		const branch = `${"a".repeat(120)}/${"b".repeat(135)}`;
 		expect(branch.length).toBe(256);
 		const request = proposal(operationId, branch);
