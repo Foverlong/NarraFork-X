@@ -60,7 +60,7 @@ describe("public narrator share entry isolation", () => {
 	});
 	test("public bootstrap does not install authenticated hosts", () => {
 		const main = entrySource("main.tsx");
-		expect(main).toContain("if (!isPublicShare) installHostBridge()");
+		expect(main).toContain("const hostBridge = isPublicShare ? null : installHostBridge()");
 		expect(main).not.toContain("syncPluginUiContributions");
 		expect(main).toContain("if (!isPublicShare) cleanupStaleNarratorDockLayouts()");
 	});

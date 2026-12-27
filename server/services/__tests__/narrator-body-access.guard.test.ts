@@ -91,6 +91,10 @@ const RAW_BODY_ACCESS: Record<string, { count: number; why: string }> = {
 	// contract): a legacy-format import, and the revert program's prepared statements, which
 	// apply without reads or JSON work and so cannot sync inline.
 	"server/services/session-interchange/import.ts": { count: 1, why: "legacy-format import" },
+	"server/services/data-import-core.ts": {
+		count: 2,
+		why: "snapshot import protected-envelope identity check",
+	},
 	"server/services/revert-history-commit.ts": { count: 3, why: "prepared row rewrite/copy" },
 };
 

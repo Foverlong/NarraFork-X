@@ -232,7 +232,7 @@ describe("selected update source integration", () => {
 		const checked = await checkForUpdate({ force: true });
 		expect(checked.releaseInfo?.sourceIdentity).toEqual(identity ?? undefined);
 		expect(checked.releaseInfo?.recoveryManifestVersions).toEqual([1, 2, 3]);
-		expect(requestOptions).toHaveLength(3);
+		expect(requestOptions).toHaveLength(2);
 		expect(
 			requestOptions.every(
 				(options) => options.proxy === "http://global.proxy-fixture.example:8080/",
@@ -242,7 +242,7 @@ describe("selected update source integration", () => {
 		const inheritedRequestCount = requestOptions.length;
 		settings.update.proxy = { mode: "custom", url: "http://dedicated.proxy-fixture.example:3128" };
 		const after = await checkForUpdate({ force: true });
-		expect(requestOptions).toHaveLength(inheritedRequestCount + 3);
+		expect(requestOptions).toHaveLength(inheritedRequestCount + 2);
 		expect(
 			requestOptions
 				.slice(inheritedRequestCount)
@@ -505,7 +505,7 @@ describe("selected update source integration", () => {
 		expect(requested.filter((url) => new URL(url).origin !== serverUrl)).toEqual([]);
 		expect(requested).not.toContain(binaryUrl);
 		expect(requested.some((url) => url.startsWith("https://api.github.com/"))).toBe(false);
-		expect(requestOptions).toHaveLength(3);
+		expect(requestOptions).toHaveLength(2);
 		expect(
 			requestOptions.every(
 				(options) => options.proxy === "http://frozen.proxy-fixture.example:8080/",

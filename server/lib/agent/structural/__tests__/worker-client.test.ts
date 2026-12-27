@@ -250,6 +250,7 @@ describe("structural worker ownership", () => {
 		expect(second.code).toBe("STRUCTURAL_WORKER_TIMEOUT");
 		expect(transports).toHaveLength(1);
 		expect(transports[0]?.posted).toHaveLength(1);
+		await until(() => transports[0]?.stopCalls === 1);
 		transports[0]?.finishExit();
 		expect((await first).code).toBe("STRUCTURAL_WORKER_TIMEOUT");
 	});
